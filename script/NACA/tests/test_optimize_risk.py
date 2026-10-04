@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from copy import deepcopy
 from dataclasses import replace
 from pathlib import Path
 import sys
@@ -21,7 +22,7 @@ from script.NACA import optimize_risk
 
 def test_default_output_root_is_in_data_directory() -> None:
     assert optimize_risk.DEFAULT_OUTPUT_ROOT == (
-        optimize_risk.DEFAULT_DATA_ROOT / "optimization_risk"
+        optimize_risk.DEFAULT_DATA_ROOT / "optimization_risk_8starts_3sigma"
     )
 
 
@@ -169,10 +170,17 @@ def _record(index: int, *, objective: float, feasible: bool,
 
 def test_starts_and_surrogate_only_selection() -> None:
     points = optimize_risk.starts()
-    assert points.shape == (65, 38)
+    assert points.shape == (8, 38)
     np.testing.assert_array_equal(points[0], np.zeros(38))
     assert np.max(np.abs(points)) <= 0.5
     np.testing.assert_array_equal(points, optimize_risk.starts())
+    # Generate the original 64-point scrambled sequence directly: the seven
+    # live Sobol starts must remain its exact prefix.
+    from scipy.stats import qmc
+    unit = qmc.Sobol(d=38, scramble=True, seed=optimize_risk.SOBOL_SEED).random_base2(6)
+    np.testing.assert_array_equal(
+        points[1:], optimize_risk.NORMALIZED_BOUND * (2.0 * unit[:7] - 1.0)
+    )
 
     rows = [
         _record(0, objective=0.2, feasible=False, converged=True),
@@ -188,10 +196,12 @@ def test_starts_and_surrogate_only_selection() -> None:
         optimize_risk._validate_records(rows, complete=False)
 
 
-def test_ensemble_problem_uses_two_sample_standard_deviations(
+@pytest.mark.parametrize("multiplier", [2.0, 3.0])
+def test_ensemble_problem_uses_sample_standard_deviations(
     monkeypatch: pytest.MonkeyPatch,
+    multiplier: float,
 ) -> None:
-    """The one optimization problem uses five members and the fixed 2σ rule."""
+    """The same multiplier governs drag, lift and moment."""
     member_lifts = np.array([0.35, 0.36, 0.37, 0.38, 0.39])
     member_drags = np.array([0.020, 0.025, 0.030, 0.035, 0.040])
     member_moments = np.array([0.010, 0.015, 0.020, 0.025, 0.030])
@@ -228,17 +238,17 @@ def test_ensemble_problem_uses_two_sample_standard_deviations(
     problem = optimize_risk.EnsembleProblem(
         models, baseline, basis, lift_min=0.327, moment_min=0.0,
         thickness_min=0.12, aoa_deg=0.0, drag_reference=0.03,
-        device=torch.device("cpu"),
+        device=torch.device("cpu"), uncertainty_multiplier=multiplier,
     )
     design = np.zeros(38, dtype=np.float64)
     result = problem.evaluate(design)
     drag_std = member_drags.std(ddof=1)
     lift_std = member_lifts.std(ddof=1)
     moment_std = member_moments.std(ddof=1)
-    expected_objective = (member_drags.mean() + 2 * drag_std) / 0.03
+    expected_objective = (member_drags.mean() + multiplier * drag_std) / 0.03
     expected_constraints = np.array([
-        (member_lifts.mean() - 2 * lift_std - 0.327) / 0.327,
-        (member_moments.mean() - 2 * moment_std) / 0.03,
+        (member_lifts.mean() - multiplier * lift_std - 0.327) / 0.327,
+        (member_moments.mean() - multiplier * moment_std) / 0.03,
         (0.2 - 0.12) / 0.12,
     ])
 
@@ -247,6 +257,136 @@ def test_ensemble_problem_uses_two_sample_standard_deviations(
     np.testing.assert_allclose(result["std_moment_z"], moment_std, rtol=1e-5)
     np.testing.assert_allclose(problem.objective(design), expected_objective, rtol=1e-5)
     np.testing.assert_allclose(problem.constraints(design), expected_constraints, rtol=1e-5)
+
+
+def test_variant_starts_and_fingerprint(tmp_path: Path) -> None:
+    settings = optimize_risk.SearchSettings(risk_multiplier=2.0)
+    np.testing.assert_array_equal(optimize_risk.starts(7), optimize_risk.starts())
+    inputs = replace(_dummy_inputs(tmp_path),
+                     train_sha256={(1, "diol"): "train"},
+                     checkpoint_sha256={(1, "diol"): ("weight",) * 5})
+    original = optimize_risk._fingerprint(inputs, 1, "diol")
+    variant = optimize_risk._fingerprint(inputs, 1, "diol", settings)
+    assert original["starts"] == 8 and original["risk_multiplier"] == 3.0
+    assert original["constraints"].startswith("mean(CL)-3*sample_std(CL)")
+    assert variant["starts"] == 8 and variant["risk_multiplier"] == 2.0
+    assert variant["constraints"].startswith("mean(CL)-2*sample_std(CL)")
+    with pytest.raises(ValueError, match="sobol_starts"):
+        optimize_risk.SearchSettings(sobol_starts=64)
+    with pytest.raises(ValueError, match="risk_multiplier"):
+        optimize_risk.SearchSettings(risk_multiplier=float("nan"))
+
+
+def _frozen_imported_eight(root: Path) -> tuple[Path, optimize_risk.Inputs]:
+    """Make an eight-start 2σ freeze whose recorded old source does not exist."""
+    destination = root / "eight_2sigma"
+    settings = optimize_risk.SearchSettings(risk_multiplier=2.0)
+    inputs = replace(
+        _dummy_inputs(root),
+        train_sha256={(scale, arm): f"train-{scale}-{arm}"
+                      for scale in optimize_risk.SCALES for arm in optimize_risk.ARMS},
+        checkpoint_sha256={(scale, arm): (f"weight-{scale}-{arm}",) * 5
+                           for scale in optimize_risk.SCALES for arm in optimize_risk.ARMS},
+    )
+    rows = [_record(index, objective=0.2, feasible=True, converged=True)
+            for index in range(8)]
+    for row in rows:
+        drag = 0.02
+        lift = 0.4
+        moment = 0.03
+        std = 1.0e-8  # The numerical floor for identical members.
+        robust_drag = drag + 2 * std
+        conservative_lift = lift - 2 * std
+        conservative_moment = moment - 2 * std
+        row["surrogate"].update({
+            "member_drag": [drag] * 5, "member_lift": [lift] * 5,
+            "member_moment_z": [moment] * 5,
+            "mean_drag": drag, "std_drag": std, "robust_drag": robust_drag,
+            "mean_lift": lift, "std_lift": std,
+            "conservative_lift": conservative_lift,
+            "mean_moment_z": moment, "std_moment_z": std,
+            "conservative_moment_z": conservative_moment,
+            "maximum_thickness": 0.13,
+            "cp_surface_relative_l1_disagreement": 0.01,
+            "objective": robust_drag / optimize_risk.DRAG_SCALE,
+            "scaled_margins": [
+                (conservative_lift - 0.327) / 0.327,
+                conservative_moment / 0.03,
+                (0.13 - 0.12) / 0.12,
+            ],
+        })
+    for scale in optimize_risk.SCALES:
+        for arm in optimize_risk.ARMS:
+            document = {
+                "fingerprint": optimize_risk._fingerprint(inputs, scale, arm, settings),
+                "strategy": "mean_std",
+                "objective": "mean(CD)+2*sample_std(CD)",
+                "su2_calls_during_search": 0,
+                "nearest_training_data_queries_during_search": 0,
+                "selected_start_index": optimize_risk.select_record(rows),
+                "records": deepcopy(rows),
+                "imported_prefix": {
+                    "source_root": str(root / "deleted_old_source"),
+                    "source_global_freeze_sha256": "a" * 64,
+                    "source_search_sha256": (f"{scale}{int(arm == 'output')}" * 32),
+                    "source_starts": 65,
+                    "imported_start_indices": list(range(8)),
+                },
+            }
+            optimize_risk._write_json_atomic(
+                optimize_risk._group_dir(destination, scale, arm) / "search.json", document)
+    optimize_risk._write_json_atomic(
+        destination / "frozen_searches.json",
+        optimize_risk._expected_freeze(destination, inputs, settings),
+    )
+    return destination, inputs
+
+
+def test_imported_eight_freeze_validates_without_historical_source(tmp_path: Path) -> None:
+    destination, inputs = _frozen_imported_eight(tmp_path)
+    settings = optimize_risk.SearchSettings(risk_multiplier=2.0)
+    assert not (tmp_path / "deleted_old_source").exists()
+    frozen = optimize_risk._load_frozen(destination, inputs, settings)
+    assert frozen == optimize_risk._load_frozen(destination, inputs, settings)
+    assert frozen["sobol_starts"] == 7 and frozen["risk_multiplier"] == 2.0
+    assert len(frozen["searches"]) == 4
+    recorded = {
+        (scale, arm): optimize_risk._read_json(
+            optimize_risk._group_dir(destination, scale, arm) / "search.json")
+        for scale in optimize_risk.SCALES for arm in optimize_risk.ARMS
+    }
+    provenance = optimize_risk._validate_import_provenance(recorded, settings)
+    assert provenance is not None
+    assert provenance["source_files_required"] is False
+    assert provenance["source_starts_recorded"] == 65
+    with pytest.raises(ValueError, match="Search does not match"):
+        optimize_risk._load_frozen(destination, inputs,
+                                   optimize_risk.SearchSettings(risk_multiplier=3.0))
+
+
+def test_imported_eight_rejects_changed_embedded_statistics(tmp_path: Path) -> None:
+    destination, inputs = _frozen_imported_eight(tmp_path)
+    search_path = optimize_risk._group_dir(destination, 1, "diol") / "search.json"
+    document = optimize_risk._read_json(search_path)
+    document["records"][0]["surrogate"]["robust_drag"] += 0.01
+    optimize_risk._write_json_atomic(search_path, document)
+    with pytest.raises(ValueError, match="ensemble statistics"):
+        optimize_risk._load_frozen(destination, inputs,
+                                   optimize_risk.SearchSettings(risk_multiplier=2.0))
+
+
+def test_imported_eight_rejects_changed_provenance_even_with_rewritten_search_hash(
+    tmp_path: Path,
+) -> None:
+    destination, inputs = _frozen_imported_eight(tmp_path)
+    changed = optimize_risk._group_dir(destination, 1, "diol") / "search.json"
+    document = optimize_risk._read_json(changed)
+    document["imported_prefix"]["source_global_freeze_sha256"] = "b" * 64
+    optimize_risk._write_json_atomic(changed, document)
+    with pytest.raises(ValueError, match="inconsistent historical source"):
+        optimize_risk._expected_freeze(
+            destination, inputs, optimize_risk.SearchSettings(risk_multiplier=2.0)
+        )
 
 
 def test_global_freeze_detects_one_changed_search(tmp_path: Path,
@@ -412,7 +552,18 @@ def test_cli_dry_run_does_not_load_models_or_write_outputs(tmp_path: Path,
     summary = json.loads(capsys.readouterr().out)
     assert summary["groups"] == 8
     assert summary["run_manifest_sha256"] == "manifest"
-    assert summary["starts_per_group"] == 65
+    assert summary["starts_per_group"] == 8
+    assert summary["objective"] == "mean(CD)+3*sample_std(CD)"
     assert not summary["models_loaded"]
     assert summary["su2_calls"] == 0
     assert not output.exists()
+
+
+@pytest.mark.parametrize("obsolete", [
+    ["--sobol-starts", "64"],
+    ["--import-prefix-from", "old_run"],
+])
+def test_cli_rejects_removed_large_search_and_import_modes(obsolete: list[str]) -> None:
+    with pytest.raises(SystemExit) as stopped:
+        optimize_risk.build_parser().parse_args(["search", *obsolete])
+    assert stopped.value.code == 2

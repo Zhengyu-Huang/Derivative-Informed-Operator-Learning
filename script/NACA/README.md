@@ -23,7 +23,7 @@ python -m venv .venv
 
 默认配置生成 **24,576 个质量合格的训练三点样本**。每个样本有一个中心翼型和两个条件独立的 Ornstein–Uhlenbeck（OU）邻点，均由 38 维 Hicks–Henne 参数表征。中心由 scrambled Sobol 序列映射到 `[-0.005,0.005]^38`；该序列的实际种子是 `20261025`。邻点在高斯潜变量中按 `z_i = exp(-t) z_c + sqrt(1-exp(-2t)) ε_i` 生成，训练和验证的 `t=0.00125`。每个三点的三个翼型分别调用 SU2，得到 Cp、CL、CD、CMz 及网格、流场质量记录；**一次三点样本消耗三个成功的 SU2 压力标签**。任一端点几何自交、网格变形失败或残差不达标时，整组三点拒绝，保留候选编号和失败原因，再试下一个。程序预先固定最多 32,768 个训练候选，按顺序取前 24,576 个合格样本；被拒绝后，合格数据不再是完整未筛选的 Sobol 前缀。如果候选耗尽仍不足 24,576 个，运行会报错并保留失败记录，不会悄悄扩充候选池。每 1,024 个合格样本提交一个可核对分片，重跑相同命令会复用完成的分片和端点记录，最后合并为 `data/NACA/data/train.npz`，共 73,728 个成功的训练端点标签。预检要求至少 25 GiB 可用磁盘；实际消耗还受 SU2 原始文件和拒绝次数影响。
 
-验证集和测试集**单独生成，不从训练源集截取**：512 个局部 OU 三点（中心 Sobol 种子 20261021）用于选模型；64 个 `t=0.005` 的中心对称三点（种子 20261022）用于 64个 Cp/JVP/CD/CL 测试。两者各有独立候选计划和质量筛选，产物为 `data/NACA/data/validation.npz` 与 `test.npz`。测试三点的正、负扰动构成对称差分，JVP 标签来自两端点 Cp 差分；生成器核对训练、验证、测试之间没有完全相同的翼型参数。`heldout_plan.json`、`manifest.json`、分片元数据和原始 SU2 尝试可用于检查协议、拒绝及哈希。验证/测试的 SU2 标签**不计入下表训练预算**。
+验证集和测试集**单独生成，不从训练源集截取**：512 个局部 OU 三点（中心 Sobol 种子 20261021）用于选模型；64 个 `t=0.005` 的中心对称三点（种子 20261022）用于测试。Cp/CD/CL 统计这 64 组三点的全部 192 个翼型，JVP 统计 64 个中心方向。两者各有独立候选计划和质量筛选，产物为 `data/NACA/data/validation.npz` 与 `test.npz`。测试三点的正、负扰动构成对称差分，JVP 标签来自两端点 Cp 差分；生成器核对训练、验证、测试之间没有完全相同的翼型参数。`heldout_plan.json`、`manifest.json`、分片元数据和原始 SU2 尝试可用于检查协议、拒绝及哈希。验证/测试的 SU2 标签**不计入下表训练预算**。
 
 
 
@@ -55,7 +55,7 @@ python -m venv .venv
 
 ## 2. 训练两种 FNO
 
-`src/fno1d.py` 是可复用的模型；NACA 的两种数值训练方法在 `script/NACA/train_utility.py`，统一入口是 `train_fno.py`。`diol` 对三点的三个无序中点割线施加 Cp 拟合加方向导数/JVP 损失，`lambda_DF=1`；`output` 对单点仅做 Cp 拟合，`lambda_DF=0`。两者均不另加拖曳监督（`lambda_drag=0`），架构、训练 epoch 和随机种子计划相同。每组五个种子为 20260920–20260924，每个模型训练 500 epoch。
+`src/fno1d.py` 是可复用的模型；NACA 的两种数值训练方法在 `script/NACA/train_utility.py`，统一入口是 `train_fno.py`。`diol` 在每组三点的中心及两个邻点处计算 Cp 拟合损失，并在三条两两割线的中点计算方向导数/JVP 损失（`lambda_DF=1`）；`output` 对单点仅做 Cp 拟合（`lambda_DF=0`）。两者均不另加拖曳监督（`lambda_drag=0`），架构、训练 epoch 和随机种子计划相同。每组五个种子为 20260920–20260924，每个模型训练 500 epoch。
 
 如果只试 x1 的各一个模型：
 
@@ -80,26 +80,33 @@ python -m venv .venv
 
 评估器读取刚生成的八组测试子集和 40 个 `best.pt`，要求八组使用同一测试文件哈希，并核对每个权重与对应训练文件的哈希，输出 `data/NACA/data/ensemble_metrics.json`。报告给出五成员均值的相对 Cp/JVP/CD/CL 误差；测试集不用于选择训练轮数、风险系数或候选翼型。JVP 是沿测试三点的对称差分方向比较，不能仅凭较小 Cp 误差断言优化一定更好。
 
-## 4. 两倍标准差的翼型优化
+## 4. 三倍标准差的翼型优化
 
-八组各用本次训练的五成员 ensemble，在 38 维 `[-0.0025,0.0025]^38` 小盒中搜索。每组从零向量（原始翼型）和 64 个固定种子的 scrambled Sobol 点初始化，即 65 次 SLSQP 局部搜索。目标是最小化 `mean(CD)+2×sample_std(CD)`；实现中除以预先固定的正尺度 `0.02` 仅为 SLSQP 数值条件化，不改变数学极小点；`sample_std` 是五成员样本标准差。代理约束为 `mean(CL)-2×sample_std(CL)≥0.327`、`mean(CMz)-2×sample_std(CMz)≥0`、最大厚度/弦长 `≥0.12`。在满足代理约束的结果中优先选择收敛者，再按风险目标选最小者；没有可行点就记录“未找到”，不虚构候选。
+八组各用本次训练的五成员 ensemble，在 38 维 `[-0.0025,0.0025]^38` 小盒中搜索。每组从零向量（原始翼型）和 7 个固定种子的 scrambled Sobol 点初始化，即 8 次 SLSQP 局部搜索。目标是最小化 `mean(CD)+3×sample_std(CD)`；实现中除以预先固定的正尺度 `0.02` 仅为 SLSQP 数值条件化，不改变数学极小点；`sample_std` 是五成员样本标准差。代理约束为 `mean(CL)-3×sample_std(CL)≥0.327`、`mean(CMz)-3×sample_std(CMz)≥0`、最大厚度/弦长 `≥0.12`。在满足代理约束的结果中优先选择收敛者，再按风险目标选最小者；没有可行点就记录“未找到”，不虚构候选。
 
 先做**纯代理搜索**，它不调用 SU2，也不查最近训练点；八组搜索、候选和输入权重哈希全部冻结后，才允许事后物理验证：
 
 ```powershell
-.\.venv\Scripts\python.exe -m script.NACA.optimize_risk search --device cuda
+.\.venv\Scripts\python.exe -m script.NACA.optimize_risk search `
+  --risk-multiplier 3 `
+  --output-root data/NACA/data/optimization_risk_8starts_3sigma --device cuda
 .\.venv\Scripts\python.exe -m script.NACA.optimize_risk verify `
+  --risk-multiplier 3 `
+  --output-root data/NACA/data/optimization_risk_8starts_3sigma `
   --su2-bin C:\Users\Public\SU2\v8.5.0-ad\bin `
   --su2-template ..\tools\su2-ad-source\TestCases\optimization_euler\steady_naca0012\inv_NACA0012_adv.cfg `
   --su2-mesh ..\tools\su2-ad-source\QuickStart\mesh_NACA0012_inv.su2
 ```
 
-结果默认存于 `data/NACA/data/optimization_risk/`。物理验证每组至多调用一个**已冻结选中**的翼型，不因 SU2 阻力或网格/收敛失败替换候选；零向量基准若求解也仅用于事后对照。应同时看预测 CD、SU2 实测 CD/CL/CMz、厚度、求解质量和是否真正满足物理约束。五成员不确定性只是模型分歧，**不是**经过校准的置信界；65 起点中的最佳值也不是全局最优证明。
+本组结果存于 `data/NACA/data/optimization_risk_8starts_3sigma/`。物理验证每组至多调用一个**已冻结选中**的翼型，不因 SU2 阻力或网格/收敛失败替换候选；零向量基准若求解也仅用于事后对照。应同时看预测 CD、SU2 实测 CD/CL/CMz、厚度、求解质量和是否真正满足物理约束。五成员不确定性只是模型分歧，**不是**经过校准的置信界；8 起点中的最佳值也不是全局最优证明。
+
+若需要同样八个初值的 2σ 对照，在独立目录运行 `search` 和 `verify`，两次都指定 `--risk-multiplier 2 --output-root data/NACA/data/optimization_risk_8starts_2sigma`；`verify` 仍需上面的三个 SU2 路径参数。2σ 搜索须独立运行，不依赖其他起点数量的搜索。
 
 ## 5. 作图
 
 ```powershell
-.\.venv\Scripts\python.exe -m script.NACA.plot_results
+.\.venv\Scripts\python.exe -m script.NACA.plot_results `
+  --optimization-root data/NACA/data/optimization_risk_8starts_3sigma
 ```
 
-作图器只读取本次 `ensemble_metrics.json` 与 `optimization_risk/` 的冻结搜索和 SU2 验证结果，输出在 `data/NACA/data/figures/`。精度图比较 x1/x2/x4/x8 的 DIOL 与 output，优化图和 CSV **只展示加风险项的候选**，不插入 mean-only 控制。SU2 验证失败、无可行候选和负面结果也保留，不以其他候选补位。
+作图器只读取本次 `ensemble_metrics.json` 与 `optimization_risk_8starts_3sigma/` 的冻结搜索和 SU2 验证结果，输出在 `data/NACA/data/figures/`。精度图比较 x1/x2/x4/x8 的 DIOL 与 output，优化图和 CSV **只展示加风险项的候选**，不插入 mean-only 控制。SU2 验证失败、无可行候选和负面结果也保留，不以其他候选补位。

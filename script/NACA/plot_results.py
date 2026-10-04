@@ -32,7 +32,7 @@ import numpy as np
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 RUN_ROOT = PROJECT_ROOT / "data" / "NACA" / "data"
 DEFAULT_EVALUATION = RUN_ROOT / "ensemble_metrics.json"
-DEFAULT_OPTIMIZATION_ROOT = RUN_ROOT / "optimization_risk"
+DEFAULT_OPTIMIZATION_ROOT = RUN_ROOT / "optimization_risk_8starts_3sigma"
 DEFAULT_OUTPUT = RUN_ROOT / "figures"
 SCALES = (1, 2, 4, 8)
 METHODS = ("diol", "output")
@@ -45,9 +45,10 @@ ACCURACY_COLUMNS = (
     "jvp_l1_percent", "jvp_l2_percent", "drag_percent", "lift_percent",
 )
 RISK_COLUMNS = (
-    "scale", "training", "verification_status", "selected_start_index", "surrogate_mean_drag",
+    "scale", "training", "risk_multiplier", "verification_status", "selected_start_index", "surrogate_mean_drag",
     "surrogate_std_drag", "surrogate_risk_drag", "su2_drag", "su2_lift",
-    "su2_moment_z", "su2_maximum_thickness", "su2_feasible", "su2_quality_pass",
+    "su2_moment_z", "su2_maximum_thickness", "su2_feasible",
+    "su2_strict_feasible", "su2_quality_pass",
 )
 
 METRICS = {
@@ -100,6 +101,9 @@ def _risk_rows(optimization_root: Path, evaluation_path: Path) -> list[dict[str,
     evaluation = _read_json(evaluation_path)
     if frozen.get("strategy") != "mean_std" or frozen.get("schema_version") != 1:
         raise ValueError("Risk search freeze has an unsupported protocol")
+    risk_multiplier = float(frozen.get("risk_multiplier", 2.0))
+    if not math.isfinite(risk_multiplier) or risk_multiplier < 0:
+        raise ValueError("Risk search freeze has an invalid standard-deviation multiplier")
     freeze_hash = _sha256(freeze_path)
     summary_path = optimization_root / "verification.json"
     summary = _read_json(summary_path) if summary_path.is_file() else None
@@ -171,8 +175,14 @@ def _risk_rows(optimization_root: Path, evaluation_path: Path) -> list[dict[str,
                 raise ValueError(f"Verification discarded a selected candidate: x{scale} {arm}")
             su2 = None if result is None else result["su2"]
             surrogate = None if selected is None else selected["surrogate"]
+            strict_feasible = None
+            if su2 is not None and su2["quality_pass"]:
+                margins = su2.get("margins")
+                strict_feasible = (all(float(value) >= 0.0 for value in margins.values())
+                                   if margins is not None else bool(su2["feasible"]))
             rows.append({
                 "scale": scale, "training": arm, "verification_status": status,
+                "risk_multiplier": risk_multiplier,
                 "selected_start_index": selected_index,
                 "surrogate_mean_drag": None if surrogate is None else surrogate["mean_drag"],
                 "surrogate_std_drag": None if surrogate is None else surrogate["std_drag"],
@@ -182,6 +192,7 @@ def _risk_rows(optimization_root: Path, evaluation_path: Path) -> list[dict[str,
                 "su2_moment_z": None if su2 is None else su2["moment_z"],
                 "su2_maximum_thickness": None if su2 is None else su2["maximum_thickness"],
                 "su2_feasible": None if su2 is None else su2["feasible"],
+                "su2_strict_feasible": strict_feasible,
                 "su2_quality_pass": None if su2 is None else su2["quality_pass"],
             })
     return rows
@@ -234,6 +245,7 @@ def _plot_accuracy_single(rows: dict[tuple[int, str], dict[str, Any]],
 
 def _plot_risk(rows: dict[tuple[int, str], dict[str, Any]], output: Path) -> None:
     """Plot only values observed for each frozen risk-selected candidate."""
+    risk_multiplier = float(rows[(SCALES[0], METHODS[0])].get("risk_multiplier", 2.0))
     figure, axes = plt.subplots(1, 2, figsize=(11.4, 4.5), constrained_layout=True)
     centers = np.arange(len(SCALES), dtype=float)
     bar_width = 0.34
@@ -253,7 +265,7 @@ def _plot_risk(rows: dict[tuple[int, str], dict[str, Any]], output: Path) -> Non
             )
             su2_count += len(verified)
             for bar, (_, record) in zip(bars, verified):
-                if record["su2_feasible"]:
+                if record.get("su2_strict_feasible", record["su2_feasible"]):
                     continue
                 bar.set_hatch("//")
                 bar.set_edgecolor("#7c1820")
@@ -265,7 +277,8 @@ def _plot_risk(rows: dict[tuple[int, str], dict[str, Any]], output: Path) -> Non
         if predicted:
             surrogate_count += len(predicted)
             means = np.array([1000 * row["surrogate_mean_drag"] for _, row in predicted])
-            spreads = np.array([2000 * row["surrogate_std_drag"] for _, row in predicted])
+            spreads = np.array([1000 * risk_multiplier * row["surrogate_std_drag"]
+                                for _, row in predicted])
             axes[1].errorbar(
                 [position for position, _ in predicted], means,
                 yerr=np.vstack((np.zeros(len(predicted)), spreads)),
@@ -275,13 +288,13 @@ def _plot_risk(rows: dict[tuple[int, str], dict[str, Any]], output: Path) -> Non
 
     axes[0].set_title("SU2 drag of risk-selected designs")
     axes[0].set_ylabel(r"$10^3 C_D$")
-    axes[0].text(0.02, 0.98, "Hatch = SU2 infeasible; missing = not verified",
+    axes[0].text(0.02, 0.98, "Hatch = strictly SU2 infeasible; missing = not verified",
                  transform=axes[0].transAxes,
                  va="top", ha="left", fontsize=9)
     if not su2_count:
         axes[0].text(0.5, 0.5, "No completed SU2 verification",
                      transform=axes[0].transAxes, ha="center", va="center")
-    axes[1].set_title("Surrogate mean and mean + 2 sample std")
+    axes[1].set_title(f"Surrogate mean and mean + {risk_multiplier:g} sample std")
     axes[1].set_ylabel(r"$10^3 C_D$")
     if not surrogate_count:
         axes[1].text(0.5, 0.5, "No feasible surrogate candidate",

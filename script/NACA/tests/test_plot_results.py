@@ -13,6 +13,8 @@ from script.NACA import plot_results
 
 def test_default_figures_path_is_in_run_directory() -> None:
     assert plot_results.DEFAULT_OUTPUT == plot_results.RUN_ROOT / "figures"
+    assert (plot_results.DEFAULT_OPTIMIZATION_ROOT
+            == plot_results.RUN_ROOT / "optimization_risk_8starts_3sigma")
 
 
 def _write_json(path: Path, document: dict) -> None:
@@ -171,6 +173,25 @@ def test_plot_accepts_completed_global_verification(tmp_path: Path) -> None:
     _write_json(risk_root / "verification.json", summary)
     paths = plot_results.render_plots(evaluation, risk_root, tmp_path / "figures")
     assert paths["risk_plot"].is_file()
+
+
+def test_plot_marks_strict_thickness_violation_despite_solver_tolerance(
+    tmp_path: Path,
+) -> None:
+    evaluation, risk_root = _inputs(tmp_path)
+    path = risk_root / "x4/output/verification.json"
+    verification = json.loads(path.read_text(encoding="utf-8"))
+    verification["result"]["su2"].update({
+        "feasible": True,
+        "maximum_thickness": 0.11999989,
+        "margins": {"lift": 0.001, "moment_z": 0.03,
+                    "maximum_thickness": -1.1e-7},
+    })
+    _write_json(path, verification)
+    rows = plot_results._risk_rows(risk_root, evaluation)
+    row = next(row for row in rows if row["scale"] == 4 and row["training"] == "output")
+    assert row["su2_feasible"] is True
+    assert row["su2_strict_feasible"] is False
 
 
 def test_plot_rejects_evaluation_from_other_models(tmp_path: Path) -> None:

@@ -47,7 +47,7 @@ from script.NACA.data_utility import _read_numeric_csv, canonicalize_surface
 from script.NACA.train_utility import _surface_quadrature_weights
 
 DEFAULT_DATA_ROOT = REPOSITORY_ROOT / "data" / "NACA" / "data"
-DEFAULT_OUTPUT_ROOT = DEFAULT_DATA_ROOT / "optimization_risk"
+DEFAULT_OUTPUT_ROOT = DEFAULT_DATA_ROOT / "optimization_risk_8starts_3sigma"
 SCALES = (1, 2, 4, 8)
 ARMS = ("diol", "output")
 SOURCE_TRAIN_TRIPLES = 24576
@@ -58,10 +58,11 @@ SEARCH_BOUND = 0.0025
 NORMALIZED_BOUND = SEARCH_BOUND / TRAINING_BOUND
 DIMENSION = 38
 SOBOL_SEED = 20260921
-SOBOL_STARTS = 64
+SOBOL_STARTS = 7
+HISTORICAL_IMPORTED_SOURCE_STARTS = 65
 MAX_ITERATIONS = 100
 FTOL = 1.0e-9
-RISK_MULTIPLIER = 2.0
+RISK_MULTIPLIER = 3.0
 # A public, predeclared conditioning scale. It is not fitted to this run.
 DRAG_SCALE = 0.02
 FEASIBILITY_TOLERANCE = 1.0e-6
@@ -71,6 +72,27 @@ SCALAR_KEYS = (
     "conservative_moment_z", "maximum_thickness", "objective",
     "cp_surface_relative_l1_disagreement",
 )
+
+
+@dataclass(frozen=True)
+class SearchSettings:
+    sobol_starts: int = SOBOL_STARTS
+    risk_multiplier: float = RISK_MULTIPLIER
+
+    def __post_init__(self) -> None:
+        if (isinstance(self.sobol_starts, bool)
+                or not isinstance(self.sobol_starts, int)
+                or self.sobol_starts != SOBOL_STARTS):
+            raise ValueError(f"sobol_starts is fixed at {SOBOL_STARTS}")
+        if self.risk_multiplier not in (2.0, 3.0):
+            raise ValueError("risk_multiplier must be 2 or 3")
+
+
+DEFAULT_SETTINGS = SearchSettings()
+
+
+def _objective_label(settings: SearchSettings) -> str:
+    return f"mean(CD)+{settings.risk_multiplier:g}*sample_std(CD)"
 
 
 def fit_normalized_geometry_map(
@@ -170,7 +192,7 @@ def ensemble_mean_std(values: Tensor) -> tuple[Tensor, Tensor]:
 
 
 class EnsembleProblem:
-    """Differentiable five-member mean(CD) + 2 sample-std(CD) search."""
+    """Differentiable five-member mean(CD) plus weighted sample-std(CD) search."""
 
     def __init__(
         self,
@@ -565,7 +587,8 @@ def prepare_inputs(data_root: Path) -> Inputs:
                   train_hashes, checkpoints, hashes)
 
 
-def _fingerprint(inputs: Inputs, scale: int, arm: str) -> dict[str, Any]:
+def _fingerprint(inputs: Inputs, scale: int, arm: str,
+                 settings: SearchSettings = DEFAULT_SETTINGS) -> dict[str, Any]:
     return {
         "schema_version": 1, "scale": scale, "arm": arm,
         "run_manifest_sha256": inputs.manifest_sha256,
@@ -578,21 +601,24 @@ def _fingerprint(inputs: Inputs, scale: int, arm: str) -> dict[str, Any]:
         "checkpoint_sha256": list(inputs.checkpoint_sha256[scale, arm]),
         "physical_bounds": [-SEARCH_BOUND, SEARCH_BOUND],
         "normalized_bounds": [-NORMALIZED_BOUND, NORMALIZED_BOUND],
-        "starts": 1 + SOBOL_STARTS, "sobol_seed": SOBOL_SEED,
+        "starts": 1 + settings.sobol_starts, "sobol_seed": SOBOL_SEED,
         "method": "SLSQP", "max_iterations": MAX_ITERATIONS, "ftol": FTOL,
-        "strategy": "mean_std", "risk_multiplier": RISK_MULTIPLIER,
+        "strategy": "mean_std", "risk_multiplier": settings.risk_multiplier,
         "objective_normalization_scale": DRAG_SCALE,
-        "constraints": "mean(CL)-2*sample_std(CL)>=0.327; mean(CMz)-2*sample_std(CMz)>=0; maximum thickness>=0.12",
+        "constraints": (f"mean(CL)-{settings.risk_multiplier:g}*sample_std(CL)>=0.327; "
+                        f"mean(CMz)-{settings.risk_multiplier:g}*sample_std(CMz)>=0; "
+                        "maximum thickness>=0.12"),
         "selection": "lowest risk objective among converged feasible endpoints, then feasible nonconverged",
     }
 
 
-def starts() -> np.ndarray:
-    """One baseline and the paper's 64 scrambled Sobol starts in [-0.5,0.5]."""
+def starts(sobol_starts: int = SOBOL_STARTS) -> np.ndarray:
+    """One baseline and the first seven of the fixed 64 Sobol points."""
+    SearchSettings(sobol_starts=sobol_starts)
     sobol = qmc.Sobol(d=DIMENSION, scramble=True, seed=SOBOL_SEED)
-    unit = sobol.random_base2(6)  # Exactly 2**6 = 64 starts.
+    unit = sobol.random_base2(6)  # Preserve the original 64-point parent sequence.
     return np.concatenate((np.zeros((1, DIMENSION), dtype=np.float64),
-                           NORMALIZED_BOUND * (2.0 * unit - 1.0)))
+                           NORMALIZED_BOUND * (2.0 * unit[:sobol_starts] - 1.0)))
 
 
 def select_record(records: list[dict[str, Any]]) -> int | None:
@@ -606,8 +632,9 @@ def select_record(records: list[dict[str, Any]]) -> int | None:
                                       row["start_index"]))["start_index"])
 
 
-def _validate_records(records: list[dict[str, Any]], *, complete: bool) -> None:
-    initial_points = starts()
+def _validate_records(records: list[dict[str, Any]], *, complete: bool,
+                      sobol_starts: int = SOBOL_STARTS) -> None:
+    initial_points = starts(sobol_starts)
     if len(records) > len(initial_points) or (complete and len(records) != len(initial_points)):
         raise ValueError("Saved search has an invalid start count")
     for index, row in enumerate(records):
@@ -631,16 +658,60 @@ def _validate_records(records: list[dict[str, Any]], *, complete: bool) -> None:
             raise ValueError(f"Saved start {index} has changed feasibility")
 
 
-def _validate_search(document: dict[str, Any], expected: dict[str, Any]) -> None:
+def _validate_search(document: dict[str, Any], expected: dict[str, Any],
+                     settings: SearchSettings = DEFAULT_SETTINGS) -> None:
     if (document.get("fingerprint") != expected
             or document.get("su2_calls_during_search") != 0
             or document.get("nearest_training_data_queries_during_search") != 0
-            or document.get("strategy") != "mean_std"):
+            or document.get("strategy") != "mean_std"
+            or document.get("objective") != _objective_label(settings)):
         raise ValueError("Search does not match frozen protocol and input hashes")
     records = document["records"]
-    _validate_records(records, complete=True)
+    _validate_records(records, complete=True, sobol_starts=settings.sobol_starts)
+    _validate_record_statistics(records, settings.risk_multiplier)
     if document["selected_start_index"] != select_record(records):
         raise ValueError("Saved surrogate selection changed")
+
+
+def _validate_record_statistics(records: list[dict[str, Any]],
+                                multiplier: float) -> None:
+    """Check arithmetic from five ensemble coefficients and scaled margins."""
+    for row in records:
+        values = row["surrogate"]
+        computed: dict[str, float] = {}
+        for name, member_key in (("drag", "member_drag"),
+                                 ("lift", "member_lift"),
+                                 ("moment_z", "member_moment_z")):
+            members = np.asarray(values[member_key], dtype=np.float64)
+            if members.shape != (len(SEEDS),) or not np.isfinite(members).all():
+                raise ValueError("Search record has invalid ensemble coefficients")
+            computed[f"mean_{name}"] = float(members.mean())
+            computed[f"std_{name}"] = float(np.sqrt(members.var(ddof=1) + 1.0e-16))
+        computed["robust_drag"] = (computed["mean_drag"]
+                                   + multiplier * computed["std_drag"])
+        computed["conservative_lift"] = (computed["mean_lift"]
+                                         - multiplier * computed["std_lift"])
+        computed["conservative_moment_z"] = (
+            computed["mean_moment_z"] - multiplier * computed["std_moment_z"]
+        )
+        computed["objective"] = computed["robust_drag"] / DRAG_SCALE
+        thickness = float(values["maximum_thickness"])
+        if not math.isfinite(thickness):
+            raise ValueError("Search record has invalid thickness")
+        margins = np.asarray(values["scaled_margins"], dtype=np.float64)
+        expected_margins = np.asarray([
+            (computed["conservative_lift"] - 0.327) / 0.327,
+            computed["conservative_moment_z"] / 0.03,
+            (thickness - 0.12) / 0.12,
+        ])
+        if (any(not math.isfinite(float(values[key])) for key in SCALAR_KEYS)
+                or any(not math.isfinite(float(values[key]))
+                or not np.isclose(values[key], result, rtol=2.0e-4, atol=3.0e-6)
+                for key, result in computed.items())
+                or margins.shape != (3,)
+                or not np.allclose(margins, expected_margins,
+                                   rtol=2.0e-4, atol=3.0e-6)):
+            raise ValueError("Search record disagrees with its ensemble statistics")
 
 
 def _group_dir(output_root: Path, scale: int, arm: str) -> Path:
@@ -687,15 +758,14 @@ def _search_start(problem: Any, initial: np.ndarray, index: int) -> dict[str, An
 
 def _search_group(output_root: Path, inputs: Inputs, scale: int, arm: str,
                   geometry: tuple[np.ndarray, np.ndarray, float],
-                  device: torch.device) -> dict[str, Any]:
-    from script.NACA.evaluate_ensembles import load_model
-
+                  device: torch.device,
+                  settings: SearchSettings = DEFAULT_SETTINGS) -> dict[str, Any]:
     directory = _group_dir(output_root, scale, arm)
-    expected = _fingerprint(inputs, scale, arm)
+    expected = _fingerprint(inputs, scale, arm, settings)
     completed = directory / "search.json"
     if completed.exists():
         document = _read_json(completed)
-        _validate_search(document, expected)
+        _validate_search(document, expected, settings)
         return document
     if (directory / "raw").exists() or (directory / "verification_progress.json").exists():
         raise RuntimeError(f"SU2 evidence exists before complete search: {directory}")
@@ -708,28 +778,37 @@ def _search_group(output_root: Path, inputs: Inputs, scale: int, arm: str,
     })
     if progress["fingerprint"] != expected:
         raise ValueError(f"Saved progress has different inputs: {progress_path}")
-    _validate_records(progress["records"], complete=False)
-    models = [load_model(path, device)[0].requires_grad_(False)
-              for path in inputs.checkpoints[scale, arm]]
-    limits = inputs.config["optimization"]["constraints"]
-    problem = EnsembleProblem(
-        models, geometry[0], geometry[1],
-        lift_min=float(limits["CL_min"]), moment_min=float(limits["CMz_min"]),
-        thickness_min=float(limits["maximum_thickness_over_chord_min"]),
-        aoa_deg=float(inputs.config["su2"]["angle_of_attack_deg"]),
-        drag_reference=DRAG_SCALE, device=device,
-        uncertainty_multiplier=RISK_MULTIPLIER,
-    )
-    initial_points = starts()
-    for index in range(len(progress["records"]), len(initial_points)):
-        started = time.perf_counter()
-        progress["records"].append(_search_start(problem, initial_points[index], index))
-        progress["completed_start_wall_seconds"] += time.perf_counter() - started
-        _write_json_atomic(progress_path, progress)
+    _validate_records(progress["records"], complete=False,
+                      sobol_starts=settings.sobol_starts)
+    if progress["records"]:
+        _validate_record_statistics(progress["records"], settings.risk_multiplier)
+    initial_points = starts(settings.sobol_starts)
+    if len(progress["records"]) < len(initial_points):
+        from script.NACA.evaluate_ensembles import load_model
+
+        models = [load_model(path, device)[0].requires_grad_(False)
+                  for path in inputs.checkpoints[scale, arm]]
+        limits = inputs.config["optimization"]["constraints"]
+        problem = EnsembleProblem(
+            models, geometry[0], geometry[1],
+            lift_min=float(limits["CL_min"]), moment_min=float(limits["CMz_min"]),
+            thickness_min=float(limits["maximum_thickness_over_chord_min"]),
+            aoa_deg=float(inputs.config["su2"]["angle_of_attack_deg"]),
+            drag_reference=DRAG_SCALE, device=device,
+            uncertainty_multiplier=settings.risk_multiplier,
+        )
+        for index in range(len(progress["records"]), len(initial_points)):
+            started = time.perf_counter()
+            progress["records"].append(_search_start(problem, initial_points[index], index))
+            progress["completed_start_wall_seconds"] += time.perf_counter() - started
+            _write_json_atomic(progress_path, progress)
+        del problem, models
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
     document = {
         "fingerprint": expected,
         "strategy": "mean_std",
-        "objective": "mean(CD)+2*sample_std(CD)",
+        "objective": _objective_label(settings),
         "geometry_basis_relative_residual": geometry[2],
         "search_wall_seconds": progress["completed_start_wall_seconds"],
         "search_wall_seconds_scope": "sum of completed starts across restarts",
@@ -738,12 +817,11 @@ def _search_group(output_root: Path, inputs: Inputs, scale: int, arm: str,
         "candidate_selection": "lowest risk objective among converged feasible endpoints, then feasible nonconverged",
         "selected_start_index": select_record(progress["records"]),
         "records": progress["records"],
+        **({"imported_prefix": progress["imported_prefix"]}
+           if "imported_prefix" in progress else {}),
     }
-    _validate_search(document, expected)
+    _validate_search(document, expected, settings)
     _write_once(completed, document)
-    del problem, models
-    if device.type == "cuda":
-        torch.cuda.empty_cache()
     return document
 
 
@@ -752,15 +830,64 @@ def _selected(document: dict[str, Any]) -> dict[str, Any] | None:
     return None if index is None else document["records"][index]
 
 
-def _expected_freeze(output_root: Path, inputs: Inputs) -> dict[str, Any]:
+def _validate_import_provenance(
+    imported: dict[tuple[int, str], dict[str, Any]], settings: SearchSettings,
+) -> dict[str, Any] | None:
+    """Validate the embedded historical claim without opening the old source."""
+    if not imported:
+        return None
+    if settings.risk_multiplier != 2.0 or len(imported) != len(SCALES) * len(ARMS):
+        raise ValueError("Imported prefix is only valid for a complete eight-group 2σ run")
+    expected_keys = {
+        "source_root", "source_global_freeze_sha256", "source_search_sha256",
+        "source_starts", "imported_start_indices",
+    }
+    roots: set[str] = set()
+    freeze_hashes: set[str] = set()
+    source_search_hashes: dict[str, dict[str, str]] = {}
+    for (scale, arm), document in imported.items():
+        provenance = document["imported_prefix"]
+        if not isinstance(provenance, dict) or set(provenance) != expected_keys:
+            raise ValueError(f"Invalid historical import provenance: x{scale} {arm}")
+        root = provenance["source_root"]
+        freeze_hash = provenance["source_global_freeze_sha256"]
+        search_hash = provenance["source_search_sha256"]
+        if (not isinstance(root, str) or not root
+                or not isinstance(freeze_hash, str)
+                or re.fullmatch(r"[0-9a-f]{64}", freeze_hash) is None
+                or not isinstance(search_hash, str)
+                or re.fullmatch(r"[0-9a-f]{64}", search_hash) is None
+                or provenance["source_starts"] != HISTORICAL_IMPORTED_SOURCE_STARTS
+                or provenance["imported_start_indices"] != list(range(8))):
+            raise ValueError(f"Invalid historical import provenance: x{scale} {arm}")
+        roots.add(root)
+        freeze_hashes.add(freeze_hash)
+        source_search_hashes.setdefault(str(scale), {})[arm] = search_hash
+    if len(roots) != 1 or len(freeze_hashes) != 1:
+        raise ValueError("Imported searches record inconsistent historical source identity")
+    return {
+        "source_root_recorded": next(iter(roots)),
+        "source_global_freeze_sha256": next(iter(freeze_hashes)),
+        "source_starts_recorded": HISTORICAL_IMPORTED_SOURCE_STARTS,
+        "imported_start_indices": list(range(8)),
+        "source_search_sha256_recorded": source_search_hashes,
+        "source_files_required": False,
+    }
+
+
+def _expected_freeze(output_root: Path, inputs: Inputs,
+                     settings: SearchSettings = DEFAULT_SETTINGS) -> dict[str, Any]:
     """Build the eight selections without reading any SU2 outcome."""
     searches: dict[str, Any] = {}
+    imported: dict[tuple[int, str], dict[str, Any]] = {}
     for scale in SCALES:
         searches[str(scale)] = {}
         for arm in ARMS:
             path = _group_dir(output_root, scale, arm) / "search.json"
             document = _read_json(path)
-            _validate_search(document, _fingerprint(inputs, scale, arm))
+            _validate_search(document, _fingerprint(inputs, scale, arm, settings), settings)
+            if "imported_prefix" in document:
+                imported[scale, arm] = document
             selected = _selected(document)
             searches[str(scale)][arm] = {
                 "search_sha256": _sha256(path),
@@ -769,6 +896,7 @@ def _expected_freeze(output_root: Path, inputs: Inputs) -> dict[str, Any]:
                     "physical_design_variables": selected["physical_design_variables"],
                 },
             }
+    _validate_import_provenance(imported, settings)
     return {
         "schema_version": 1,
         "run_manifest_sha256": inputs.manifest_sha256,
@@ -778,24 +906,28 @@ def _expected_freeze(output_root: Path, inputs: Inputs) -> dict[str, Any]:
         "strategy": "mean_std",
         "objective_normalization_scale": DRAG_SCALE,
         "searches": searches,
+        "sobol_starts": settings.sobol_starts,
+        "risk_multiplier": settings.risk_multiplier,
     }
 
 
-def _load_frozen(output_root: Path, inputs: Inputs) -> dict[str, Any]:
+def _load_frozen(output_root: Path, inputs: Inputs,
+                 settings: SearchSettings = DEFAULT_SETTINGS) -> dict[str, Any]:
     path = output_root / "frozen_searches.json"
     if not path.is_file():
         raise FileNotFoundError("Run search to freeze all eight groups before verify")
     frozen = _read_json(path)
-    if frozen != _expected_freeze(output_root, inputs):
+    if frozen != _expected_freeze(output_root, inputs, settings):
         raise ValueError("Frozen selections or one of the eight search hashes changed")
     return frozen
 
 
-def search(output_root: Path, inputs: Inputs, device_name: str) -> dict[str, Any]:
+def search(output_root: Path, inputs: Inputs, device_name: str,
+           settings: SearchSettings = DEFAULT_SETTINGS) -> dict[str, Any]:
     """Complete every surrogate search, then make the global freeze barrier."""
     with _output_lock(output_root):
         if (output_root / "frozen_searches.json").exists():
-            return _load_frozen(output_root, inputs)
+            return _load_frozen(output_root, inputs, settings)
         for scale in SCALES:
             for arm in ARMS:
                 directory = _group_dir(output_root, scale, arm)
@@ -807,8 +939,9 @@ def search(output_root: Path, inputs: Inputs, device_name: str) -> dict[str, Any
         device = torch.device(device_name)
         for scale in SCALES:
             for arm in ARMS:
-                _search_group(output_root, inputs, scale, arm, geometry, device)
-        frozen = _expected_freeze(output_root, inputs)
+                _search_group(output_root, inputs, scale, arm, geometry, device,
+                              settings)
+        frozen = _expected_freeze(output_root, inputs, settings)
         _write_once(output_root / "frozen_searches.json", frozen)
         return frozen
 
@@ -954,10 +1087,11 @@ def _verify_group(output_root: Path, inputs: Inputs, frozen: dict[str, Any],
 
 
 def verify(output_root: Path, inputs: Inputs, *, template: Path | None = None,
-           mesh: Path | None = None, binary_dir: Path | None = None) -> dict[str, Any]:
+           mesh: Path | None = None, binary_dir: Path | None = None,
+           settings: SearchSettings = DEFAULT_SETTINGS) -> dict[str, Any]:
     """Verify at most eight previously frozen candidates with direct SU2."""
     with _output_lock(output_root):
-        frozen = _load_frozen(output_root, inputs)  # Validate all eight first.
+        frozen = _load_frozen(output_root, inputs, settings)  # Validate all eight first.
         freeze_path = output_root / "frozen_searches.json"
         freeze_hash = _sha256(freeze_path)
         config = deepcopy(inputs.config)
@@ -1032,6 +1166,8 @@ def build_parser() -> argparse.ArgumentParser:
         command = commands.add_parser(name)
         command.add_argument("--data-root", type=Path, default=DEFAULT_DATA_ROOT)
         command.add_argument("--output-root", type=Path, default=DEFAULT_OUTPUT_ROOT)
+        command.add_argument("--risk-multiplier", type=float, default=RISK_MULTIPLIER,
+                             help="Sample standard-deviation multiplier: 3 by default, or 2")
         command.add_argument("--dry-run", action="store_true",
                              help="Validate inputs and show planned work without loading models or SU2")
         if name == "search":
@@ -1049,13 +1185,14 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    settings = SearchSettings(risk_multiplier=args.risk_multiplier)
     inputs = prepare_inputs(args.data_root)
     output_root = args.output_root.resolve()
     if args.dry_run:
         summary: dict[str, Any] = {
             "command": args.command, "groups": len(SCALES) * len(ARMS),
-            "starts_per_group": 1 + SOBOL_STARTS,
-            "objective": "mean(CD)+2*sample_std(CD)",
+            "starts_per_group": 1 + settings.sobol_starts,
+            "objective": _objective_label(settings),
             "objective_normalization_scale": DRAG_SCALE,
             "run_manifest_sha256": inputs.manifest_sha256,
             "subset_plan_sha256": inputs.subset_plan_sha256,
@@ -1065,18 +1202,28 @@ def main(argv: list[str] | None = None) -> int:
             "models_loaded": False, "su2_calls": 0,
         }
         if args.command == "verify" and summary["global_freeze_exists"]:
-            _load_frozen(output_root, inputs)
+            _load_frozen(output_root, inputs, settings)
             summary["global_freeze_valid"] = True
+            imported = {
+                (scale, arm): document
+                for scale in SCALES for arm in ARMS
+                if "imported_prefix" in (document := _read_json(
+                    _group_dir(output_root, scale, arm) / "search.json"))
+            }
+            provenance = _validate_import_provenance(imported, settings)
+            if provenance is not None:
+                summary["historical_import_provenance"] = provenance
         print(json.dumps(summary, indent=2))
         return 0
     if args.command == "search":
-        frozen = search(output_root, inputs, args.device)
+        frozen = search(output_root, inputs, args.device, settings)
         print(json.dumps({"frozen_searches": str(output_root / "frozen_searches.json"),
                           "groups": sum(len(row) for row in frozen["searches"].values())},
                          indent=2))
     else:
         result = verify(output_root, inputs, template=args.su2_template,
-                        mesh=args.su2_mesh, binary_dir=args.su2_bin)
+                        mesh=args.su2_mesh, binary_dir=args.su2_bin,
+                        settings=settings)
         print(json.dumps({"verification": str(output_root / "verification.json"),
                           "su2_forward_evaluations": result["su2_forward_evaluations"]},
                          indent=2))

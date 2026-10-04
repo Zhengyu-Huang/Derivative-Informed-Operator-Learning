@@ -1,0 +1,105 @@
+{
+  "schema_version": 2,
+  "name": "naca0012-local-triples-24576",
+  "seed": 20260920,
+  "su2": {
+    "version": "8.5.0",
+    "solver": "EULER",
+    "mach": 0.8,
+    "angle_of_attack_deg": 1.25,
+    "freestream_pressure_pa": 101325.0,
+    "freestream_temperature_k": 288.15,
+    "maximum_inner_iterations": 500,
+    "configured_residual_target_log10": -9.0,
+    "threads": 4,
+    "dataset_acceptance_residual_log10": -8.0,
+    "cleanup_successful_endpoint_meshes": true,
+    "dataset_only_overrides": {
+      "RESTART_SOL": "NO",
+      "OUTPUT_FILES": "(SURFACE_CSV)",
+      "VOLUME_OUTPUT": "(COORDINATES, SOLUTION, PRIMITIVE, PRESSURE_COEFF)",
+      "HISTORY_OUTPUT": "(ITER, RMS_RES, AERO_COEFF)",
+      "CFL_NUMBER": "1E3",
+      "ITER": "500",
+      "CONV_RESIDUAL_MINVAL": "-8"
+    }
+  },
+  "shape": {
+    "kind": "HICKS_HENNE",
+    "dimension": 38,
+    "parameter_order": "lower_0.05_to_0.95_then_upper_0.05_to_0.95",
+    "centers": [
+      0.05, 0.1, 0.15, 0.2, 0.25, 0.3, 0.35, 0.4, 0.45, 0.5,
+      0.55, 0.6, 0.65, 0.7, 0.75, 0.8, 0.85, 0.9, 0.95
+    ],
+    "surfaces": ["lower", "upper"],
+    "surface_points_per_branch": 256,
+    "primary_training_and_optimization_bounds_chords": [-0.005, 0.005]
+  },
+  "model": {
+    "dimension": 1,
+    "layers": 4,
+    "width": 64,
+    "modes": 32,
+    "padding": 16,
+    "input_channels": 3,
+    "output_channels": 2,
+    "projection_width": 128
+  },
+  "data": {
+    "local_pair_triples": {"train": 24576, "validation": 512},
+    "centered_triples": {"test": 64}
+  },
+  "local_pair_triple_transport": {
+    "time": 0.00125,
+    "rho": 0.9987507809245809,
+    "beta": 0.049968766269939825,
+    "parallel_endpoint_workers": 3,
+    "scramble_seed": 20260925,
+    "validation_scramble_seed": 20260920,
+    "secondary_direction_seed_offset": 1000003,
+    "baseline_consistency_relative_tolerance": 0.001,
+    "split_seed_offsets": {"train": 100, "validation": 101}
+  },
+  "centered_triple_transport": {
+    "time": 0.005,
+    "rho": 0.9950124791926823,
+    "beta": 0.09975052005293981,
+    "parallel_endpoint_workers": 3,
+    "scramble_seed": 20260920,
+    "split_seed_offsets": {"test": 102}
+  },
+  "large_generation": {
+    "shard_triples": 1024,
+    "candidate_pool_size": 32768,
+    "minimum_free_disk_gib": 25,
+    "training_enabled": false,
+    "optimization_enabled": false,
+    "sobol_balance_note": "Quality-based rejection may break exact Sobol net balance in the accepted rows",
+    "quality_policy": "Reject a whole triple when an endpoint fails geometry, mesh, or flow checks; keep attempted candidate indices and rejection reasons"
+  },
+  "training": {
+    "methods": ["diol", "output"],
+    "epochs": 500,
+    "batch_size_pairs": 16,
+    "base_lr": 0.001,
+    "weight_decay": 0.0001,
+    "lambda_df": 1.0,
+    "local_secant_edges": "all_three",
+    "functional_loss": {"lambda_drag": 0.0},
+    "scheduler": {
+      "kind": "one_cycle",
+      "div_factor": 2.0,
+      "final_div_factor": 100.0,
+      "pct_start": 0.2
+    }
+  },
+  "optimization": {
+    "moment_reference": [0.25, 0.0, 0.0],
+    "constraints": {
+      "CL_min": 0.327,
+      "CMz_min": 0.0,
+      "maximum_thickness_over_chord_min": 0.12
+    }
+  }
+}

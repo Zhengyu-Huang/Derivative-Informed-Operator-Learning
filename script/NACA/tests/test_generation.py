@@ -229,3 +229,99 @@ def test_small_full_generation_respects_fixed_candidate_pool(
     assert manifest["splits"]["test"]["sha256"] == heldout_hash
     with np.load(output / "train.npz", allow_pickle=False) as train:
         assert train["geometry_center"].shape == (4, 3, 256)
+
+
+def test_authenticated_training_prefix_import_resumes_without_training_solves(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+):
+    """Only authenticated old training shards are copied; held-outs are fresh."""
+    config = load_config(REPOSITORY_ROOT / "data" / "NACA" / "config.input.json")
+    config["data"]["local_pair_triples"] = {"train": 6, "validation": 2}
+    config["data"]["centered_triples"] = {"test": 2}
+    config["large_generation"].update(shard_triples=2, candidate_pool_size=16,
+                                      minimum_free_disk_gib=0)
+    old_recipe = tmp_path / "old_recipe.json"
+    old_recipe.write_text(json.dumps(config), encoding="utf-8")
+    assets = [tmp_path / name for name in ("mesh", "template", "cfd", "def")]
+    for asset in assets:
+        asset.write_bytes(b"fake solver fixture")
+    baseline = np.zeros((3, 256))
+    baseline[0], baseline[1], baseline[2] = (
+        0.06, -0.06, np.linspace(0, 1, 256))
+
+    class FakeRunner:
+        dimension = 38
+        residual_limit = -8.0
+        training_calls = 0
+        heldout_calls = 0
+
+        def __init__(self, recipe: dict, _workspace: Path):
+            self.basis = _shape_basis(recipe)
+            self.mesh_path, self.template_path, self.su2_cfd, self.su2_def = assets
+
+        def run(self, amplitude: np.ndarray, path: Path):
+            if "shards" in path.parts:
+                FakeRunner.training_calls += 1
+            else:
+                FakeRunner.heldout_calls += 1
+            geometry = baseline + np.einsum("d,dcp->cp", amplitude, self.basis)
+            return SimpleNamespace(
+                geometry=geometry, pressure=np.ones((2, 256)) * (0.5 + amplitude.sum()),
+                lift=0.33, drag=0.02, moment_z=0.01,
+                maximum_thickness=float((geometry[0] - geometry[1]).max()),
+                residual_log10=-9.0, iterations=50, wall_seconds=1.0,
+            )
+
+    monkeypatch.setattr(generate_data, "SU2EndpointRunner", FakeRunner)
+    old_output = tmp_path / "old"
+    old_output.mkdir()
+    args = SimpleNamespace(
+        config=old_recipe, output_dir=old_output, su2_template=None,
+        su2_mesh=None, su2_bin_dir=None, minimum_free_disk_gib=None,
+        training_triples=None, shard_triples=None, max_new_shards=None,
+        reuse_training_shards_from=None,
+    )
+    assert generate_data.generate(args)["training_triples"] == 6
+    assert FakeRunner.training_calls == 18
+    assert FakeRunner.heldout_calls == 12
+
+    config["data"]["local_pair_triples"]["train"] = 4
+    config["large_generation"]["candidate_pool_size"] = 8
+    new_recipe = tmp_path / "new_recipe.json"
+    new_recipe.write_text(json.dumps(config), encoding="utf-8")
+    output = tmp_path / "imported"
+    output.mkdir()
+    args.config = new_recipe
+    args.output_dir = output
+    args.reuse_training_shards_from = old_output
+    args.max_new_shards = 1
+    assert generate_data.generate(args) is None
+    assert FakeRunner.training_calls == 18
+    assert FakeRunner.heldout_calls == 24  # New validation/test were solved.
+    first = output / "shards" / "train_0000"
+    assert generate_data._sha256(first / "train.npz") == generate_data._sha256(
+        old_output / "shards" / "train_0000" / "train.npz")
+    assert json.loads((first / "metadata.json").read_text())["new_training_solver_calls"] == 0
+    args.max_new_shards = None
+    manifest = generate_data.generate(args)
+    assert manifest["training_import"]["imported_training_triples"] == 4
+    assert manifest["new_training_solver_calls"] == 0
+    assert FakeRunner.training_calls == 18
+    assert FakeRunner.heldout_calls == 24  # Held-outs and imported shards resumed.
+    protocol = json.loads((output / "protocol.json").read_text())
+    assert not protocol["fresh_training_solves"]
+    with np.load(old_output / "train.npz") as old, np.load(output / "train.npz") as new:
+        for field in ("candidate_indices", "amplitude_center", "pressure_center"):
+            np.testing.assert_array_equal(new[field], old[field][:4])
+
+    # Tampering with even one source shard must fail before any new SU2 call.
+    source_meta = old_output / "shards" / "train_0000" / "metadata.json"
+    altered = json.loads(source_meta.read_text())
+    altered["candidate_offset"] = 1
+    source_meta.write_text(json.dumps(altered), encoding="utf-8")
+    args.output_dir = tmp_path / "rejected"
+    args.output_dir.mkdir()
+    with pytest.raises(ValueError, match="metadata or SHA failed"):
+        generate_data.generate(args)
+    assert FakeRunner.heldout_calls == 24
+    assert not (args.output_dir / "test.npz").exists()
