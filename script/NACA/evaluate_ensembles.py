@@ -1,8 +1,9 @@
 """Evaluate the newly trained NACA FNO ensembles on their generated test set.
 
-The output is an arithmetic mean of five independently initialized FNOs,
-evaluated on the same test set for every scale and arm. This script reads the
-generated subsets and each run's ``best.pt``; it never trains or invokes SU2.
+The output contains errors of the arithmetic mean of five independently
+initialized FNOs and their sample predictive disagreement on the same test
+set for every scale and arm. This script reads the generated subsets and each
+run's ``best.pt``; it never trains or invokes SU2.
 """
 
 from __future__ import annotations
@@ -15,9 +16,18 @@ from typing import Any
 
 import torch
 from torch import nn
+from torch.func import jvp
+from torch.utils.data import DataLoader
 
 from src.fno1d import FNO1d, PhysicalFNO1d
-from .train_utility import TripleDataset, _metrics
+from .train_utility import (
+    SUFFIXES,
+    TripleDataset,
+    _device_batch,
+    _metrics,
+    _pressure_force_coefficients_batch,
+    _surface_sample_relative_l1_values,
+)
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -35,6 +45,12 @@ METRIC_KEYS = (
     "centered_jvp_surface_relative_l2",
     "drag_mean_sample_relative_error",
     "lift_mean_sample_relative_error",
+)
+DISAGREEMENT_KEYS = (
+    "cp_surface_sample_relative_l1_mean",
+    "centered_jvp_surface_sample_relative_l1_mean",
+    "drag_mean_sample_relative",
+    "lift_mean_sample_relative",
 )
 
 
@@ -73,6 +89,66 @@ class MeanFNO(nn.Module):
         return torch.stack([member(geometry) for member in self.members]).mean(dim=0)
 
 
+def _member_prediction_disagreement(
+    members: list[nn.Module], dataset: TripleDataset, *, batch_size: int,
+    device: torch.device, aoa_deg: float,
+) -> dict[str, float]:
+    """Aggregate pointwise five-member sample standard deviations on test.
+
+    These are relative prediction spreads, not standard deviations of the
+    members' test errors or error bars on the ensemble-mean error. Cp and JVP
+    use the same per-airfoil surface-relative L1 normalization as ``_metrics``;
+    CD and CL use the same per-airfoil true-coefficient denominator.
+    """
+    if len(members) != 5:
+        raise ValueError("Prediction disagreement requires five members")
+    cp_values: list[torch.Tensor] = []
+    jvp_values: list[torch.Tensor] = []
+    drag_values: list[torch.Tensor] = []
+    lift_values: list[torch.Tensor] = []
+    with torch.no_grad():
+        for cpu_batch in DataLoader(dataset, batch_size=batch_size, shuffle=False):
+            batch = _device_batch(cpu_batch, device)
+            for suffix in SUFFIXES:
+                geometry = batch[f"geometry_{suffix}"]
+                target = batch[f"pressure_{suffix}"]
+                predictions = torch.stack([member(geometry) for member in members])
+                cp_std = predictions.std(dim=0, correction=1)
+                cp_values.append(
+                    _surface_sample_relative_l1_values(cp_std, target, geometry).cpu()
+                )
+                forces = [
+                    _pressure_force_coefficients_batch(geometry, prediction, aoa_deg)
+                    for prediction in predictions
+                ]
+                lift_std = torch.stack([lift for lift, _ in forces]).std(dim=0, correction=1)
+                drag_std = torch.stack([drag for _, drag in forces]).std(dim=0, correction=1)
+                true_drag = batch[f"drag_{suffix}"]
+                true_lift = batch[f"lift_{suffix}"]
+                tiny = torch.finfo(true_drag.dtype).eps
+                drag_values.append((drag_std / true_drag.abs().clamp_min(tiny)).cpu())
+                lift_values.append((lift_std / true_lift.abs().clamp_min(tiny)).cpu())
+            center = batch["geometry_center"]
+            direction = batch["direction_center"]
+            tangents = torch.stack([
+                jvp(member, (center,), (direction,))[1] for member in members
+            ])
+            jvp_std = tangents.std(dim=0, correction=1)
+            jvp_values.append(
+                _surface_sample_relative_l1_values(
+                    jvp_std, batch["pressure_derivative_center"], center
+                ).cpu()
+            )
+    return {
+        "cp_surface_sample_relative_l1_mean": float(torch.cat(cp_values).double().mean()),
+        "centered_jvp_surface_sample_relative_l1_mean": float(
+            torch.cat(jvp_values).double().mean()
+        ),
+        "drag_mean_sample_relative": float(torch.cat(drag_values).double().mean()),
+        "lift_mean_sample_relative": float(torch.cat(lift_values).double().mean()),
+    }
+
+
 def _sha256(path: Path) -> str:
     with path.open("rb") as stream:
         return hashlib.file_digest(stream, "sha256").hexdigest()
@@ -108,14 +184,21 @@ def evaluate_group(scale: int, arm: str, device: torch.device, *,
             raise ValueError(f"Checkpoint method or seed differs from x{scale} {arm} seed{seed}: {path}")
         members.append(model.requires_grad_(False))
         checkpoint_hashes.append(checkpoint_sha256)
+    test = TripleDataset(test_path)
     mean_model = MeanFNO(members).to(device).eval()
-    metrics = _metrics(mean_model, TripleDataset(test_path), batch_size=batch_size,
+    metrics = _metrics(mean_model, test, batch_size=batch_size,
                        device=device, aoa_deg=1.25)
+    disagreement = _member_prediction_disagreement(
+        members, test, batch_size=batch_size, device=device, aoa_deg=1.25,
+    )
     return {
         "scale": scale, "arm": arm, "labels": 3072 * scale,
         "test_sha256": _sha256(test_path),
         "member_checkpoint_sha256": checkpoint_hashes,
         "test_metrics": {key: float(metrics[key]) for key in METRIC_KEYS},
+        "test_member_prediction_std": {
+            key: float(disagreement[key]) for key in DISAGREEMENT_KEYS
+        },
     }
 
 

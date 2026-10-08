@@ -57,6 +57,18 @@ python -m venv .venv
 
 `src/fno1d.py` 是可复用的模型；NACA 的两种数值训练方法在 `script/NACA/train_utility.py`，统一入口是 `train_fno.py`。`diol` 在每组三点的中心及两个邻点处计算 Cp 拟合损失，并在三条两两割线的中点计算方向导数/JVP 损失（`lambda_DF=1`）；`output` 对单点仅做 Cp 拟合（`lambda_DF=0`）。两者均不另加拖曳监督（`lambda_drag=0`），架构、训练 epoch 和随机种子计划相同。每组五个种子为 20260920–20260924，每个模型训练 500 epoch。
 
+这里的 **Cp 拟合损失和 JVP 损失都是逐翼型的表面加权 L1 相对误差**：先对每个翼型计算 $\sum_i w_i|\hat q_i-q_i|/\max(\sum_i w_i|q_i|,\epsilon)$，再对样本取平均；$w_i$ 是表面弧长积分权重，$\epsilon$ 为数值分母下限。Cp 项的 $q$ 是三个端点各自的 SU2 压力；JVP 项的 $q$ 是对应割线的 SU2 压力差，网络方向导数在该割线中点计算。`diol` 将两项相加，`output` 只使用 Cp 项；这里采用的不是 L2 相对误差。
+
+两种方法使用同一套 `data/NACA/config.input.json` 中的 FNO 结构参数；**每个模型均有 1,074,050 个可训练参数**，并非分别调整网络大小：
+
+| 结构 | 两种 FNO 的共同设置 |
+|---|---|
+| 输入与输出 | 输入为 `3×256`：上表面纵坐标、下表面纵坐标、弦向坐标；输出为 `2×256`：两表面的 Cp（每个表面 256 个采样位置）。 |
+| 主干 | 先用 `1×1` 卷积将 3 通道升至宽度 64，再接 4 个 FNO 块。每块将保留最低 32 个 rFFT 模态的频谱卷积与 `1×1` 局部卷积相加；前 3 块后使用 GELU。 |
+| 边界与投影 | 主干右侧补 16 个网格点，输出投影前裁掉；最后用 `1×1` 卷积按 `64→128→2` 投影，中间使用 GELU。 |
+
+输入与 Cp 按各自**训练集**的逐通道统计量标准化，并把统计量保存到权重中：DIOL 使用三点的全部端点，output 使用所选单点。优化器均为 Adam（权重衰减 `1e-4`），逐批采用 OneCycleLR（最高学习率 `1e-3`，`div_factor=2`、`final_div_factor=100`、升温阶段占 20%）。DIOL 每批 16 组三点，output 每批 48 个单点，对应相同的 48 个压力标签预算；`best.pt` 分别按各自验证总损失最低的 epoch 选取（DIOL 含 Cp 与 JVP，output 仅含 Cp）。
+
 如果只试 x1 的各一个模型：
 
 ```powershell
@@ -70,7 +82,7 @@ python -m venv .venv
 .\.venv\Scripts\python.exe -m script.NACA.train_fno --all --device cuda
 ```
 
-默认读取 `data/NACA/data/subsets/`，写入 `data/NACA/data/training/x{规模}/{diol,output}/seed{种子}/{diol,output}/`。每个模型的 `best.pt` 按验证损失选出供评估和优化，`last.pt` 用于相同协议的中断续训，`metrics.json` 包含测试误差。第二步结束后，**这些新 `best.pt` 就是第三、四步直接读取的权重**。
+默认读取 `data/NACA/data/subsets/`，写入 `data/NACA/data/training/x{规模}/{diol,output}/seed{种子}/{diol,output}/`。每个模型的 `best.pt` 按验证损失选出供评估和优化，`last.pt` 用于相同协议的中断续训，`metrics.json` 包含测试误差。其中本文使用的 Cp/JVP 主指标是逐翼型表面 L1 相对误差的平均，CD/CL 是逐样本绝对相对误差的平均；另存的 L2 指标仅用于诊断。第二步结束后，**这些新 `best.pt` 就是第三、四步直接读取的权重**。
 
 ## 3. 评估 ensemble
 
@@ -78,7 +90,7 @@ python -m venv .venv
 .\.venv\Scripts\python.exe -m script.NACA.evaluate_ensembles --device cuda
 ```
 
-评估器读取刚生成的八组测试子集和 40 个 `best.pt`，要求八组使用同一测试文件哈希，并核对每个权重与对应训练文件的哈希，输出 `data/NACA/data/ensemble_metrics.json`。报告给出五成员均值的相对 Cp/JVP/CD/CL 误差；测试集不用于选择训练轮数、风险系数或候选翼型。JVP 是沿测试三点的对称差分方向比较，不能仅凭较小 Cp 误差断言优化一定更好。
+评估器读取刚生成的八组测试子集和 40 个 `best.pt`，要求八组使用同一测试文件哈希，并核对每个权重与对应训练文件的哈希，输出 `data/NACA/data/ensemble_metrics.json`。`test_metrics` 给出五成员**均值预测**的相对 Cp/JVP/CD/CL 误差；`test_member_prediction_std` 给出同一测试输入上五成员**预测分歧**：对每个预测量先计算样本标准差 $s_q=\sqrt{\sum_{m=1}^{5}(q_m-\bar q)^2/4}$，不再除以 $\sqrt5$。Cp/JVP 在各表面点计算 $s_q$ 后，按逐翼型的表面相对 L1 归一化并平均；CD/CL 先分别积分每个成员的 Cp，再将系数的 $s_q$ 除以对应 SU2 真值的绝对值（数值上以机器精度为分母下限）并逐样本平均。作图步骤的 `accuracy.csv` 同时列出误差和分歧（均为百分数）。分歧不是单模型误差的标准差，也不是校准置信区间。测试集不用于选择训练轮数、风险系数或候选翼型。JVP 是沿测试三点的对称差分方向比较，不能仅凭较小 Cp 误差断言优化一定更好。
 
 ## 4. 三倍标准差的翼型优化
 
@@ -109,4 +121,4 @@ python -m venv .venv
   --optimization-root data/NACA/data/optimization_risk_8starts_3sigma
 ```
 
-作图器只读取本次 `ensemble_metrics.json` 与 `optimization_risk_8starts_3sigma/` 的冻结搜索和 SU2 验证结果，输出在 `data/NACA/data/figures/`。精度图比较 x1/x2/x4/x8 的 DIOL 与 output，优化图和 CSV **只展示加风险项的候选**，不插入 mean-only 控制。SU2 验证失败、无可行候选和负面结果也保留，不以其他候选补位。
+作图器只读取本次 `ensemble_metrics.json` 与 `optimization_risk_8starts_3sigma/` 的冻结搜索和 SU2 验证结果，默认将全部 PNG 和 CSV 输出到 `data/NACA/figures/`。精度图比较 x1/x2/x4/x8 的 DIOL 与 output，优化图和 CSV **只展示加风险项的候选**，不插入 mean-only 控制。SU2 验证失败、无可行候选和负面结果也保留，不以其他候选补位。

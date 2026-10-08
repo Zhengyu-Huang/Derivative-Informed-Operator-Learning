@@ -11,8 +11,8 @@ import pytest
 from script.NACA import plot_results
 
 
-def test_default_figures_path_is_in_run_directory() -> None:
-    assert plot_results.DEFAULT_OUTPUT == plot_results.RUN_ROOT / "figures"
+def test_default_figures_path_is_sibling_of_run_data_directory() -> None:
+    assert plot_results.DEFAULT_OUTPUT == plot_results.RUN_ROOT.parent / "figures"
     assert (plot_results.DEFAULT_OPTIMIZATION_ROOT
             == plot_results.RUN_ROOT / "optimization_risk_8starts_3sigma")
 
@@ -39,6 +39,10 @@ def _inputs(tmp_path: Path) -> tuple[Path, Path]:
                 "test_metrics": {
                     key: 0.01 * (index + 1)
                     for index, key in enumerate(plot_results.METRICS.values())
+                },
+                "test_member_prediction_std": {
+                    key: 0.001 * (index + 1)
+                    for index, key in enumerate(plot_results.PREDICTION_STD_METRICS.values())
                 },
             }
             no_candidate = scale == 1 and arm == "diol"
@@ -127,6 +131,7 @@ def test_plot_exports_fresh_risk_and_handles_missing_su2(tmp_path: Path) -> None
         accuracy_rows = list(csv.DictReader(stream))
     assert len(accuracy_rows) == 8
     assert float(accuracy_rows[0]["cp_l1_percent"]) == pytest.approx(1.0)
+    assert float(accuracy_rows[0]["cp_prediction_std_percent"]) == pytest.approx(0.1)
 
 
 def test_plot_rejects_changed_frozen_search_before_writing(tmp_path: Path) -> None:

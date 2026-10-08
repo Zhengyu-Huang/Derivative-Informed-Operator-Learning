@@ -33,7 +33,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 RUN_ROOT = PROJECT_ROOT / "data" / "NACA" / "data"
 DEFAULT_EVALUATION = RUN_ROOT / "ensemble_metrics.json"
 DEFAULT_OPTIMIZATION_ROOT = RUN_ROOT / "optimization_risk_8starts_3sigma"
-DEFAULT_OUTPUT = RUN_ROOT / "figures"
+DEFAULT_OUTPUT = RUN_ROOT.parent / "figures"
 SCALES = (1, 2, 4, 8)
 METHODS = ("diol", "output")
 STYLE = {
@@ -43,6 +43,8 @@ STYLE = {
 ACCURACY_COLUMNS = (
     "scale", "training", "labels", "cp_l1_percent", "cp_l2_percent",
     "jvp_l1_percent", "jvp_l2_percent", "drag_percent", "lift_percent",
+    "cp_prediction_std_percent", "jvp_prediction_std_percent",
+    "drag_prediction_std_percent", "lift_prediction_std_percent",
 )
 RISK_COLUMNS = (
     "scale", "training", "risk_multiplier", "verification_status", "selected_start_index", "surrogate_mean_drag",
@@ -58,6 +60,12 @@ METRICS = {
     "jvp_l2_percent": "centered_jvp_surface_relative_l2",
     "drag_percent": "drag_mean_sample_relative_error",
     "lift_percent": "lift_mean_sample_relative_error",
+}
+PREDICTION_STD_METRICS = {
+    "cp_prediction_std_percent": "cp_surface_sample_relative_l1_mean",
+    "jvp_prediction_std_percent": "centered_jvp_surface_sample_relative_l1_mean",
+    "drag_prediction_std_percent": "drag_mean_sample_relative",
+    "lift_prediction_std_percent": "lift_mean_sample_relative",
 }
 
 
@@ -88,6 +96,9 @@ def _accuracy_rows(evaluation_path: Path) -> list[dict[str, Any]]:
             metrics = group["test_metrics"]
             values = {column: float(metrics[key]) * 100.0
                       for column, key in METRICS.items()}
+            disagreement = group["test_member_prediction_std"]
+            values.update({column: float(disagreement[key]) * 100.0
+                           for column, key in PREDICTION_STD_METRICS.items()})
             if not all(math.isfinite(value) and value >= 0 for value in values.values()):
                 raise ValueError(f"Nonfinite ensemble metric: x{scale} {arm}")
             rows.append({"scale": scale, "training": arm, "labels": group["labels"],

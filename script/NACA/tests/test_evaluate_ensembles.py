@@ -38,6 +38,55 @@ def test_mean_fno_requires_five_members():
         MeanFNO([ConstantPressure(0.0)])
 
 
+def test_member_prediction_std_uses_sample_std_before_relative_aggregation():
+    class ScaledGeometryPressure(torch.nn.Module):
+        def __init__(self, scale: float):
+            super().__init__()
+            self.scale = scale
+
+        def forward(self, geometry: torch.Tensor) -> torch.Tensor:
+            return self.scale * geometry[:, :2]
+
+    class OneTriple:
+        def __init__(self):
+            x = torch.linspace(0.1, 0.9, 8)
+            upper = 0.1 * torch.sin(torch.pi * x)
+            self.geometry = torch.stack([upper, -upper, x])
+            self.pressure = self.geometry[:2]
+            self.direction = torch.stack([torch.ones_like(x),
+                                          torch.zeros_like(x), torch.zeros_like(x)])
+
+        def __len__(self):
+            return 1
+
+        def __getitem__(self, index):
+            assert index == 0
+            row = {
+                "direction_center": self.direction,
+                "pressure_derivative_center": self.direction[:2],
+            }
+            for suffix in evaluation.SUFFIXES:
+                row[f"geometry_{suffix}"] = self.geometry
+                row[f"pressure_{suffix}"] = self.pressure
+                row[f"drag_{suffix}"] = torch.tensor(1.0)
+                row[f"lift_{suffix}"] = torch.tensor(1.0)
+            return row
+
+    test = OneTriple()
+    members = [ScaledGeometryPressure(float(index)) for index in range(5)]
+    result = evaluation._member_prediction_disagreement(
+        members, test, batch_size=1, device=torch.device("cpu"), aoa_deg=1.25,
+    )
+    spread = torch.arange(5, dtype=torch.float32).std(correction=1).item()
+    assert result["cp_surface_sample_relative_l1_mean"] == pytest.approx(spread)
+    assert result["centered_jvp_surface_sample_relative_l1_mean"] == pytest.approx(spread)
+    lift, drag = evaluation._pressure_force_coefficients_batch(
+        test.geometry.unsqueeze(0), test.pressure.unsqueeze(0), 1.25,
+    )
+    assert result["drag_mean_sample_relative"] == pytest.approx(spread * abs(drag.item()))
+    assert result["lift_mean_sample_relative"] == pytest.approx(spread * abs(lift.item()))
+
+
 def test_evaluate_group_reads_generated_test_and_new_training_checkpoints(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -65,6 +114,12 @@ def test_evaluate_group_reads_generated_test_and_new_training_checkpoints(
         assert (batch_size, device, aoa_deg) == (4, torch.device("cpu"), 1.25)
         return {key: 0.125 for key in evaluation.METRIC_KEYS}
 
+    def fake_disagreement(members, dataset, *, batch_size, device, aoa_deg):
+        assert len(members) == 5
+        assert dataset == test_path
+        assert (batch_size, device, aoa_deg) == (4, torch.device("cpu"), 1.25)
+        return {key: 0.05 for key in evaluation.DISAGREEMENT_KEYS}
+
     for seed in evaluation.SEEDS:
         checkpoint = training_root / "x2" / "diol" / f"seed{seed}" / "diol" / "best.pt"
         checkpoint.parent.mkdir(parents=True)
@@ -77,6 +132,7 @@ def test_evaluate_group_reads_generated_test_and_new_training_checkpoints(
     monkeypatch.setattr(evaluation, "load_model", fake_load_model)
     monkeypatch.setattr(evaluation, "TripleDataset", lambda path: path)
     monkeypatch.setattr(evaluation, "_metrics", fake_metrics)
+    monkeypatch.setattr(evaluation, "_member_prediction_disagreement", fake_disagreement)
 
     row = evaluation.evaluate_group(
         2, "diol", torch.device("cpu"), data_root=data_root,
@@ -86,6 +142,9 @@ def test_evaluate_group_reads_generated_test_and_new_training_checkpoints(
     assert row["labels"] == 6144
     assert row["test_sha256"] == hashlib.sha256(test_path.read_bytes()).hexdigest()
     assert set(row["test_metrics"]) == set(evaluation.METRIC_KEYS)
+    assert row["test_member_prediction_std"] == {
+        key: 0.05 for key in evaluation.DISAGREEMENT_KEYS
+    }
 
 
 def test_evaluation_rejects_stale_checkpoint_data(tmp_path: Path) -> None:
