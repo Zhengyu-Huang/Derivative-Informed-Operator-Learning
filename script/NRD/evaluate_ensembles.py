@@ -20,7 +20,7 @@ if __package__ in (None, ""):
 
 from .data_utility import (
     _assert_subset_arrays, _read_subset_sources, _subset_expected_arrays,
-    atomic_write_json, authenticate_subsets, canonical_hash, file_sha256,
+    atomic_write_json, atomic_write_npz, authenticate_subsets, canonical_hash, file_sha256,
     load_subset_arrays, normalization_statistics, normalize_scale, normalize_scales,
     scale_label, scaled_triple_count,
 )
@@ -40,6 +40,132 @@ def _read_json(path):
     return json.loads(Path(path).read_text(encoding="utf-8"))
 
 
+def member_test_error_statistics(evaluation_report):
+    """Read five saved per-model test means, then summarize across models.
+
+    Only metrics/protocol JSON files are read. There is no model loading,
+    inference, PDE solve, or dependency on pointwise prediction archives.
+    """
+    def require(condition, message):
+        if not condition:
+            raise ValueError(message)
+
+    def positive_integer(value):
+        return not isinstance(value, bool) and isinstance(value, int) and value > 0
+
+    def authenticated_json(record, path_key, hash_key):
+        path, checksum = Path(record[path_key]).resolve(), record[hash_key]
+        require(path.is_file() and file_sha256(path) == checksum, f"Member test source SHA256 mismatch: {path}")
+        sources[str(path)] = checksum
+        return _read_json(path), path
+
+    report = evaluation_report
+    require(isinstance(report, dict) and report.get("status") == "complete"
+            and report.get("kind") == "NRD_five_member_physical_mean_evaluation",
+            "Member test statistics require a completed ensemble evaluation report")
+    mode = report.get("mode")
+    require(mode in {"formal", "smoke"}, "Missing evaluation mode")
+    scales = normalize_scales(report["scales"])
+    seeds = report.get("seeds")
+    require(isinstance(seeds, list) and len(seeds) == 5 and len(set(seeds)) == 5
+            and all(not isinstance(seed, bool) and isinstance(seed, int) and seed >= 0 for seed in seeds),
+            "Member test statistics require five distinct seeds")
+    require(mode != "formal" or tuple(seeds) == SEEDS, "Formal member statistics require the five fixed seeds")
+    test = report["test"]
+    endpoints, jvp_count = test.get("endpoint_count"), test.get("jvp_count", test.get("triples"))
+    require(positive_integer(endpoints) and positive_integer(jvp_count)
+            and endpoints == 3 * jvp_count and test.get("triples") == jvp_count,
+            "Inconsistent evaluation test sample counts")
+    require(mode != "formal" or (endpoints, jvp_count) == (192, 64), "Formal member statistics require 192 states and 64 JVPs")
+    rows = report.get("results")
+    require(isinstance(rows, list) and report.get("checkpoint_count") == 5 * len(rows),
+            "Evaluation checkpoint count differs from its groups")
+    expected_groups = {(scale, arm) for scale in scales for arm in ARMS}
+    actual_groups = [(normalize_scale(row["scale"]), row["arm"]) for row in rows]
+    require(len(actual_groups) == len(set(actual_groups)) and set(actual_groups) == expected_groups,
+            "Missing, duplicate, or unexpected member-statistics groups")
+    sources, results = {}, []
+    for row, (scale, arm) in zip(rows, actual_groups):
+        members = row.get("members")
+        require(isinstance(members, list) and len(members) == 5
+                and {member.get("seed") for member in members} == set(seeds)
+                and all(not isinstance(member.get("seed"), bool) for member in members),
+                f"Expected five distinct members for x{scale_label(scale)}/{arm}")
+        labels = row.get("training_forward_labels")
+        require(positive_integer(labels) and (mode != "formal" or labels == scaled_triple_count(3072, scale)),
+                "Invalid member-statistics training budget")
+        saved_members = []
+        for member in members:
+            seed = member["seed"]
+            require(normalize_scale(member.get("scale")) == scale and member.get("arm") == arm,
+                    "Evaluation member belongs to a different scale or arm")
+            metrics, metrics_path = authenticated_json(member, "metrics_file", "metrics_sha256")
+            envelope, protocol_path = authenticated_json(member, "protocol_file", "protocol_file_sha256")
+            protocol = envelope.get("protocol")
+            require(isinstance(protocol, dict) and envelope.get("protocol_hash") == canonical_hash(protocol)
+                    == member.get("protocol_hash") == metrics.get("protocol_hash"), "Member test protocol identity mismatch")
+            require(protocol.get("kind") == "NRD_FNO_training" and protocol.get("schema_version") == 1
+                    and normalize_scale(protocol.get("scale")) == scale
+                    and protocol.get("arm") == arm and protocol.get("seed") == seed,
+                    "Saved test metrics belong to a different training member")
+            require(protocol.get("dataset_fingerprint") == member.get("dataset_fingerprint") == report.get("dataset_fingerprint")
+                    and isinstance(report.get("dataset_fingerprint"), dict), "Member test dataset fingerprint mismatch")
+            epochs = metrics.get("epochs")
+            require(metrics.get("status") == "complete" and positive_integer(epochs)
+                    and metrics.get("completed_epochs") == epochs == member.get("epochs") == protocol.get("epochs")
+                    and (mode != "formal" or epochs == 500), "Member training is not complete at the required epoch count")
+            require(protocol.get("training_forward_labels") == member.get("training_forward_labels") == labels,
+                    "Member test metrics have a different training budget")
+            checkpoint_path = Path(member["checkpoint"]).resolve()
+            require(metrics_path.name == "metrics.json" and protocol_path == metrics_path.with_name("protocol.json")
+                    and checkpoint_path == metrics_path.with_name("best.pt")
+                    and metrics.get("best_checkpoint") == "best.pt"
+                    and isinstance(member.get("checkpoint_sha256"), str) and len(member["checkpoint_sha256"]) == 64
+                    and metrics.get("best_checkpoint_sha256") == member["checkpoint_sha256"],
+                    "Member test best-checkpoint identity mismatch")
+            require(positive_integer(metrics.get("best_epoch")) and metrics["best_epoch"] <= epochs
+                    and metrics["best_epoch"] == member.get("best_epoch")
+                    and metrics.get("best_validation_total") == member.get("best_validation_total"),
+                    "Member test best-checkpoint selection differs from the evaluation record")
+            individual_test = metrics.get("test")
+            require(isinstance(individual_test, dict)
+                    and positive_integer(individual_test.get("endpoint_count"))
+                    and positive_integer(individual_test.get("jvp_count"))
+                    and individual_test["endpoint_count"] == endpoints and individual_test["jvp_count"] == jvp_count,
+                    "Member test sample counts differ from the evaluation report")
+            values = {key: individual_test.get(key) for key in METRIC_KEYS}
+            require(all(not isinstance(value, bool) and isinstance(value, (int, float))
+                        and math.isfinite(value) and value >= 0 for value in values.values()),
+                    "Member test mean relative L2 errors must be finite and nonnegative")
+            saved_members.append({"seed": seed, "metrics_file": str(metrics_path),
+                "metrics_sha256": member["metrics_sha256"], "protocol_file": str(protocol_path),
+                "protocol_file_sha256": member["protocol_file_sha256"], "protocol_hash": member["protocol_hash"],
+                "checkpoint_sha256": member["checkpoint_sha256"], **{key: float(value) for key, value in values.items()}})
+        statistics = {}
+        for key in METRIC_KEYS:
+            values = np.asarray([member[key] for member in saved_members], dtype=np.float64)
+            shifted = values - values[0]
+            center = shifted.mean()
+            variance = float(np.square(shifted - center).sum() / 4.)
+            statistics[key] = {"values": values.tolist(), "mean": float(values[0] + center),
+                               "sample_variance": variance, "sample_std": float(np.sqrt(variance)), "count": 5, "ddof": 1}
+            require(all(math.isfinite(statistics[key][name]) for name in ("mean", "sample_variance", "sample_std")),
+                    "Nonfinite across-member test statistics")
+        results.append({"scale": scale, "arm": arm, "training_forward_labels": labels,
+                        "members": saved_members, "statistics": statistics})
+    return {"schema_version": 1, "kind": "NRD_member_test_error_statistics", "mode": mode,
+            "scales": list(scales), "member_count": 5, "ddof": 1, "unit": "relative_fraction",
+            "statistical_unit": "trained_model_test_mean_error", "test": {"endpoint_count": endpoints, "jvp_count": jvp_count},
+            "evaluation_report_hash": canonical_hash(report), "results": results,
+            "sources": [{"file": path, "sha256": checksum} for path, checksum in sorted(sources.items())],
+            "definitions": {"member_error": "each trained model's stored mean relative FE L2 error over all test inputs",
+                            "mean": "arithmetic mean of the five per-model test mean errors",
+                            "sample_variance": "sum of squared deviations of the five per-model means divided by 4 (ddof=1)",
+                            "sample_std": "square root of across-model sample variance; not a standard error or confidence interval",
+                            "statistical_unit": "trained model, not an individual test input",
+                            "pointwise_prediction_spread_used": False, "new_model_evaluations": 0, "new_PDE_solves": 0}}
+
+
 class PhysicalEnsemble(nn.Module):
     """Average physical outputs first; autodiff differentiates that same mean."""
 
@@ -56,13 +182,15 @@ class PhysicalEnsemble(nn.Module):
         return result / len(self.members)
 
 
-def evaluate_ensemble(ensemble, fields, states, metric, beta, batch_size=16):
+def evaluate_ensemble(ensemble, fields, states, metric, beta, batch_size=16, *, save_predictions=False):
     """Mean-prediction errors and sample predictive spread on the same inputs.
 
     Spread is the pointwise sample standard deviation of five physical member
     predictions (denominator 4), followed by a relative FE L2 norm per input.
     It is neither the standard deviation of member errors nor a standard error
     of the ensemble mean. All endpoints count equally; JVPs use each center.
+    Optional pointwise moments reuse these same forward/JVP evaluations and
+    retain test-triple order; no member is evaluated a second time for export.
     """
     if len(ensemble.members) != 5:
         raise ValueError("Evaluation requires exactly five ensemble members")
@@ -70,6 +198,8 @@ def evaluate_ensemble(ensemble, fields, states, metric, beta, batch_size=16):
         raise ValueError("beta must be finite and positive")
     if isinstance(batch_size, bool) or not isinstance(batch_size, int) or batch_size < 1:
         raise ValueError("batch_size must be a positive integer")
+    if not isinstance(save_predictions, bool):
+        raise ValueError("save_predictions must be boolean")
     fields, states = torch.as_tensor(fields), torch.as_tensor(states)
     if (fields.ndim != 4 or fields.shape[1] != 3 or fields.shape != states.shape
             or not len(fields) or not torch.isfinite(fields).all() or not torch.isfinite(states).all()):
@@ -81,6 +211,8 @@ def evaluate_ensemble(ensemble, fields, states, metric, beta, batch_size=16):
     if dtype not in (torch.float32, torch.float64):
         raise ValueError("Evaluation model must use float32 or float64 real fields")
     errors, spreads = {key: [] for key in METRIC_KEYS}, {key: [] for key in METRIC_KEYS}
+    moment_batches = {f"{kind}_{statistic}": [] for kind in ("state", "jvp")
+                      for statistic in ("mean", "sample_variance", "sample_std")} if save_predictions else None
     modes = [member.training for member in ensemble.members]
     was_training = ensemble.training
     ensemble.eval()
@@ -95,22 +227,38 @@ def evaluate_ensemble(ensemble, fields, states, metric, beta, batch_size=16):
                 tangents = torch.stack([jvp(member, (a[:, 0],), (direction,))[1]
                                         for member in ensemble.members])
                 targets = (u.flatten(0, 1), (u[:, 2] - u[:, 1]) / beta)
-                for key, values, target in zip(METRIC_KEYS, (predictions, tangents), targets):
+                for kind, key, values, target in zip(("state", "jvp"), METRIC_KEYS, (predictions, tangents), targets):
                     if values.shape != (5, *target.shape) or not torch.isfinite(values).all():
                         raise FloatingPointError(f"Invalid member predictions for {key}")
                     denominator = metric.norm(target).clamp_min(torch.finfo(dtype).eps)
-                    relative = metric.norm(values.mean(0) - target) / denominator
-                    relative_spread = metric.norm(values.std(dim=0, correction=1)) / denominator
+                    mean, std = values.mean(0), values.std(dim=0, correction=1)
+                    relative = metric.norm(mean - target) / denominator
+                    relative_spread = metric.norm(std) / denominator
                     if not torch.isfinite(relative).all() or not torch.isfinite(relative_spread).all():
                         raise FloatingPointError(f"Nonfinite ensemble metric: {key}")
                     errors[key].append(relative.cpu().double())
                     spreads[key].append(relative_spread.cpu().double())
+                    if save_predictions:
+                        # Variance is over members at each input/node, not the
+                        # square of an aggregated relative spread statistic.
+                        variance = values.var(dim=0, correction=1)
+                        for name, moment in (("mean", mean), ("sample_variance", variance), ("sample_std", std)):
+                            if (not torch.isfinite(moment).all()
+                                    or (name != "mean" and bool((moment < 0).any()))):
+                                raise FloatingPointError(f"Invalid pointwise prediction moment: {kind}_{name}")
+                            if kind == "state":
+                                moment = moment.reshape(len(a), 3, *a.shape[-2:])
+                            moment_batches[f"{kind}_{name}"].append(moment.detach().cpu().numpy())
     finally:
         ensemble.train(was_training)
         for member, mode in zip(ensemble.members, modes):
             member.train(mode)
-    return {"test_metrics": {key: float(torch.cat(values).mean()) for key, values in errors.items()},
-            "test_member_prediction_std": {key: float(torch.cat(values).mean()) for key, values in spreads.items()}}
+    result = {"test_metrics": {key: float(torch.cat(values).mean()) for key, values in errors.items()},
+              "test_member_prediction_std": {key: float(torch.cat(values).mean()) for key, values in spreads.items()}}
+    if save_predictions:
+        result["prediction_statistics_arrays"] = {key: np.concatenate(batches, axis=0)
+                                                   for key, batches in moment_batches.items()}
+    return result
 
 
 def _authenticate_materialized_groups(subsets_root, plan, scales, fingerprint):
@@ -295,7 +443,8 @@ def load_ensemble_members(training_root, scale, arm, seeds=SEEDS, *, device="cpu
 
 
 def run_evaluation(data_dir=DEFAULT_DATA, training_root=None, output_path=None, *, device="cuda",
-                   scales=SCALES, seeds=SEEDS, allow_incomplete_training=False, batch_size=16, subsets_dir=None):
+                   scales=SCALES, seeds=SEEDS, allow_incomplete_training=False, batch_size=16, subsets_dir=None,
+                   save_predictions=False):
     """Evaluate all ensemble means on the frozen centered test triples.
 
     Formal evaluation requires ten complete 500-epoch best checkpoints per
@@ -303,6 +452,8 @@ def run_evaluation(data_dir=DEFAULT_DATA, training_root=None, output_path=None, 
     formal cohort, not smoke. ``allow_incomplete_training`` labels the whole
     result as smoke and permits completed shorter runs.
     """
+    if not isinstance(save_predictions, bool):
+        raise ValueError("save_predictions must be boolean")
     scales, seeds = _selection(scales, seeds, allow_incomplete_training)
     root = Path(data_dir).resolve()
     training_root = Path(training_root).resolve() if training_root else root / "training"
@@ -345,7 +496,19 @@ def run_evaluation(data_dir=DEFAULT_DATA, training_root=None, output_path=None, 
                 training_root, scale, arm, seeds, device=device, dtype=torch.float32,
                 dataset_fingerprint=fingerprint, allow_incomplete_training=allow_incomplete_training,
                 subset_binding=bindings[(scale, arm)])
-            evaluated = evaluate_ensemble(ensemble, fields, states, metric, beta, batch_size=batch_size)
+            evaluated = evaluate_ensemble(ensemble, fields, states, metric, beta, batch_size=batch_size,
+                                          **({"save_predictions": True} if save_predictions else {}))
+            if save_predictions:
+                arrays = evaluated.pop("prediction_statistics_arrays")
+                target = output_path.parent / (output_path.stem + "_predictions") / f"x{scale_label(scale)}" / arm / "prediction_statistics.npz"
+                atomic_write_npz(target, **arrays)
+                test_file = f"x{scale_label(scale)}/{arm}/test.npz"
+                evaluated["prediction_statistics"] = {"file": str(target), "sha256": file_sha256(target),
+                    "arrays": {key: {"shape": list(value.shape), "dtype": str(value.dtype)} for key, value in arrays.items()},
+                    "test_file": str(subsets_root / test_file), "test_file_sha256": test_files[test_file],
+                    "member_count": 5, "ddof": 1, "state_member_order": ["center", "minus", "plus"],
+                    "jvp_input": "center", "beta": beta}
+                del arrays
             results.append({"scale": scale, "arm": arm, "members": members,
                             "training_forward_labels": members[0]["training_forward_labels"],
                             **evaluated})
@@ -378,6 +541,14 @@ def run_evaluation(data_dir=DEFAULT_DATA, training_root=None, output_path=None, 
               "code_sha256": {name: file_sha256(Path(__file__).with_name(name)) for name in
                               ("evaluate_ensembles.py", "train_utility.py", "data_utility.py")},
               "results": results}
+    if save_predictions:
+        report["definition"]["prediction_statistics"] = {
+            "mean": "pointwise arithmetic mean of five physical member predictions",
+            "sample_variance": "pointwise sum of squared member deviations from the mean divided by 4 (ddof=1)",
+            "sample_std": "pointwise sample standard deviation; not divided by sqrt(5)",
+            "units": "means and std use physical state/JVP units; variances use their squared physical units",
+            "order": "test-file record order; state endpoints center/minus/plus; JVP at each center along (a_plus-a_minus)/beta",
+            "not_squared_aggregate_spread": True, "additional_model_evaluations": 0}
     atomic_write_json(output_path, report)
     return report
 
@@ -393,12 +564,15 @@ def main(argv=None):
                         help="Explicit scale cohort; defaults to 0.25 0.5 1 2")
     parser.add_argument("--seeds", type=int, nargs="+", default=list(SEEDS))
     parser.add_argument("--batch-size", type=int, default=16)
+    parser.add_argument("--save-predictions", action="store_true",
+                        help="Save per-input physical state/JVP means, pointwise sample variances and standard deviations")
     parser.add_argument("--allow-incomplete-training", action="store_true",
                         help="Mark this result as smoke and allow complete shorter runs; --scales alone remains formal")
     args = parser.parse_args(argv)
     report = run_evaluation(args.data_dir, args.training_root, args.output_path, device=args.device,
                             scales=args.scales, seeds=args.seeds, batch_size=args.batch_size,
-                            allow_incomplete_training=args.allow_incomplete_training, subsets_dir=args.subsets_dir)
+                            allow_incomplete_training=args.allow_incomplete_training, subsets_dir=args.subsets_dir,
+                            save_predictions=args.save_predictions)
     print(json.dumps({key: report[key] for key in ("status", "mode", "checkpoint_count", "test", "pde_solves")}, indent=2))
     return report
 

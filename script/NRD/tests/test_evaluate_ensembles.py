@@ -474,3 +474,234 @@ def test_rehashed_reordered_export_cannot_claim_historical_source_binding(tmp_pa
     with pytest.raises(ValueError, match="authenticated source prefix"):
         evaluation._authenticate_materialized_groups(
             tmp_path, plan, evaluation.SCALES, plan["specification"]["source_fingerprint"])
+
+
+@pytest.mark.parametrize("batch_size", [1, 2, 8])
+def test_saved_pointwise_moments_match_numpy_and_keep_test_order_without_extra_calls(batch_size):
+    class Polynomial(nn.Module):
+        def __init__(self, coefficient, linear, offset):
+            super().__init__()
+            self.register_buffer("coefficient", torch.tensor(coefficient, dtype=torch.float64))
+            self.linear, self.offset, self.calls = linear, offset, 0
+
+        def forward(self, field):
+            self.calls += 1
+            return self.coefficient * field.square() + self.linear * field + self.offset
+
+    coefficients = np.array([0., .25, 1., 1.75, 2.])
+    linear = np.array([.2, .1, -.1, .4, -.3])
+    offsets = np.arange(5) * .01
+    models = [Polynomial(c, b, d) for c, b, d in zip(coefficients, linear, offsets)]
+    ensemble = evaluation.PhysicalEnsemble(models)
+    # Every triple, endpoint, and node is distinct. Five triples exercise a
+    # short final batch as well as batches spanning different triples.
+    fields = np.arange(5 * 3 * 4 * 4, dtype=np.float64).reshape(5, 3, 4, 4) / 100 + .2
+    states = fields**2 + .5 * fields
+    beta = .1
+    result = evaluation.evaluate_ensemble(ensemble, fields, states, FEML2(4), beta,
+                                           batch_size=batch_size, save_predictions=True)
+    arrays = result["prediction_statistics_arrays"]
+    expected_state = (coefficients[:, None, None, None, None] * fields[None]**2
+                      + linear[:, None, None, None, None] * fields[None]
+                      + offsets[:, None, None, None, None])
+    direction = (fields[:, 2] - fields[:, 1]) / beta
+    expected_jvp = (2 * coefficients[:, None, None, None] * fields[None, :, 0]
+                    + linear[:, None, None, None]) * direction[None]
+    expected_names = {f"{kind}_{stat}" for kind in ("state", "jvp")
+                      for stat in ("mean", "sample_variance", "sample_std")}
+    assert set(arrays) == expected_names
+    for kind, member_predictions in (("state", expected_state), ("jvp", expected_jvp)):
+        for name, expected in (("mean", np.mean(member_predictions, axis=0)),
+                               ("sample_variance", np.var(member_predictions, axis=0, ddof=1)),
+                               ("sample_std", np.std(member_predictions, axis=0, ddof=1))):
+            actual = arrays[f"{kind}_{name}"]
+            np.testing.assert_allclose(actual, expected, rtol=2e-14, atol=2e-14)
+            assert actual.dtype == np.float64 and actual.flags.c_contiguous
+    assert arrays["state_mean"].shape == (5, 3, 4, 4)
+    assert arrays["jvp_mean"].shape == (5, 4, 4)
+    assert all(member.calls == 2 * int(np.ceil(5 / batch_size)) for member in models)
+    baseline = evaluation.evaluate_ensemble(ensemble, fields, states, FEML2(4), beta, batch_size=batch_size)
+    assert result["test_metrics"] == baseline["test_metrics"]
+    assert result["test_member_prediction_std"] == baseline["test_member_prediction_std"]
+    assert set(baseline) == {"test_metrics", "test_member_prediction_std"}
+    assert not np.allclose(arrays["state_sample_variance"],
+                           result["test_member_prediction_std"][evaluation.METRIC_KEYS[0]]**2)
+
+
+def test_saved_statistics_npz_metadata_authenticates_arrays_and_test_order(inventory, tmp_path, monkeypatch):
+    from script.NRD.data_utility import atomic_write_npz, load_npz
+    training_root, fingerprint = inventory
+    rng = np.random.default_rng(701)
+    fields = rng.normal(size=(3, 3, 5, 5)).astype(np.float32)
+    states = rng.normal(size=fields.shape).astype(np.float32)
+    config = {"data": {"triple_dataset": {"test_time": .005}}}
+    monkeypatch.setattr(evaluation, "authenticate_subsets", lambda *a, **k:
+                        ({"plan_hash": "f" * 64}, config, fingerprint))
+    monkeypatch.setattr(evaluation, "load_subset_arrays", lambda *a: (fields, states))
+    subset_root = tmp_path / "subsets"
+    first = subset_root / "x1/diol/test.npz"
+    atomic_write_npz(first, log_diffusivity=fields, state=states, ids=np.array([3, 9, 15], dtype=np.int64))
+    second = subset_root / "x1/output/test.npz"
+    second.parent.mkdir(parents=True); second.write_bytes(first.read_bytes())
+    bind = evaluation._authenticate_materialized_groups
+    def bindings(root, plan, scales, source):
+        records, files = bind(root, plan, scales, source)
+        return records, {name: file_sha256(subset_root / name) for name in files}
+    monkeypatch.setattr(evaluation, "_authenticate_materialized_groups", bindings)
+    target = tmp_path / "saved_statistics.json"
+    report = evaluation.run_evaluation(tmp_path, training_root, target, device="cpu", scales=(1,),
+        allow_incomplete_training=True, batch_size=2, save_predictions=True)
+    for row in report["results"]:
+        record = row["prediction_statistics"]
+        path = Path(record["file"])
+        assert path == tmp_path / "saved_statistics_predictions" / "x1" / row["arm"] / "prediction_statistics.npz"
+        assert file_sha256(path) == record["sha256"]
+        assert file_sha256(record["test_file"]) == record["test_file_sha256"] == file_sha256(first)
+        assert record["ddof"] == 1 and record["member_count"] == 5
+        assert record["state_member_order"] == ["center", "minus", "plus"] and record["jvp_input"] == "center"
+        assert record["beta"] == report["test"]["beta"]
+        arrays = load_npz(path)
+        for key, value in arrays.items():
+            assert record["arrays"][key] == {"shape": list(value.shape), "dtype": str(value.dtype)}
+            assert np.isfinite(value).all() and value.dtype == np.float32
+            assert value.shape == ((3, 3, 5, 5) if key.startswith("state") else (3, 5, 5))
+        for kind in ("state", "jvp"):
+            np.testing.assert_allclose(arrays[f"{kind}_sample_std"]**2, arrays[f"{kind}_sample_variance"], rtol=3e-7, atol=1e-12)
+        assert set(row["test_metrics"]) == set(row["test_member_prediction_std"]) == set(evaluation.METRIC_KEYS)
+        assert "prediction_statistics_arrays" not in row
+    assert report["definition"]["prediction_statistics"]["not_squared_aggregate_spread"] is True
+    assert report["definition"]["prediction_statistics"]["additional_model_evaluations"] == 0
+    assert json.loads(target.read_text()) == report
+
+
+def test_save_predictions_cli_passes_the_optional_flag_without_changing_default(monkeypatch, capsys):
+    calls = []
+    def run(*args, save_predictions=False, **kwargs):
+        calls.append(save_predictions)
+        return {"status": "complete", "mode": "fixture", "checkpoint_count": 10, "test": {}, "pde_solves": 0}
+    monkeypatch.setattr(evaluation, "run_evaluation", run)
+    evaluation.main(["--scales", "1", "--device", "cpu"])
+    evaluation.main(["--scales", "1", "--device", "cpu", "--save-predictions"])
+    assert calls == [False, True]
+    capsys.readouterr()
+
+
+@pytest.fixture
+def member_error_report(tmp_path):
+    """Authenticated JSON metadata only: no weights, history, or NPZ exist."""
+    fingerprint = {"manifest_sha256": "a" * 64, "protocol_sha256": "b" * 64, "protocol_hash": "c" * 64}
+    report = {"kind": "NRD_five_member_physical_mean_evaluation", "status": "complete", "mode": "formal",
+              "scales": [1], "seeds": list(evaluation.SEEDS), "checkpoint_count": 10,
+              "dataset_fingerprint": fingerprint, "test": {"endpoint_count": 192, "triples": 64}, "results": []}
+    for arm in evaluation.ARMS:
+        row = {"scale": 1, "arm": arm, "training_forward_labels": 3072, "members": [],
+               "test_metrics": dict.fromkeys(evaluation.METRIC_KEYS, 98.),
+               "test_member_prediction_std": dict.fromkeys(evaluation.METRIC_KEYS, 76.),
+               "prediction_statistics": {"file": str(tmp_path / "nonexistent.npz"), "sha256": "d" * 64}}
+        for index, seed in enumerate(evaluation.SEEDS):
+            directory = tmp_path / "x1" / arm / f"seed{seed}"
+            protocol = {"schema_version": 1, "kind": "NRD_FNO_training", "scale": 1, "arm": arm,
+                        "seed": seed, "epochs": 500, "dataset_fingerprint": fingerprint,
+                        "training_forward_labels": 3072}
+            protocol_hash = canonical_hash(protocol)
+            means = ([.1, .2, .4, .8, 1.6][index], [1., .5, .25, .125, .0625][index]) if arm == "diol" else (.123456, .654321)
+            metrics = {"status": "complete", "epochs": 500, "completed_epochs": 500,
+                       "protocol_hash": protocol_hash, "best_checkpoint": "best.pt", "best_checkpoint_sha256": "e" * 64,
+                       "best_epoch": 401, "best_validation_total": .4,
+                       "test": {"endpoint_count": 192, "jvp_count": 64, **dict(zip(evaluation.METRIC_KEYS, means))}}
+            atomic_write_json(directory / "protocol.json", {"protocol": protocol, "protocol_hash": protocol_hash})
+            atomic_write_json(directory / "metrics.json", metrics)
+            row["members"].append({"seed": seed, "scale": 1, "arm": arm, "epochs": 500,
+                "dataset_fingerprint": fingerprint, "training_forward_labels": 3072,
+                "metrics_file": str(directory / "metrics.json"), "metrics_sha256": file_sha256(directory / "metrics.json"),
+                "protocol_file": str(directory / "protocol.json"), "protocol_file_sha256": file_sha256(directory / "protocol.json"),
+                "protocol_hash": protocol_hash, "checkpoint": str(directory / "best.pt"), "checkpoint_sha256": "e" * 64,
+                "best_epoch": 401, "best_validation_total": .4})
+        report["results"].append(row)
+    return report
+
+
+def test_member_error_statistics_use_five_model_means_and_are_read_only(member_error_report, tmp_path, monkeypatch):
+    before = {str(path): (path.read_bytes(), path.stat().st_mtime_ns) for path in tmp_path.rglob("*") if path.is_file()}
+    def forbidden(*args, **kwargs):
+        raise AssertionError("Statistics must not read predictions, load models, or write files")
+    monkeypatch.setattr(evaluation, "load_checkpoint", forbidden)
+    monkeypatch.setattr(torch, "load", forbidden)
+    monkeypatch.setattr(np, "load", forbidden)
+    monkeypatch.setattr(evaluation, "evaluate_ensemble", forbidden)
+    monkeypatch.setattr(evaluation, "atomic_write_json", forbidden)
+    monkeypatch.setattr(evaluation, "atomic_write_npz", forbidden)
+    result = evaluation.member_test_error_statistics(member_error_report)
+    assert result["member_count"] == 5 and result["ddof"] == 1
+    assert result["statistical_unit"] == "trained_model_test_mean_error"
+    assert result["test"] == {"endpoint_count": 192, "jvp_count": 64}
+    assert result["evaluation_report_hash"] == canonical_hash(member_error_report)
+    assert len(result["sources"]) == 20
+    assert result["definitions"]["pointwise_prediction_spread_used"] is False
+    assert result["definitions"]["new_model_evaluations"] == result["definitions"]["new_PDE_solves"] == 0
+    expected = ([.1, .2, .4, .8, 1.6], [1., .5, .25, .125, .0625])
+    for key, values in zip(evaluation.METRIC_KEYS, expected):
+        stats = result["results"][0]["statistics"][key]
+        assert stats["values"] == values and stats["count"] == 5 and stats["ddof"] == 1
+        assert stats["mean"] == pytest.approx(np.mean(values))
+        assert stats["sample_variance"] == pytest.approx(np.var(values, ddof=1))
+        assert stats["sample_std"] == pytest.approx(np.std(values, ddof=1))
+        assert stats["sample_variance"] != pytest.approx(np.var(values, ddof=0))
+        assert stats["sample_variance"] != 76. ** 2
+        assert stats["mean"] != 98.
+    for key, value in zip(evaluation.METRIC_KEYS, (.123456, .654321)):
+        stats = result["results"][1]["statistics"][key]
+        assert stats["mean"] == value
+        assert stats["sample_variance"] == stats["sample_std"] == 0.
+    assert before == {str(path): (path.read_bytes(), path.stat().st_mtime_ns) for path in tmp_path.rglob("*") if path.is_file()}
+
+
+@pytest.mark.parametrize("change", ["hash", "missing", "duplicate_seed", "scale", "arm", "group", "protocol_hash"])
+def test_member_error_statistics_reject_broken_authentication(member_error_report, change):
+    row = member_error_report["results"][0]
+    member = row["members"][0]
+    if change == "hash":
+        Path(member["metrics_file"]).write_text("{}", encoding="utf-8")
+    elif change == "missing":
+        row["members"].pop()
+    elif change == "duplicate_seed":
+        member["seed"] = row["members"][1]["seed"]
+    elif change in {"scale", "arm"}:
+        member[change] = .5 if change == "scale" else "output"
+    elif change == "group":
+        member_error_report["results"].pop()
+        member_error_report["checkpoint_count"] = 5
+    else:
+        envelope = json.loads(Path(member["protocol_file"]).read_text())
+        envelope["protocol_hash"] = "f" * 64
+        atomic_write_json(member["protocol_file"], envelope)
+        member["protocol_file_sha256"] = file_sha256(member["protocol_file"])
+    with pytest.raises(ValueError):
+        evaluation.member_test_error_statistics(member_error_report)
+
+
+@pytest.mark.parametrize("change", ["status", "epoch", "checkpoint", "best_epoch", "endpoints", "jvp_count",
+                                    "negative_error", "nonfinite_error", "boolean_error"])
+def test_member_error_statistics_reject_rehashed_incompatible_metrics(member_error_report, change):
+    member = member_error_report["results"][0]["members"][0]
+    path = Path(member["metrics_file"])
+    metrics = json.loads(path.read_text())
+    if change == "status":
+        metrics["status"] = "training"
+    elif change == "epoch":
+        metrics["completed_epochs"] = 499
+    elif change == "checkpoint":
+        metrics["best_checkpoint_sha256"] = "f" * 64
+    elif change == "best_epoch":
+        metrics["best_epoch"] = 400
+    elif change == "endpoints":
+        metrics["test"]["endpoint_count"] = 191
+    elif change == "jvp_count":
+        metrics["test"]["jvp_count"] = 63
+    else:
+        metrics["test"][evaluation.METRIC_KEYS[0]] = {"negative_error": -1., "nonfinite_error": float("inf"), "boolean_error": True}[change]
+    # Deliberately allow malformed nonfinite JSON in this rejection fixture.
+    path.write_text(json.dumps(metrics), encoding="utf-8")
+    member["metrics_sha256"] = file_sha256(path)
+    with pytest.raises(ValueError):
+        evaluation.member_test_error_statistics(member_error_report)

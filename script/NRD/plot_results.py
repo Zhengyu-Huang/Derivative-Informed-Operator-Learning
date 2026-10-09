@@ -48,9 +48,10 @@ VISUALIZATION_STREAM = 50  # Independent of training, held-out data, and noise.
 
 
 def _draw_panel(figure, axes, triangulation, values, title, *, cax=None,
-                contours=True, title_size=15, colorbar_ticks=None):
+                contours=True, title_size=15, colorbar_ticks=None, color_limits=None):
     values = np.asarray(values).ravel()
-    low, high = float(values.min()), float(values.max())
+    low, high = ((float(values.min()), float(values.max())) if color_limits is None
+                 else color_limits)
     if low == high:
         low, high = low - 0.5, high + 0.5
     levels = np.linspace(low, high, 65)
@@ -96,17 +97,17 @@ def visualization_sample(config, output_dir=DEFAULT_OUTPUT, *, seed=None, sample
 
     output_dir = Path(output_dir).resolve()
     output_dir.mkdir(parents=True, exist_ok=True)
-    stem = output_dir / "visualization_sample"
+    stem = output_dir / "NRD_visualization_sample"
     files = {extension: str(stem.with_suffix("." + extension))
              for extension in ("png", "svg", "json")}
     with plt.rc_context({"font.family": "serif", "font.serif": ["DejaVu Serif"],
                          "mathtext.fontset": "dejavuserif", "text.usetex": False,
                          "svg.fonttype": "none", "figure.facecolor": "white"}):
-        figure, axes = plt.subplots(1, 3, figsize=(11.6, 4.0), layout="constrained")
+        figure, axes = plt.subplots(1, 3, figsize=(12, 4.0), layout="constrained")
         try:
             for ax, values, title in zip(axes, (source, parameter, state),
-                                        ("Source Term", "Log-Diffusivity\nField (Input)",
-                                         "PDE Solution\nwith Observations")):
+                                        (r"Source term ($f$)", r"Log-diffusivity field ($a$)",
+                                         r"PDE solution ($u$)")):
                 _draw_panel(figure, ax, triangulation, values, title)
             markers = axes[2].scatter(sensors[:, 0], sensors[:, 1], s=13,
                                       facecolors="none", edgecolors="white",
@@ -321,16 +322,24 @@ def _write_csv(path, rows):
     return str(path)
 
 
-def _read_evaluation(path):
+def _read_evaluation(path, *, authenticate_history=True):
     report = _read_json(path)
     if report.get("kind") != "NRD_five_member_physical_mean_evaluation" or report.get("status") != "complete":
         raise ValueError("Not a completed physical ensemble evaluation")
     for entry in report["results"]:
         if len(entry["members"]) != 5:
             raise ValueError("Evaluation does not contain five ensemble members")
+        statistics = entry.get("prediction_statistics")
+        if statistics is not None:
+            if (not isinstance(statistics, dict) or not isinstance(statistics.get("file"), str)
+                    or not Path(statistics["file"]).is_absolute() or not Path(statistics["file"]).is_file()
+                    or file_sha256(statistics["file"]) != statistics.get("sha256")):
+                raise ValueError("Evaluation prediction statistics checksum mismatch")
         for member in entry["members"]:
             for key, hash_key in (("checkpoint", "checkpoint_sha256"), ("metrics_file", "metrics_sha256"),
                                   ("history_file", "history_sha256")):
+                if key == "history_file" and not authenticate_history:
+                    continue
                 if key in member and file_sha256(member[key]) != member[hash_key]:
                     raise ValueError(f"Evaluation source checksum mismatch: {member[key]}")
     return report
@@ -755,6 +764,366 @@ def _memberwise_error_statistics(record, selections, *, scale, arm):
         "sample_variance_percentage_points_squared": 10000*variance if complete else None,
         "sample_std_percentage_points": 100*std if complete else None}
     return single_rows, summary
+
+
+def ensemble_inversion(results_dir=DEFAULT_RESULTS, output_dir=DEFAULT_OUTPUT, *,
+                       surrogate_results_dir=None, member_predictions_dir=None,
+                       additional_surrogate_results_dirs=(), scales=COMPARISON_SCALES, scale=2, dpi=250):
+    """Plot one ensemble MAP scale and tabulate all requested frozen scales.
+
+    The surrogate-mean and true-PDE objectives at each ensemble MAP use the same
+    input and prior. All arrays are read from authenticated saved results; the
+    member prediction export binds the cohorts and checks the saved mean only.
+    """
+    from .optimize_risk import SEEDS, read_frozen_candidates, read_true_validation, read_member_predictions
+    if isinstance(dpi, bool) or not isinstance(dpi, int) or dpi <= 0:
+        raise ValueError("dpi must be a positive integer")
+    scale, scales = normalize_scale(scale), normalize_scales(scales)
+    if scale not in scales:
+        raise ValueError("The plotted --scale must be included in --scales")
+    reference, output = Path(results_dir).resolve(), Path(output_dir).resolve()
+    primary = (Path(surrogate_results_dir).resolve() if surrogate_results_dir is not None
+               else reference.parent / f"optimization_map_x{scale_label(scale)}_8starts")
+    predictions = (Path(member_predictions_dir).resolve() if member_predictions_dir is not None
+                   else reference.parent / "member_predictions_at_ensemble_map")
+    prediction_protocol, prediction_report = read_member_predictions(predictions)
+    specification = prediction_protocol["specification"]
+    expected = {f"x{scale_label(value)}/{arm}" for value in scales for arm in ("output", "diol")}
+    if (prediction_report.get("status") != "complete" or specification.get("member_count") != 5
+            or specification.get("input_kind") != "selected_ensemble_MAP_same_input"
+            or not expected.issubset(prediction_report["groups"])
+            or not expected.issubset(specification["groups"])):
+        raise ValueError("Ensemble inversion requires complete same-input predictions for every requested scale")
+    source_roots = {Path(path).resolve() for path in specification["source_roots"]}
+    roots = [primary, *(Path(path).resolve() for path in additional_surrogate_results_dirs)]
+    if len(roots) != len(set(roots)):
+        raise ValueError("Duplicate surrogate result directories")
+    if any(root not in source_roots for root in roots):
+        raise ValueError("Requested surrogate directory is absent from the authenticated prediction sources")
+    if any(Path(specification["groups"][f"x{scale_label(scale)}/{arm}"]["source_root"]).resolve() != primary
+           for arm in ("output", "diol")):
+        raise ValueError("The plotted scale is not bound to the requested surrogate directory")
+    for group in sorted(expected):
+        root = Path(specification["groups"][group]["source_root"]).resolve()
+        if root not in source_roots:
+            raise ValueError("Prediction group uses an unregistered source directory")
+        if root not in roots:
+            roots.append(root)
+
+    groups, cohorts, mode = {}, [], None
+    for root in roots:
+        protocol, frozen, freeze_hash = read_frozen_candidates(root)
+        validation = read_true_validation(root)
+        current_mode = "formal" if protocol["formal_experiment"] else "smoke"
+        if (protocol.get("risk", 0) != 0 or validation.get("status") != "complete"
+                or protocol["reference"] != specification["reference"]
+                or protocol["dataset_fingerprint"] != specification["dataset_fingerprint"]
+                or (mode is not None and mode != current_mode)
+                or set(frozen["groups"]) != set(validation["groups"])):
+            raise ValueError("Frozen cohorts use different references, data, risk, mode or incomplete validation")
+        _check_surrogate_reference(protocol, reference)
+        overlap = set(groups).intersection(frozen["groups"])
+        if overlap:
+            raise ValueError(f"Duplicate frozen MAP groups across cohorts: {sorted(overlap)}")
+        mode = current_mode
+        for group, selected in frozen["groups"].items():
+            members, checked = protocol["members"].get(group, []), validation["groups"][group]
+            if ([member["seed"] for member in members] != list(SEEDS)
+                    or checked.get("status") != "verified" or selected.get("map_file") is None
+                    or checked["selected_start"] != selected["selected_start"]):
+                raise ValueError(f"All five networks and completed same-input PDE verification are required: {group}")
+            groups[group] = (root, protocol, selected, checked, freeze_hash)
+        cohorts.append({"directory": str(root), "freeze_hash": freeze_hash})
+    if not expected.issubset(groups):
+        raise ValueError("Missing requested frozen ensemble MAP groups")
+    if mode == "smoke" and output.is_relative_to(DEFAULT_OUTPUT.resolve()):
+        raise ValueError("Smoke inverse plots require a separate output directory")
+
+    def checked_arrays(directory, filename, checksum):
+        path = (directory / filename).resolve()
+        if not path.is_relative_to(directory) or not path.is_file() or file_sha256(path) != checksum:
+            raise ValueError(f"Inversion input failed its SHA-256 or path check: {path}")
+        return load_npz(path), path
+
+    envelope, report = _read_json(reference / "protocol.json"), _read_json(reference / "report.json")
+    digest = canonical_hash(envelope["protocol"])
+    observation = report["inputs"]["observations"]
+    if (envelope["protocol_hash"] != digest or report["protocol_hash"] != digest
+            or observation["protocol_hash"] != digest):
+        raise ValueError("PDE-MAP report or observations differ from the frozen protocol")
+    data, _ = checked_arrays(reference, observation["file"], observation["sha256"])
+    pde, _ = checked_arrays(reference, report["map_file"], report["map_sha256"])
+    if int(pde["selected_start"]) != report["selected_start"]:
+        raise ValueError("PDE-MAP field differs from its selected start")
+    solver = make_solver(envelope["protocol"]["config"])
+    H = observation_matrix(solver.nodes, data["observation_coordinates"])
+    shape, y, sigma = (solver.n, solver.n), data["observations"], float(data["noise_std"])
+    fields = {"true": data["log_diffusivity"], "pde": pde["log_diffusivity"]}
+    if (any(field.shape != shape or not np.isfinite(field).all() for field in fields.values())
+            or pde["state"].shape != shape or not np.isfinite(pde["state"]).all()
+            or pde["xi"].ndim != 1 or not np.isfinite(pde["xi"]).all()
+            or y.shape != (H.shape[0],) or not np.isfinite(y).all()
+            or not np.isfinite(sigma) or sigma <= 0
+            or sigma != specification["observation_noise_std"]
+            or not np.allclose(H @ pde["state"].ravel(), pde["predicted_observations"], rtol=1e-11, atol=1e-12)):
+        raise ValueError("Invalid PDE-MAP field, observations, whitened coordinates or noise")
+    pde_field = np.asarray(fields["pde"], dtype=np.float64).ravel()
+    denominator = float(pde_field @ (solver.mass_matrix @ pde_field))
+    if not np.isfinite(denominator) or denominator <= 0:
+        raise ValueError("PDE-MAP parameter field must have a positive finite FE L2 norm")
+
+    def objective_row(state, xi, *, current_scale, arm, row_type, input_kind, selected_start, labels=None):
+        residual = (H @ state.ravel()-y)/sigma
+        misfit, prior = .5*float(residual @ residual), .5*float(xi @ xi)
+        return {"scale": current_scale, "arm": arm, "training_forward_labels": labels,
+                "row_type": row_type, "input_kind": input_kind, "selected_start": selected_start,
+                "data_misfit": misfit, "prior_penalty": prior, "objective": misfit+prior,
+                "additive_normalization_constant_omitted": True}
+
+    reference_row = objective_row(pde["state"], pde["xi"], current_scale=None, arm="PDE_MAP",
+        row_type="reference", input_kind="PDE_MAP", selected_start=report["selected_start"])
+    reference_value = reference_row["objective"]
+    if not np.isclose(reference_value, report["selected_objective"], rtol=1e-10, atol=1e-10):
+        raise ValueError("Recomputed PDE-MAP objective differs from its saved result")
+    objectives, errors = [reference_row], []
+    for current_scale in scales:
+        for arm in ("output", "diol"):
+            group = f"x{scale_label(current_scale)}/{arm}"
+            root, protocol, selected, checked, freeze_hash = groups[group]
+            record, binding = prediction_report["groups"][group], specification["groups"][group]
+            members = protocol["members"][group]
+            budgets = [member["protocol"]["training_forward_labels"] for member in members]
+            labels = budgets[0]
+            if (isinstance(labels, bool) or not isinstance(labels, int) or labels <= 0
+                    or any(value != labels for value in budgets)
+                    or Path(binding["source_root"]).resolve() != root or binding["freeze_hash"] != freeze_hash
+                    or binding["source_protocol_hash"] != canonical_hash(protocol)
+                    or binding["source_validation_report_sha256"] != file_sha256(root / "true_validation/report.json")
+                    or binding["members"] != members
+                    or record["selected_start"] != selected["selected_start"]
+                    or binding["selected_start"] != selected["selected_start"] or record["noise_std"] != sigma):
+                raise ValueError(f"Predictions or training budget differ from the requested frozen ensemble MAP: {group}")
+            candidate, path = checked_arrays(root, selected["map_file"], selected["files"][selected["map_file"]])
+            true_state, _ = checked_arrays(root / "true_validation" / group, checked["file"], checked["sha256"])
+            arrays, _ = checked_arrays(predictions, record["arrays_file"], record["arrays_sha256"])
+            if (Path(binding["selected_map_file"]).resolve() != path
+                    or binding["selected_map_sha256"] != selected["files"][selected["map_file"]]
+                    or int(candidate["selected_start"]) != selected["selected_start"]
+                    or not np.array_equal(arrays["seeds"], SEEDS)
+                    or candidate["xi"].shape != pde["xi"].shape or not np.isfinite(candidate["xi"]).all()
+                    or candidate["log_diffusivity"].shape != shape or not np.isfinite(candidate["log_diffusivity"]).all()
+                    or not np.array_equal(arrays["xi"], candidate["xi"])
+                    or not np.array_equal(arrays["log_diffusivity"], candidate["log_diffusivity"])
+                    or not np.array_equal(true_state["xi"], candidate["xi"])
+                    or not np.array_equal(true_state["log_diffusivity"], candidate["log_diffusivity"])
+                    or not np.array_equal(arrays["observed_data"], y)
+                    or not np.array_equal(arrays["observation_coordinates"], data["observation_coordinates"])
+                    or arrays["member_states"].shape != (5, *shape)
+                    or not np.isfinite(arrays["member_states"]).all()
+                    or arrays["mean_state"].shape != shape
+                    or arrays["mean_observations"].shape != y.shape
+                    or not np.allclose(arrays["mean_state"], arrays["member_states"].mean(axis=0), rtol=1e-11, atol=1e-12)
+                    or not np.allclose(arrays["mean_state"], candidate["surrogate_state"], rtol=1e-10, atol=1e-12)
+                    or not np.allclose(arrays["mean_observations"], candidate["predicted_observations"], rtol=1e-10, atol=1e-12)):
+                raise ValueError(f"Saved predictions or PDE verification use a different ensemble input: {group}")
+            for saved, state_key in ((candidate, "surrogate_state"), (true_state, "state")):
+                if (saved[state_key].shape != shape or not np.isfinite(saved[state_key]).all()
+                        or saved["predicted_observations"].shape != y.shape
+                        or not np.allclose(H @ saved[state_key].ravel(), saved["predicted_observations"], rtol=1e-11, atol=1e-12)
+                        or saved["observation_residual"].shape != y.shape
+                        or not np.allclose(saved["observation_residual"], saved["predicted_observations"]-y, rtol=1e-11, atol=1e-12)):
+                    raise ValueError(f"Saved physical state and observations disagree: {group}")
+            if current_scale == scale:
+                fields[arm] = candidate["log_diffusivity"]
+            difference = candidate["log_diffusivity"].ravel()-pde_field
+            error = float(np.sqrt(max(0., float(difference @ (solver.mass_matrix @ difference)))/denominator))
+            if not np.isclose(error, checked["relative_parameter_l2_to_PDE_MAP"], rtol=1e-11, atol=1e-13):
+                raise ValueError(f"Ensemble parameter error differs from saved PDE verification: {group}")
+            errors.append({"scale": current_scale, "arm": arm, "training_forward_labels": labels,
+                           "input_kind": "selected_ensemble_MAP_same_input",
+                           "selected_start": selected["selected_start"], "converged": selected["converged"],
+                           "relative_parameter_l2_to_PDE_MAP": error,
+                           "parameter_error_percent_to_PDE_MAP": 100*error})
+            common = {"current_scale": current_scale, "arm": arm, "labels": labels,
+                      "input_kind": "selected_ensemble_MAP_same_input", "selected_start": selected["selected_start"]}
+            mean_row = objective_row(candidate["surrogate_state"], candidate["xi"], row_type="ensemble_mean", **common)
+            true_row = objective_row(true_state["state"], candidate["xi"], row_type="PDE_at_ensemble_MAP", **common)
+            matches = ((mean_row["objective"], selected["selected_objective"]),
+                       (mean_row["objective"], checked["surrogate_objective"]),
+                       (true_row["objective"], checked["true_objective"]),
+                       (true_row["data_misfit"], checked["true_misfit"]),
+                       (true_row["prior_penalty"], checked["prior"]),
+                       (true_row["objective"]-reference_value, checked["true_objective_minus_PDE_MAP"]))
+            if any(not np.isclose(actual, stored, rtol=1e-10, atol=1e-10) for actual, stored in matches):
+                raise ValueError(f"Recomputed surrogate/PDE objectives differ from saved results: {group}")
+            objectives.extend((mean_row, true_row))
+    for row in objectives:
+        row.update(reference_objective=reference_value, objective_minus_PDE_MAP=row["objective"]-reference_value)
+
+    # Only the displayed scale determines the common color range.
+    limits = (min(-4., *(float(field.min()) for field in fields.values())),
+              max(2., *(float(field.max()) for field in fields.values())))
+    colorbar_ticks = [-4., -3., -2., -1., 0., 1., 2.]
+    triangulation = tri.Triangulation(solver.coordinates[:, 0], solver.coordinates[:, 1], triangles=solver.triangles)
+    titles = ("Data-Generating\nInput Field (True)", "Inverse Solution\nby PDE (MAP Reference)",
+              "Inverse Solution by FNO\nEnsemble MAP", "Inverse Solution by DIOL-FNO\nEnsemble MAP")
+    output.mkdir(parents=True, exist_ok=True)
+    files = {"png": str(output / f"NRD_inversion_x{scale_label(scale)}.png"),
+             "errors_csv": str(output / f"NRD_inversion_errors_x{scale_label(scale)}.csv"),
+             "objectives_csv": str(output / f"NRD_inversion_objectives_x{scale_label(scale)}.csv")}
+    with plt.rc_context({"font.family": "serif", "font.serif": ["DejaVu Serif"],
+                         "mathtext.fontset": "dejavuserif", "text.usetex": False, "figure.facecolor": "white"}):
+        figure, axes = plt.subplots(1, 4, figsize=(17., 4.4), layout="constrained")
+        try:
+            for index, (key, title) in enumerate(zip(("true", "pde", "output", "diol"), titles)):
+                _draw_panel(figure, axes[index], triangulation, fields[key], title, contours=index != 0,
+                            title_size=13, colorbar_ticks=colorbar_ticks, color_limits=limits)
+            if mode == "smoke":
+                figure.suptitle("Smoke run: incomplete training protocol", color="#984333", fontsize=10)
+            figure.savefig(files["png"], dpi=dpi, facecolor="white")
+        finally:
+            plt.close(figure)
+    _write_csv(Path(files["errors_csv"]), errors)
+    _write_csv(Path(files["objectives_csv"]), objectives)
+    return {"status": "complete", "mode": mode, "scale": scale, "scales": list(scales), "files": files,
+            "errors": errors, "objectives": objectives, "cohorts": cohorts,
+            "pde_solves": 0, "optimization_runs": 0, "model_forward_calls": 0,
+            "color_limits": list(limits), "error_reference": "PDE_MAP", "field_aggregation": "ensemble_MAP"}
+
+
+def memberwise_inversion(memberwise_results_dir, results_dir=DEFAULT_RESULTS,
+                         output_dir=DEFAULT_OUTPUT, *, scale=2, dpi=250):
+    """Draw five-member MAP parameter means and errors to the PDE-MAP field.
+
+    The five independently selected network MAPs are the statistical samples.
+    Their mean error and the error of their mean field are distinct quantities.
+    The truth is displayed only; all reported errors use the PDE-MAP reference.
+    """
+    from .optimize_risk import read_frozen_member_candidates, read_member_true_validation
+    if isinstance(dpi, bool) or not isinstance(dpi, int) or dpi <= 0:
+        raise ValueError("dpi must be a positive integer")
+    scale = normalize_scale(scale)
+    root, reference, output = map(lambda path: Path(path).resolve(),
+                                  (memberwise_results_dir, results_dir, output_dir))
+    protocol, frozen, freeze_hash = read_frozen_member_candidates(root)
+    verified = read_member_true_validation(root)
+    if protocol.get("risk", 0) != 0 or verified.get("status") != "complete":
+        raise ValueError("Memberwise inversion requires complete standard-MAP verification")
+    _check_surrogate_reference(protocol, reference)
+    mode = "formal" if protocol["formal_experiment"] else "smoke"
+    if mode == "smoke" and output.is_relative_to(DEFAULT_OUTPUT.resolve()):
+        raise ValueError("Smoke inverse plots require a separate output directory")
+    expected = {f"x{scale_label(scale)}/{arm}" for arm in ("output", "diol")}
+    if not expected.issubset(frozen["groups"]) or not expected.issubset(verified["groups"]):
+        raise ValueError("Memberwise inversion lacks both requested method groups")
+
+    envelope, report = _read_json(reference / "protocol.json"), _read_json(reference / "report.json")
+    digest = canonical_hash(envelope["protocol"])
+    observation = report["inputs"]["observations"]
+    if (envelope["protocol_hash"] != digest or report["protocol_hash"] != digest
+            or observation["protocol_hash"] != digest):
+        raise ValueError("PDE-MAP report or observations differ from the frozen protocol")
+    fields = {}
+    for name, filename, checksum in (("true", observation["file"], observation["sha256"]),
+                                     ("pde", report["map_file"], report["map_sha256"])):
+        path = (reference / filename).resolve()
+        if not path.is_relative_to(reference) or file_sha256(path) != checksum:
+            raise ValueError(f"Saved {name} field failed its SHA-256 or path check")
+        arrays = load_npz(path)
+        if name == "pde" and int(arrays["selected_start"]) != report["selected_start"]:
+            raise ValueError("PDE-MAP field differs from its selected start")
+        fields[name] = arrays["log_diffusivity"]
+    solver = make_solver(envelope["protocol"]["config"])
+    shape = (solver.n, solver.n)
+    if any(field.shape != shape or not np.isfinite(field).all() for field in fields.values()):
+        raise ValueError("Invalid true or PDE-MAP parameter field")
+    pde = np.asarray(fields["pde"], dtype=np.float64).ravel()
+    denominator = float(pde @ (solver.mass_matrix @ pde))
+    if not np.isfinite(denominator) or denominator <= 0:
+        raise ValueError("PDE-MAP parameter field must have a positive finite FE L2 norm")
+
+    def relative_error(field):
+        difference = np.asarray(field, dtype=np.float64).ravel() - pde
+        return float(np.sqrt(max(0., float(difference @ (solver.mass_matrix @ difference))) / denominator))
+
+    rows, summaries = [], []
+    for arm in ("output", "diol"):
+        group = f"x{scale_label(scale)}/{arm}"
+        selected, record = frozen["groups"][group], verified["groups"][group]
+        selections = selected.get("members", [])
+        singles, summary = _memberwise_error_statistics(record, selections, scale=scale, arm=arm)
+        filename = selected.get("mean_map_file")
+        if not summary["complete"] or not isinstance(filename, str):
+            raise ValueError(f"A complete five-member MAP mean is required: {group}")
+        path = (root / filename).resolve()
+        if (not path.is_relative_to(root) or not path.is_file()
+                or file_sha256(path) != selected.get("mean_map_sha256")):
+            raise ValueError(f"Memberwise mean field checksum mismatch: {group}")
+        arrays = load_npz(path)
+        mean_field, member_fields = arrays["log_diffusivity"], arrays["selected_log_diffusivity"]
+        if (mean_field.shape != shape or member_fields.shape != (5, *shape)
+                or not np.isfinite(mean_field).all() or not np.isfinite(member_fields).all()
+                or not np.allclose(mean_field, member_fields.mean(axis=0), rtol=1e-13, atol=1e-13)
+                or not np.array_equal(arrays["seeds"], [item["seed"] for item in selections])
+                or not np.array_equal(arrays["selected_starts"], [item["selected_start"] for item in selections])):
+            raise ValueError(f"Mean field differs from the five frozen member selections: {group}")
+        errors = [relative_error(field) for field in member_fields]
+        if not np.allclose(errors, [item["relative_parameter_l2_to_PDE_MAP"] for item in singles],
+                           rtol=1e-11, atol=1e-13):
+            raise ValueError(f"Member FE L2 errors differ from saved verification: {group}")
+        mean_error = relative_error(mean_field)
+        saved_mean_error = record.get("relative_parameter_l2_to_PDE_MAP")
+        if (isinstance(saved_mean_error, bool) or not isinstance(saved_mean_error, (int, float))
+                or not np.isclose(mean_error, saved_mean_error, rtol=1e-11, atol=1e-13)):
+            raise ValueError(f"Mean-field FE L2 error differs from saved verification: {group}")
+        fields[arm] = mean_field
+        for item, error in zip(singles, errors):
+            rows.append({"row_type": "member", **item,
+                         "relative_parameter_l2_to_PDE_MAP": error,
+                         "parameter_error_percent_to_PDE_MAP": 100*error})
+        mean, variance, std = float(np.mean(errors)), float(np.var(errors, ddof=1)), float(np.std(errors, ddof=1))
+        summary = {"row_type": "summary", **summary,
+            "member_relative_l2_error_mean": mean, "member_relative_l2_error_variance": variance,
+            "member_relative_l2_error_std": std, "mean_percent": 100*mean,
+            "sample_variance_percentage_points_squared": 10000*variance,
+            "sample_std_percentage_points": 100*std,
+            "converged_members": sum(item["converged"] for item in selections),
+            "mean_field_relative_parameter_l2_to_PDE_MAP": mean_error,
+            "mean_field_parameter_error_percent_to_PDE_MAP": 100*mean_error}
+        rows.append(summary)
+        summaries.append(summary)
+
+    # All panels share the full range, including any reconstructed overshoot.
+    limits = (min(-4., *(float(field.min()) for field in fields.values())),
+              max(2., *(float(field.max()) for field in fields.values())))
+    colorbar_ticks = [-4., -3., -2., -1., 0., 1., 2.]
+    triangulation = tri.Triangulation(solver.coordinates[:, 0], solver.coordinates[:, 1],
+                                     triangles=solver.triangles)
+    titles = ("Data-Generating\nInput Field (True)", "Inverse Solution\nby PDE (MAP Reference)",
+              "Inverse Solution by FNO\nMean of 5 MAP Fields",
+              "Inverse Solution by DIOL-FNO\nMean of 5 MAP Fields")
+    output.mkdir(parents=True, exist_ok=True)
+    files = {"png": str(output / f"NRD_memberwise_inversion_x{scale_label(scale)}.png"),
+             "csv": str(output / f"NRD_memberwise_inversion_errors_x{scale_label(scale)}.csv")}
+    with plt.rc_context({"font.family": "serif", "font.serif": ["DejaVu Serif"],
+                         "mathtext.fontset": "dejavuserif", "text.usetex": False,
+                         "figure.facecolor": "white"}):
+        figure, axes = plt.subplots(1, 4, figsize=(17., 4.4), layout="constrained")
+        try:
+            for index, (key, title) in enumerate(zip(("true", "pde", "output", "diol"), titles)):
+                _draw_panel(figure, axes[index], triangulation, fields[key], title,
+                            contours=index != 0, title_size=13, colorbar_ticks=colorbar_ticks,
+                            color_limits=limits)
+            if mode == "smoke":
+                figure.suptitle("Smoke run: incomplete training protocol", color="#984333", fontsize=10)
+            figure.savefig(files["png"], dpi=dpi, facecolor="white")
+        finally:
+            plt.close(figure)
+    _write_csv(Path(files["csv"]), rows)
+    return {"status": "complete", "mode": mode, "scale": scale, "files": files,
+            "summaries": summaries, "freeze_hash": freeze_hash, "pde_solves": 0,
+            "optimization_runs": 0, "color_limits": list(limits),
+            "error_reference": "PDE_MAP", "field_aggregation": "mean_of_five_selected_member_MAPs"}
 
 
 def memberwise_comparison(memberwise_results_dir=None, *, surrogate_results_dir=None,
@@ -1190,6 +1559,155 @@ def member_predictions(predictions_dir=None, output_dir=None, *, scales=COMPARIS
     return metadata
 
 
+def _plot_test_curves(evaluation, scales, output, dpi):
+    """Draw mean-prediction errors and predictive SD as separate curve figures."""
+    colors = {"diol": "#176b87", "output": "#bb5a24"}
+    labels = {"diol": "DIOL-FNO", "output": "FNO"}
+    files, accuracy_csv, missing_disagreement = {}, None, []
+    rows, accuracy = _ensemble_test_rows(evaluation, scales)
+    if rows:
+        accuracy_csv = _write_csv(output / "accuracy.csv", accuracy)
+        missing_disagreement = [f"x{scale_label(row['scale'])}/{row['training']}" for row in accuracy
+                                if row["state_prediction_std_percent"] is None]
+        figure, axes = plt.subplots(1, 2, figsize=(9.2, 3.8), layout="constrained")
+        for ax, quantity in zip(axes, ("state", "jvp")):
+            for arm in ("diol", "output"):
+                selected = sorted((row for row in rows if row["arm"] == arm), key=lambda row: row["scale"])
+                ax.plot([row["training_forward_labels"] for row in selected],
+                        [100 * row[f"{quantity}_sample_relative_l2_mean"] for row in selected],
+                        "o-", color=colors[arm], label=labels[arm])
+            ax.set(xlabel="Training forward labels", ylabel="Mean relative FE L2 error (%)",
+                   title=f"State ({evaluation['test']['endpoint_count']} endpoints)" if quantity == "state" else "JVP (centered test reference)")
+            ax.set_xscale("log", base=2)
+            budgets = sorted({row["training_forward_labels"] for row in rows})
+            ax.set_xticks(budgets, [f"{value:,}" for value in budgets])
+            ax.xaxis.set_minor_locator(ticker.NullLocator())
+            ax.set_yscale("log")
+            values = [100 * row[f"{quantity}_sample_relative_l2_mean"] for row in rows]
+            if min(values) > 0:
+                ax.set_ylim(min(values) / 1.2, max(values) * 1.2)
+            ax.grid(alpha=.2)
+            ax.legend()
+        figure.suptitle("Five-member physical ensemble" + (" — smoke" if evaluation["mode"] == "smoke" else ""))
+        files["ensemble_test_errors"] = _save_figure(figure, output / "ensemble_test_errors", dpi)
+        files["ensemble_test_errors"]["csv"] = _write_csv(output / "ensemble_test_errors.csv", rows)
+        spread_columns = ("scale", "training", "labels", "state_prediction_std_percent",
+                          "jvp_prediction_std_percent")
+        spread_rows = [{key: row[key] for key in spread_columns} for row in accuracy]
+        if any(row["state_prediction_std_percent"] is not None for row in spread_rows):
+            figure, axes = plt.subplots(1, 2, figsize=(9.2, 4.2), layout="constrained")
+            for ax, quantity in zip(axes, ("state", "jvp")):
+                key = f"{quantity}_prediction_std_percent"
+                available = [row for row in spread_rows if row[key] is not None]
+                for arm in ("diol", "output"):
+                    selected = sorted((row for row in available if row["training"] == arm),
+                                      key=lambda row: row["scale"])
+                    if selected:
+                        ax.plot([row["labels"] for row in selected], [row[key] for row in selected],
+                                "o-", color=colors[arm], label=labels[arm])
+                ax.set(xlabel="Training forward labels",
+                       ylabel="Mean relative FE L2 of\npointwise sample SD (%)",
+                       title=f"State ({evaluation['test']['endpoint_count']} endpoints)" if quantity == "state" else "JVP (centered test inputs)")
+                ax.set_xscale("log", base=2)
+                ax.set_xticks(budgets, [f"{value:,}" for value in budgets])
+                ax.xaxis.set_minor_locator(ticker.NullLocator())
+                # Linear scale retains exact zero disagreement as a measured point.
+                maximum = max(row[key] for row in available)
+                ax.set_ylim(0, 1.2 * maximum if maximum > 0 else 1.)
+                ax.grid(alpha=.2)
+                ax.legend()
+            title = "Five-member prediction spread (sample SD, denominator 4)"
+            if evaluation["mode"] == "smoke":
+                title += " — smoke"
+            if missing_disagreement:
+                title += "\nUnavailable: " + ", ".join(missing_disagreement)
+            figure.suptitle(title, fontsize=11)
+            figure.supxlabel("Prediction disagreement; not error bars or a confidence interval", fontsize=9)
+            name = "ensemble_test_prediction_std"
+            files[name] = _save_figure(figure, output / name, dpi)
+            files[name]["csv"] = _write_csv(output / f"{name}.csv", spread_rows)
+    return files, accuracy_csv, missing_disagreement
+
+
+def _check_test_plot_cohort(output, scales):
+    for name in ("comparison.json", "test_accuracy.json"):
+        path = output / name
+        if path.exists() and _read_json(path).get("scales") != list(scales):
+            raise ValueError("Refusing to overwrite plots from a different scale cohort")
+
+
+def test_errors(data_dir=DEFAULT_DATA, output_dir=DEFAULT_OUTPUT, *, ensemble_metrics_path=None,
+                scales=COMPARISON_SCALES, dpi=250):
+    """Write one mean±SD PNG and one CSV of authenticated model-error statistics."""
+    from .evaluate_ensembles import member_test_error_statistics
+
+    if isinstance(dpi, bool) or not isinstance(dpi, int) or dpi <= 0:
+        raise ValueError("dpi must be a positive integer")
+    scales = normalize_scales(scales)
+    root, output = Path(data_dir).resolve(), Path(output_dir).resolve()
+    source = Path(ensemble_metrics_path).resolve() if ensemble_metrics_path else root / "ensemble_metrics.json"
+    if not source.is_file():
+        raise FileNotFoundError(f"Missing ensemble evaluation: {source}")
+    evaluation = _read_json(source)
+    statistics = member_test_error_statistics(evaluation)
+    if not set(scales).issubset(statistics["scales"]):
+        raise ValueError("Requested plots include scales outside the ensemble evaluation cohort")
+    if statistics["mode"] == "smoke" and output.is_relative_to(DEFAULT_OUTPUT.resolve()):
+        raise ValueError("Smoke test plots require a separate output directory")
+    selected = [group for group in statistics["results"] if group["scale"] in scales]
+    expected = {(scale, arm) for scale in scales for arm in ("diol", "output")}
+    if {(group["scale"], group["arm"]) for group in selected} != expected:
+        raise ValueError("Missing model test statistics for the requested scales and methods")
+    summaries = []
+    for group in selected:
+        common = {"scale": group["scale"], "arm": group["arm"],
+                  "training_forward_labels": group["training_forward_labels"]}
+        row = {**common, "member_count": statistics["member_count"], "ddof": statistics["ddof"]}
+        for quantity in ("state", "jvp"):
+            values = group["statistics"][f"{quantity}_sample_relative_l2_mean"]
+            for name in ("mean", "sample_variance", "sample_std"):
+                row[f"{quantity}_error_{name}"] = values[name]
+            row[f"{quantity}_error_mean_percent"] = 100 * values["mean"]
+            row[f"{quantity}_error_sample_variance_percentage_points_squared"] = 10000 * values["sample_variance"]
+            row[f"{quantity}_error_sample_std_percentage_points"] = 100 * values["sample_std"]
+        summaries.append(row)
+    output.mkdir(parents=True, exist_ok=True)
+    colors, labels = {"diol": "#176b87", "output": "#bb5a24"}, {"diol": "DIOL-FNO", "output": "FNO"}
+    files = {"test_error_mean_std": {"png": str(output / "NRD_test_error_mean_std.png")},
+             "test_error_statistics": {"csv": str(output / "NRD_test_error_statistics.csv")}}
+    budgets = sorted({row["training_forward_labels"] for row in summaries})
+    with plt.rc_context({"font.family": "DejaVu Sans", "figure.facecolor": "white"}):
+        figure, axes = plt.subplots(1, 2, figsize=(9.2, 4.2), layout="constrained")
+        try:
+            for ax, quantity in zip(axes, ("state", "jvp")):
+                for arm in ("output","diol"):
+                    rows = sorted((row for row in summaries if row["arm"] == arm), key=lambda row: row["scale"])
+                    x = [row["training_forward_labels"] for row in rows]
+                    y = [row[f"{quantity}_error_mean_percent"] for row in rows]
+                    sd = [row[f"{quantity}_error_sample_std_percentage_points"] for row in rows]
+                    ax.errorbar(x, y, yerr=sd, fmt="o-", capsize=4, color=colors[arm], label=labels[arm])
+                low = min(row[f"{quantity}_error_mean_percent"] - row[f"{quantity}_error_sample_std_percentage_points"] for row in summaries)
+                high = max(row[f"{quantity}_error_mean_percent"] + row[f"{quantity}_error_sample_std_percentage_points"] for row in summaries)
+                ax.set_ylim(min(0, low * 1.1), high * 1.2 if high > 0 else 1.)
+                ax.set(xlabel=r"Training data size ($N$)", ylabel=r"Relative $L_2$ error (%)",
+                       title=f"Solution error" if quantity == "state" else f"Jacobian-vector product error")
+                ax.set_xscale("log", base=2)
+                ax.set_xticks(budgets, [f"{value:,}" for value in budgets])
+                ax.xaxis.set_minor_locator(ticker.NullLocator())
+                ax.grid(alpha=.2)
+                ax.legend()
+            figure.savefig(files["test_error_mean_std"]["png"], dpi=dpi, facecolor="white")
+        finally:
+            plt.close(figure)
+    _write_csv(Path(files["test_error_statistics"]["csv"]), summaries)
+    return {"mode": statistics["mode"], "status": "complete", "scales": list(scales),
+            "files": files, "missing": [], "statistics": summaries,
+            "member_count": statistics["member_count"], "ddof": statistics["ddof"],
+            "statistical_unit": statistics["statistical_unit"],
+            "error_bars_are_standard_errors_or_confidence_intervals": False,
+            "pde_solves": 0, "model_forward_calls": 0, "training_histories_read": False}
+
+
 def comparison(data_dir=DEFAULT_DATA, output_dir=DEFAULT_OUTPUT, *, training_root=None,
                ensemble_metrics_path=None, surrogate_results_dir=None, results_dir=DEFAULT_RESULTS,
                scales=COMPARISON_SCALES, dpi=250, additional_surrogate_results_dirs=()):
@@ -1208,10 +1726,7 @@ def comparison(data_dir=DEFAULT_DATA, output_dir=DEFAULT_OUTPUT, *, training_roo
     full_cohort = set(scales) == set(COMPARISON_SCALES)
     if not full_cohort and output == DEFAULT_OUTPUT.resolve():
         output = output / "_vs_".join(f"x{scale_label(scale)}" for scale in scales)
-    if (output / "comparison.json").exists():
-        previous = _read_json(output / "comparison.json")
-        if previous.get("scales") != list(scales):
-            raise ValueError("Refusing to overwrite plots from a different scale cohort")
+    _check_test_plot_cohort(output, scales)
     training_root = Path(training_root).resolve() if training_root else root / "training"
     ensemble_name = "ensemble_metrics.json" if full_cohort else f"ensemble_metrics_{cohort}.json"
     map_name = "optimization_map_8starts" if full_cohort else f"optimization_map_{cohort}_8starts"
@@ -1264,33 +1779,8 @@ def comparison(data_dir=DEFAULT_DATA, output_dir=DEFAULT_OUTPUT, *, training_roo
             files["training_validation_curves"] = _save_figure(figure, output / "training_validation_curves", dpi)
             files["training_validation_curves"]["csv"] = _write_csv(output / "training_validation_curves.csv", histories)
         if evaluation is not None:
-            rows, accuracy = _ensemble_test_rows(evaluation, scales)
-            if rows:
-                accuracy_csv = _write_csv(output / "accuracy.csv", accuracy)
-                missing_disagreement = [f"x{scale_label(row['scale'])}/{row['training']}" for row in accuracy
-                                        if row["state_prediction_std_percent"] is None]
-                figure, axes = plt.subplots(1, 2, figsize=(9.2, 3.8), layout="constrained")
-                for ax, quantity in zip(axes, ("state", "jvp")):
-                    for arm in ("diol", "output"):
-                        selected = sorted((row for row in rows if row["arm"] == arm), key=lambda row: row["scale"])
-                        ax.plot([row["training_forward_labels"] for row in selected],
-                                [100 * row[f"{quantity}_sample_relative_l2_mean"] for row in selected],
-                                "o-", color=colors[arm], label=labels[arm])
-                    ax.set(xlabel="Training forward labels", ylabel="Mean relative FE L2 error (%)",
-                           title=f"State ({evaluation['test']['endpoint_count']} endpoints)" if quantity == "state" else "JVP (centered test reference)")
-                    ax.set_xscale("log", base=2)
-                    budgets = sorted({row["training_forward_labels"] for row in rows})
-                    ax.set_xticks(budgets, [f"{value:,}" for value in budgets])
-                    ax.xaxis.set_minor_locator(ticker.NullLocator())
-                    ax.set_yscale("log")
-                    values = [100 * row[f"{quantity}_sample_relative_l2_mean"] for row in rows]
-                    if min(values) > 0:
-                        ax.set_ylim(min(values) / 1.2, max(values) * 1.2)
-                    ax.grid(alpha=.2)
-                    ax.legend()
-                figure.suptitle("Five-member physical ensemble" + (" — smoke" if evaluation["mode"] == "smoke" else ""))
-                files["ensemble_test_errors"] = _save_figure(figure, output / "ensemble_test_errors", dpi)
-                files["ensemble_test_errors"]["csv"] = _write_csv(output / "ensemble_test_errors.csv", rows)
+            test_files, accuracy_csv, missing_disagreement = _plot_test_curves(evaluation, scales, output, dpi)
+            files.update(test_files)
         if map_rows:
             figure, axes = plt.subplots(1, 2, figsize=(9.2, 3.8), layout="constrained")
             for ax, key, label in zip(axes, ("true_objective_minus_PDE_MAP", "relative_parameter_l2_to_PDE_MAP"),
@@ -1341,9 +1831,11 @@ def main(argv=None):
     modes.add_argument("--visualization_sample", "--visualization-sample", action="store_true",
                        help="Sample one Gaussian input and plot source, input, and state with sensors")
     modes.add_argument("--inversion", action="store_true",
-                       help="Plot saved true/PDE fields and optional frozen ensemble inverse solutions")
+                       help="Plot frozen ensemble MAP fields and saved same-input member objectives; explicit --memberwise-results-dir uses historical field means")
     modes.add_argument("--comparison", action="store_true",
                        help="Plot training/validation curves, ensemble test errors and true-PDE MAP comparisons")
+    modes.add_argument("--test-errors", action="store_true",
+                       help="Write NRD_test_error_mean_std.png and NRD_test_error_statistics.csv directly in --output-dir")
     modes.add_argument("--risk-comparison", action="store_true",
                        help="Compare saved 0-sigma and 3-sigma candidates using the same PDE-MAP reference")
     modes.add_argument("--memberwise-comparison", action="store_true",
@@ -1360,17 +1852,17 @@ def main(argv=None):
     parser.add_argument("--surrogate-results-dir", type=Path,
                         help="Frozen surrogate MAP root; optional for inversion and inferred for comparison")
     parser.add_argument("--memberwise-results-dir", type=Path,
-                        help="Frozen mean-of-member-MAP root for --memberwise-comparison")
+                        help="Frozen mean-of-member-MAP root for --memberwise-comparison or --inversion")
     parser.add_argument("--member-predictions-dir", type=Path,
                         default=DEFAULT_DATA / "member_predictions_at_ensemble_map",
-                        help="Authenticated prediction export for --member-predictions")
+                        help="Authenticated same-input prediction export for --member-predictions or --inversion")
     parser.add_argument("--additional-surrogate-results-dir", type=Path, action="append", default=[],
                         help="Additional independently frozen MAP cohort for --comparison; repeatable")
     parser.add_argument("--risk-zero-results-dir", type=Path, action="append", default=[],
                         help="Frozen risk=0 MAP root for --risk-comparison; repeatable")
     parser.add_argument("--risk-three-results-dir", type=Path, action="append", default=[],
                         help="Frozen risk=3 MAP root for --risk-comparison; repeatable")
-    parser.add_argument("--scale", type=float, choices=SUPPORTED_SCALES, default=8)
+    parser.add_argument("--scale", type=float, choices=SUPPORTED_SCALES, default=2)
     parser.add_argument("--scales", type=float, nargs="+", choices=SUPPORTED_SCALES,
                         help="Scales shown by comparisons (default: 0.25 0.5 1 2; memberwise: 1)")
     parser.add_argument("--seed", type=int, help="Defaults to the configured seed; change to draw another sample")
@@ -1379,13 +1871,17 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.scales is None:
         args.scales = [1] if args.memberwise_comparison else list(COMPARISON_SCALES)
-    if not any((args.visualization_sample, args.inversion, args.comparison, args.risk_comparison,
+    if not any((args.visualization_sample, args.inversion, args.comparison, args.test_errors, args.risk_comparison,
                 args.memberwise_comparison, args.member_predictions)):
         parser.print_help()
         return None
     if args.dpi <= 0 or args.sample_id < 0 or (args.seed is not None and args.seed < 0):
         parser.error("dpi must be positive; seed and sample-id must be nonnegative")
-    if args.member_predictions:
+    if args.test_errors:
+        result = test_errors(args.data_dir, args.output_dir, ensemble_metrics_path=args.ensemble_metrics,
+                             scales=args.scales, dpi=args.dpi)
+        summary_keys = ("status", "mode", "files", "missing")
+    elif args.member_predictions:
         result = member_predictions(args.member_predictions_dir, args.output_dir, scales=args.scales, dpi=args.dpi)
         summary_keys = ("status", "groups", "files")
     elif args.memberwise_comparison:
@@ -1408,9 +1904,18 @@ def main(argv=None):
                             additional_surrogate_results_dirs=args.additional_surrogate_results_dir)
         summary_keys = ("status", "mode", "files", "missing")
     elif args.inversion:
-        result = inversion(args.results_dir, args.output_dir, dpi=args.dpi,
-                           surrogate_results_dir=args.surrogate_results_dir, scale=args.scale)
-        summary_keys = ("selected_start", "selected_objective", "converged", "files")
+        if args.memberwise_results_dir is not None:
+            if args.surrogate_results_dir is not None:
+                parser.error("--inversion chooses either --memberwise-results-dir or --surrogate-results-dir")
+            result = memberwise_inversion(args.memberwise_results_dir, args.results_dir, args.output_dir,
+                                          dpi=args.dpi, scale=args.scale)
+            summary_keys = ("status", "mode", "scale", "files", "summaries")
+        else:
+            result = ensemble_inversion(args.results_dir, args.output_dir, dpi=args.dpi,
+                surrogate_results_dir=args.surrogate_results_dir,
+                member_predictions_dir=args.member_predictions_dir, scale=args.scale, scales=args.scales,
+                additional_surrogate_results_dirs=args.additional_surrogate_results_dir)
+            summary_keys = ("status", "mode", "scale", "scales", "files", "errors", "objectives")
     else:
         result = visualization_sample(load_config(args.config), args.output_dir,
                                       seed=args.seed, sample_id=args.sample_id, dpi=args.dpi)

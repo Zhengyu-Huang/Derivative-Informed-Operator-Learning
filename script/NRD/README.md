@@ -414,7 +414,25 @@ L_{DF}=\frac1{3N}\sum_{i=1}^N\sum_{(j,k)\in E}
 未完成模型从最后提交的 epoch 恢复，严格校验代码和协议。已完成模型在冻结协议、权重及历史校验通过，且实际规模、训练数据、归一化、网络、优化及运行环境一致时只读复用；允许源码整理或配置中待运行规模列表变化，不重写原协议、指标或权重。四档子集保存的值与原训练前缀一致，已有完成结果无需重训。
 
 
-## 3. 评估 ensemble
+## 3. 评估测试误差
+
+### 五个模型测试误差的均值与方差
+
+比较训练方法时，先让每个网络独立覆盖所有测试输入，计算该网络的平均相对 FE L2 误差，再对同一规模、同一方法的五个网络作统计。设 `q_{m,i}` 为第 `m` 个网络在测试输入 `i` 上的状态或 JVP 预测，则
+
+\[
+e_m=\frac{1}{n}\sum_{i=1}^{n}
+\frac{\|q_{m,i}-q_i^{ref}\|_{L^2,h}}
+{\max(\|q_i^{ref}\|_{L^2,h},\epsilon)},\qquad
+\mu_e=\frac15\sum_{m=1}^{5}e_m,\qquad
+s_e^2=\frac14\sum_{m=1}^{5}(e_m-\mu_e)^2.
+\]
+
+状态误差使用全部 **192 个测试端点**，JVP 误差使用 **64 个中心输入**。统计单位是网络：每组得到五个 `e_m`，并报告均值、样本方差（`ddof=1`）和标准差。作图使用均值曲线与 `±s_e` 误差条；均值、方差和标准差同时保存到 CSV，不除以 `sqrt(5)`。
+
+每个已完成模型的 `training/x{scale}/{arm}/seed{seed}/metrics.json` 中，`test.state_sample_relative_l2_mean` 和 `test.jvp_sample_relative_l2_mean` 就是这两个 `e_m`。`evaluate_ensembles.py` 的 `member_test_error_statistics` 读取并认证这些记录后汇总，第 5 节的 `--test-errors` 调用它作图。已有完成记录无需再次训练或推理。
+
+### 五成员均值预测与预测分歧（辅助指标）
 
 评估代码集中在 [evaluate_ensembles.py](evaluate_ensembles.py)。完成第 2 节的 40 个模型后运行：
 
@@ -548,6 +566,7 @@ s_u(x)=\sqrt{\frac14\sum_{m=1}^{5}(u_m(x)-\bar u(x))^2},
 
 ## 5. 作图
 
+### 问题设置展示图
 使用 [plot_results.py](plot_results.py) 绘制与参考论文 v2 Figure 3 类似的三联图，依次为 **Source Term**、**Log-Diffusivity Field (Input)** 和 **PDE Solution with Observations**。脚本从 Gaussian prior 随机采样一个参数场，求解一次 PDE，并在状态图上标出 100 个观测位置。
 
 在仓库根目录 `Derivative-Informed-Operator-Learning` 执行：
@@ -570,85 +589,99 @@ s_u(x)=\sqrt{\frac14\sum_{m=1}^{5}(u_m(x)-\bar u(x))^2},
 
 输出默认保存在 `data/NRD/figures/`：
 
-- `visualization_sample.png`：三联图位图。
-- `visualization_sample.svg`：三联图矢量文件。
-- `visualization_sample.json`：采样种子、配置、观测位置和求解信息。
+- `NDR_visualization_sample.png`：三联图位图。
+- `NDR_visualization_sample.svg`：三联图矢量文件。
+- `NDR_visualization_sample.json`：采样种子、配置、观测位置和求解信息。
 
 可用 `--output-dir` 指定输出目录，或用 `--dpi` 调整 PNG 分辨率。再次运行会更新同名文件。此命令只做一次 forward，不生成训练集；图中的输入是随机 prior 样本，不是固定的圆弧/方块反演真值。
 
-`--comparison` 的 MAP 图和 CSV 统一以冻结的 PDE-MAP 参数场 `a_PDEMAP` 为参考，只使用以下两个比较指标：
 
-\[
-E_a=\frac{\|\widehat a-a_{\mathrm{PDEMAP}}\|_M}
-{\|a_{\mathrm{PDEMAP}}\|_M},
-\qquad \|v\|_M=\sqrt{v^TMv},
-\]
-\[
-\Delta J=J_{\mathrm{PDE}}(\widehat a)
--J_{\mathrm{PDE}}(a_{\mathrm{PDEMAP}}),
-\qquad J_{\mathrm{PDE}}(a_{\mathrm{PDEMAP}})=89.83217658563743.
-\]
 
-这里 `M` 是参数 P1 网格的一致质量矩阵，`J_PDE` 是第 4 节以真实离散 PDE 解算子计算的 MAP 目标，包含观测 misfit 和 Gaussian 先验项。`E_a` 不取平方，分母是 PDE-MAP 参考场的范数；`ΔJ` 保留符号，不截断为零，也不使用代理目标替代真实目标。两项参考值均为零。MAP 汇总不使用相对真值的误差；冻结验真报告中的历史诊断仍保留，重绘不改写这些原始报告或候选。
 
-完成第 4 节的 `predict-members` 后，查看 ensemble 最优输入处的五成员预测：
+
+### 神经算子误差展示图
+
+绘制 x0.25、x0.5、x1、x2 的**五个网络测试误差的均值、样本方差和标准差**，使用第 3 节的 `e_m`、`mu_e`、`s_e²` 定义。横坐标为训练标签数 **768、1,536、3,072、6,144**；每张图包含状态场和 JVP 两个面板，分别比较 FNO 与 DIOL-FNO。
+
+在仓库根目录使用共享 Python 环境运行：
 
 ```powershell
-.\.venv\Scripts\python.exe -m script.NRD.plot_results --member-predictions `
-  --member-predictions-dir data/NRD/data/member_predictions_at_ensemble_map `
-  --output-dir data/NRD/figures/member_predictions_at_ensemble_map
-```
-
-每组输出五个成员、均值、逐点样本标准差和同输入 PDE 解的状态图，以及观测点上的成员差异图；各状态预测与 PDE 解使用共同色标，标准差单独使用非负色标。成员 CSV 保留种子和相对误差，汇总 CSV 列出均值预测误差与成员预测分歧，比例值转为百分数展示。图中 PDE 状态是 `F_h(a*)`，不是另一输入 `a_PDEMAP` 的状态；反演参数场的参考仍是 PDE-MAP。作图只读取已认证预测数组，不调用网络、PDE 或优化器。可加 `--scales 1` 只绘制 x1。
-
-完成 x1 的每网络搜索、参数场平均及 PDE 验证后，与原 ensemble MAP 比较：
-
-```powershell
-.\.venv\Scripts\python.exe -m script.NRD.plot_results --memberwise-comparison --scales 1 `
-  --memberwise-results-dir data/NRD/data/optimization_map_members_x1_8starts `
-  --surrogate-results-dir data/NRD/data/optimization_map_x1_8starts `
-  --output-dir data/NRD/figures/memberwise_vs_ensemble/x1
-```
-
-主要输出 `memberwise_errors.png/svg`，展示每种方法五个选中 MAP 解的误差点，以及均值和样本标准差；误差条表示这五个误差的分散程度，不是置信区间。`memberwise_errors.csv` 保存各网络的种子、选中起点及相对 PDE-MAP 误差，`memberwise_error_statistics.csv` 保存每种方法的五样本均值、样本方差与标准差，以及对应的百分比单位转换。
-
-辅助图 `memberwise_fields.png/svg` 按 FNO、DIOL-FNO 分为两行，三列分别显示 PDE-MAP 参考、先平均预测再优化的 ensemble MAP、五个单网络 MAP 参数场的均值；六个面板共用色标。`memberwise_comparison.png/svg/csv/json` 单独比较两种聚合顺序的 `E_a`、`ΔJ`，并保存均值场处的真实 PDE 目标及来源信息。统计只相对于 PDE-MAP，不使用真值误差。命令读取冻结结果及其验证报告，校验观测、初值、训练数据及五个网络一致，不重新优化、平均未选中的解或求解 PDE。均值场处的 PDE 求解失败时，五个已选成员的参数误差仍可完整统计，辅助 `J`、`ΔJ` 留空并保留失败状态；若某网络没有有效选中解，CSV 仍保留该网络行，只展示可用误差，整组五样本均值、方差和标准差留空，不用部分成员替代。
-
-单独重绘 x0.5 的训练/验证曲线、ensemble 测试误差和相对 PDE-MAP 的比较，使用：
-
-```powershell
-..\.venv\Scripts\python.exe -m script.NRD.plot_results --comparison --scales 0.5 `
-  --ensemble-metrics data/NRD/data/ensemble_metrics_x0.5.json `
-  --surrogate-results-dir data/NRD/data/optimization_map_x0.5_8starts `
-  --output-dir data/NRD/figures/x0.5
-```
-
-比较图读取指定规模的训练、评估及 MAP 验真记录，输出 `training_validation_curves`、`ensemble_test_errors`、`map_comparison` 三组 PNG/SVG/CSV，以及记录来源和缺失项的 `comparison.json`。另输出 `accuracy.csv`，按规模、方法和标签预算列出状态/JVP 的均值预测误差与成员预测分歧，四项均为百分数，定义见第 3 节。读取旧评估报告时，尚未记录的分歧列留空。`map_comparison` 的两个面板对应 `E_a` 与 `ΔJ`；CSV 保存这两个指标及规模、方法、标签预算、选中起点等来源信息。不完整阶段会明确标记，不用零值代替缺失结果。
-
-重绘已完成的 x0.25、x0.5、x1、x2 四档联合比较，使用第 3 节的评估结果和四份冻结 MAP：
-
-```powershell
-..\.venv\Scripts\python.exe -m script.NRD.plot_results --comparison --scales 0.25 0.5 1 2 `
+# 读取并核验已有 40 个模型的测试误差，汇总后作图；无需 GPU
+..\.venv\Scripts\python.exe -m script.NRD.plot_results --test-errors `
+  --scales 0.25 0.5 1 2 `
   --ensemble-metrics data/NRD/data/ensemble_metrics.json `
-  --surrogate-results-dir data/NRD/data/optimization_map_x0.25_8starts `
-  --additional-surrogate-results-dir data/NRD/data/optimization_map_x0.5_8starts `
-  --additional-surrogate-results-dir data/NRD/data/optimization_map_x1_8starts `
-  --additional-surrogate-results-dir data/NRD/data/optimization_map_x2_8starts `
-  --output-dir data/NRD/figures/x0.25_vs_x0.5_vs_x1_vs_x2
+  --output-dir data/NRD/figures/
 ```
 
-此命令校验四份冻结实验使用相同的观测、八初值、PDE-MAP 参考及数据指纹，只读取已有产物并重绘图表；不重新训练、搜索 MAP 或求解 PDE。四档均已完成，联合目录中的 `comparison.json` 记录完整的来源与文件哈希。
+此命令从 `ensemble_metrics.json` 获取已经认证的模型清单，再读取各模型的 `metrics.json`，核对来源哈希、完成状态、训练种子和测试数量。计算使用各模型独立测试的误差，不使用报告中的 ensemble 均值预测误差或逐点预测分歧；不重新训练、推理、优化或求解 PDE。测试记录对应各模型的 best checkpoint，所以曲线横坐标是标签预算，不是 epoch。
 
-绘制 x0.5 反演结果的横排四格图，使用：
+输出位于 `data/NRD/figures/`：
+
+| 文件 | 内容 |
+| --- | --- |
+| `NRD_test_error_mean_std.png` | 五个网络测试误差的均值曲线与样本标准差误差条；状态与 JVP 各一个面板。 |
+| `NRD_test_error_statistics.csv` | 八组的均值、样本方差、样本标准差；保留原比例值及百分比单位转换。 |
+
+均值图显示 `100*mu_e`，单位为 **%**；误差条长度为 `100*s_e`，单位为**百分点**。CSV 中方差的百分比单位转换为 `10000*s_e²`，单位为 **(百分点)²**。误差条描述五个训练种子之间的分散程度，不是标准误或置信区间。任何组缺少成员或记录不一致时停止，不能用不足五个模型的统计替代。
+
+
+### 神经算子反演
+
+
+一次运行用 x2 的 ensemble-MAP 结果绘制四联图，并将 **x0.25、x0.5、x1、x2** 的两种方法汇总到两个 CSV。四联图依次为**真值参数场、PDE-MAP 参考场、FNO ensemble-MAP 参数场、DIOL-FNO ensemble-MAP 参数场**。后两个面板使用第 4 节已选中的反演解 `a(xi*)`：在每个待优化输入上先平均五个网络的状态预测，再计算负对数后验并优化；不对五个独立反演场取平均。
+
+在仓库根目录使用共享 Python 环境运行：
 
 ```powershell
 ..\.venv\Scripts\python.exe -m script.NRD.plot_results --inversion `
-  --surrogate-results-dir data/NRD/data/optimization_map_x0.5_8starts --scale 0.5 `
-  --output-dir data/NRD/figures/x0.5
+  --scale 2 `
+  --surrogate-results-dir data/NRD/data/optimization_map_x2_8starts `
+  --member-predictions-dir data/NRD/data/member_predictions_at_ensemble_map `
+  --results-dir data/NRD/data/optimize_risk_newton_cg_8starts `
+  --output-dir data/NRD/figures/
 ```
 
-四格标题依次为 **Data-Generating Input Field (True)**、**Inverse Solution by PDE (Reference)**、**Inverse Solution by FNO** 和 **Inverse Solution by DIOL-FNO**。后两格读取冻结的 x0.5 代理 MAP 候选；尚无对应产物时显示 `Not available`，不将 PDE 结果当作代理结果。x0.25、x0.5、x1、x2 均已有对应产物；x4/x8 待批准并完成对应产物后再绘制。
+`--scale 2` 选择四联图的规模；CSV 默认汇总四个规模。脚本从 `--member-predictions-dir` 的已认证来源清单找到各规模的冻结 ensemble 解和同输入 PDE 验证，并核对 `--surrogate-results-dir` 确实对应图中的 x2 结果。每个规模、每种方法计算一个参数场的相对 FE L2 误差，使用有限元质量矩阵 `M`：
 
-前两格均显示 log-diffusivity 参数场，采用各自的色条范围；PDE 参考解叠加白色等值线。所有面板放在同一张图中。
+\[
+e_a=\frac{\|a(\xi^*)-a_{\mathrm{PDE\text{-}MAP}}\|_M}
+{\|a_{\mathrm{PDE\text{-}MAP}}\|_M}.
+\]
 
-默认从 `data/NRD/data/optimize_risk_newton_cg_8starts/` 的 `observations.npz` 读取真值，从 `map.npz` 读取已选中的 PDE 参考解；可用 `--results-dir` 指定其他结果目录。该命令只读取已有产物，不重新求解 PDE 或运行反演。上述半规模命令输出为 `data/NRD/figures/x0.5/inversion.png`、`inversion.svg` 和 `inversion.json`。
+统一用以下负对数后验目标（省略与参数无关的归一化常数）：
+
+\[
+\Phi(v,\xi)=\frac{\|H_hv-y_{\mathrm{obs}}\|_2^2}{2\sigma^2}
++\frac12\|\xi\|_2^2,\qquad
+\bar u(a)=\frac15\sum_{i=1}^5G_i(a).
+\]
+
+**每个数据量对应 5 个目标值**。记 `G(a)=u_PDE(a)` 为真实 PDE 求解器的状态解，`G_i(a)` 为第 `i` 个神经算子的预测；`a_FNO=a(xi_FNO*)` 和 `a_DIOL=a(xi_DIOL*)` 分别是两种方法选中的 ensemble-MAP 参数场：
+
+| 目标值 | 计算方式 | x2 示例 |
+| --- | --- | ---: |
+| FNO 平均预测目标 | `Phi(u_bar_FNO(a_FNO), xi_FNO*)` | 101.440837 |
+| FNO 同输入真实 PDE 目标 | `Phi(G(a_FNO), xi_FNO*)` | 333.495370 |
+| DIOL-FNO 平均预测目标 | `Phi(u_bar_DIOL(a_DIOL), xi_DIOL*)` | 93.280824 |
+| DIOL-FNO 同输入真实 PDE 目标 | `Phi(G(a_DIOL), xi_DIOL*)` | 256.179433 |
+| PDE-MAP 参考目标 | `Phi(G(a_ref), xi_ref)` | 89.832177 |
+
+四个数据量共用同一个 PDE-MAP 参考值。输出直接存于 `data/NRD/figures/`：
+
+| 文件 | 内容 |
+| --- | --- |
+| `NRD_inversion_x2.png` | 四联图；后两个面板标注 Ensemble MAP；四个面板使用同一色阶，覆盖所有显示场的范围，并标出 `-4、-3、-2、-1、0、1、2` 刻度。 |
+| `NRD_inversion_errors_x2.csv` | 四个规模 × 两种方法，共 8 行；记录规模、训练标签数、选中初值、收敛状态、参数场相对 FE L2 误差及其百分数。 |
+| `NRD_inversion_objectives_x2.csv` | 1 行 PDE-MAP 参考、8 行平均预测目标、8 行同输入真实 PDE 目标，共 17 行；记录规模、方法、目标类型、分项、总值和相对参考的有符号差值。 |
+
+
+
+`NRD_inversion_objectives_x2.csv`  使用长表：每个规模保存前 4 项（FNO 平均预测目标 `Phi(u_bar_FNO(a_FNO), xi_FNO*)` , FNO 同输入真实 PDE 目标 `Phi(G(a_FNO), xi_FNO*)`,
+DIOL-FNO 平均预测目标  `Phi(u_bar_DIOL(a_DIOL), xi_DIOL*)` , DIOL-FNO 同输入真实 PDE 目标   `Phi(G(a_DIOL), xi_DIOL*)`）对应的观测误差项 (data misfit), 先验项 (prior penalty), 总目标值 (objective), 以及PDE的到的 PDE-MAP 参考值对应的总目标值。
+
+每行都保存观测误差项、先验项、总目标值及其与 PDE-MAP 参考目标的有符号差值。每组的平均预测行和真实 PDE 行使用相同的 `xi*`、参数场和先验项，区别仅在状态预测。PDE-MAP 参考行使用参考解自己的参数场。目标表不再逐成员列出 `G_i` 的目标值。
+
+真值只用于第一幅展示图；相对误差参考均为 PDE-MAP。此命令只读取并核验已有数组，不重新训练、推理、优化或求解 PDE。缺少任一请求规模、方法、成员预测或同输入 PDE 验证时停止，不用部分结果替代完整汇总。
+
+
+以上命令无需增加参数即可汇总全部四个规模。文件名中的 `x2` 对应四联图的规模，两个 CSV 的内容包含全部四个规模；表内 `scale` 和 `arm` 区分每组。训练标签数依次为 **768、1,536、3,072、6,144**。CSV 的参数误差百分数为 `100*e_a`；目标值保留原尺度。输出直接更新上述同名文件，不创建新的结果子目录。
