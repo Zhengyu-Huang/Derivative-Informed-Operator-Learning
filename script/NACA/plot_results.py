@@ -1,7 +1,9 @@
 """Plot the current NACA run's ensemble accuracy and frozen risk search.
 
 The input JSON files are produced by evaluate_ensembles and optimize_risk.
-This command reads those records offline; it never runs a model or SU2.
+The default plots read those records offline and never run a model or SU2.
+``--visualization_sample`` is an independent mode: it selects two held-out
+airfoils and runs SU2 in a separate cache to obtain genuine volume pressure.
 """
 
 from __future__ import annotations
@@ -27,13 +29,19 @@ import matplotlib
 # A file-producing script must also work on a headless compute node.
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
+import matplotlib.tri as mtri
 import numpy as np
+
+from .data_utility import SU2EndpointRunner
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 RUN_ROOT = PROJECT_ROOT / "data" / "NACA" / "data"
 DEFAULT_EVALUATION = RUN_ROOT / "ensemble_metrics.json"
 DEFAULT_OPTIMIZATION_ROOT = RUN_ROOT / "optimization_risk_8starts_3sigma"
 DEFAULT_OUTPUT = RUN_ROOT.parent / "figures"
+DEFAULT_TEST = RUN_ROOT / "test.npz"
+DEFAULT_SU2_CONFIG = RUN_ROOT / "config.input.json"
+VISUALIZATION_SEED = 20261009
 SCALES = (1, 2, 4, 8)
 METHODS = ("diol", "output")
 STYLE = {
@@ -321,6 +329,250 @@ def _plot_risk(rows: dict[tuple[int, str], dict[str, Any]], output: Path) -> Non
     plt.close(figure)
 
 
+def _visualization_samples(test_path: Path) -> list[dict[str, Any]]:
+    """Draw two distinct test centers with a fixed seed, independent of errors.
+
+    The center geometry and surface Cp are saved together in the test archive;
+    taking them from the same row prevents a visually plausible but incorrect
+    airfoil/pressure pairing. These are held-out examples, not new labels.
+    """
+    with np.load(test_path, allow_pickle=False) as test:
+        geometry = np.asarray(test["geometry_center"], dtype=np.float64)
+        cp = np.asarray(test["pressure_center"], dtype=np.float64)
+        amplitudes = np.asarray(test["amplitude_center"], dtype=np.float64)
+        candidate_indices = np.asarray(test["candidate_indices"], dtype=np.int64)
+    count = geometry.shape[0]
+    if (count < 2 or geometry.shape != (count, 3, 256)
+            or cp.shape != (count, 2, 256)
+            or amplitudes.shape != (count, 38)
+            or candidate_indices.shape != (count,)
+            or not all(np.all(np.isfinite(array)) for array in (geometry, cp, amplitudes))):
+        raise ValueError("Test archive lacks two valid NACA center airfoils and Cp fields")
+    indices = np.random.default_rng(VISUALIZATION_SEED).choice(count, size=2, replace=False)
+    return [
+        {"label": f"Airfoil {order}", "row_index": int(index),
+         "candidate_index": int(candidate_indices[index]),
+         "geometry": geometry[index], "cp": cp[index],
+         "amplitudes": amplitudes[index]}
+        for order, index in enumerate(indices)
+    ]
+
+
+def _read_ascii_vtk_pressure(path: Path) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Read the 2-D Pressure field and cells from SU2 PARAVIEW_ASCII output.
+
+    Only the legacy ASCII unstructured-grid format requested by this script is
+    accepted. Reading actual cells avoids triangulating across the airfoil.
+    """
+    tokens = path.read_text(encoding="utf-8").split()
+    # SU2's VTK header includes a free-text title, so locate sections by name.
+    if (len(tokens) < 20 or "ASCII" not in tokens[:12]
+            or "UNSTRUCTURED_GRID" not in tokens[:15]):
+        raise ValueError(f"Expected an ASCII VTK unstructured grid: {path}")
+    try:
+        point_header = tokens.index("POINTS")
+        point_count = int(tokens[point_header + 1])
+        point_start = point_header + 3
+        points = np.asarray(
+            tokens[point_start:point_start + 3 * point_count], dtype=np.float64
+        ).reshape(point_count, 3)
+        cell_header = tokens.index("CELLS", point_start + 3 * point_count)
+        cell_count = int(tokens[cell_header + 1])
+        stored_integer_count = int(tokens[cell_header + 2])
+        cursor = cell_header + 3
+        triangles: list[tuple[int, int, int]] = []
+        for _ in range(cell_count):
+            corners = int(tokens[cursor])
+            vertices = tuple(int(value) for value in tokens[cursor + 1:cursor + 1 + corners])
+            cursor += 1 + corners
+            if corners == 3:
+                triangles.append(vertices)
+            elif corners == 4:
+                triangles.extend(((vertices[0], vertices[1], vertices[2]),
+                                  (vertices[0], vertices[2], vertices[3])))
+        if cursor - (cell_header + 3) != stored_integer_count:
+            raise ValueError("VTK cell storage length differs from its header")
+        data_header = tokens.index("POINT_DATA", cursor)
+        if int(tokens[data_header + 1]) != point_count:
+            raise ValueError("VTK pressure field has a different point count")
+        pressure_start = None
+        for position in range(data_header + 2, len(tokens) - 6):
+            if tokens[position:position + 4] == ["SCALARS", "Pressure", "double", "1"]:
+                if tokens[position + 4:position + 6] != ["LOOKUP_TABLE", "default"]:
+                    raise ValueError("VTK Pressure field lacks its lookup-table header")
+                pressure_start = position + 6
+                break
+        if pressure_start is None:
+            raise ValueError("VTK volume output has no scalar Pressure field")
+        pressure = np.asarray(
+            tokens[pressure_start:pressure_start + point_count], dtype=np.float64
+        )
+        cells = np.asarray(triangles, dtype=np.int64).reshape(-1, 3)
+    except (IndexError, TypeError, OverflowError, ValueError) as error:
+        raise ValueError(f"Invalid SU2 pressure VTK file {path}: {error}") from error
+    if (point_count <= 0 or cells.size == 0 or pressure.shape != (point_count,)
+            or np.min(cells) < 0 or np.max(cells) >= point_count
+            or not np.all(np.isfinite(points)) or not np.all(np.isfinite(pressure))):
+        raise ValueError(f"Incomplete or nonfinite SU2 pressure VTK file: {path}")
+    return points[:, :2], cells, pressure
+
+
+def _visualization_case(
+    runner: SU2EndpointRunner, sample: dict[str, Any], case_root: Path,
+    provenance: dict[str, Any],
+) -> tuple[Path, float, float]:
+    """Reuse a matching volume solve or preserve failed attempts and solve anew."""
+    expected = {**provenance, "label": sample["label"],
+                "row_index": sample["row_index"],
+                "candidate_index": sample["candidate_index"],
+                "amplitudes": sample["amplitudes"].tolist()}
+    for attempt in range(8):
+        directory = case_root / sample["label"] / f"attempt_{attempt:03d}"
+        evidence = directory / "visualization_input.json"
+        volume = directory / "flow.vtk"
+        if directory.exists():
+            if not (evidence.is_file() and volume.is_file()
+                    and (directory / "summary.json").is_file()
+                    and _read_json(evidence) == expected
+                    and _read_json(directory / "summary.json").get("success") is True):
+                continue  # Keep every incomplete or differently sourced attempt.
+            try:
+                _read_ascii_vtk_pressure(volume)
+            except ValueError:
+                continue  # Preserve a truncated volume file; use a new attempt.
+        else:
+            directory.mkdir(parents=True)
+            evidence.write_text(json.dumps(expected, indent=2) + "\n", encoding="utf-8")
+        result = runner.run(sample["amplitudes"], directory)
+        if not volume.is_file():
+            raise RuntimeError(f"SU2 did not write the requested volume pressure: {volume}")
+        geometry_difference = float(np.max(np.abs(result.geometry - sample["geometry"])))
+        cp_difference = float(
+            np.sum(np.abs(result.pressure - sample["cp"]))
+            / max(np.sum(np.abs(sample["cp"])), np.finfo(float).eps)
+        )
+        if geometry_difference > 1.0e-6 or cp_difference > 1.0e-3:
+            raise ValueError(
+                f"Visualization SU2 rerun differs from saved test C_p/geometry "
+                f"for {sample['label']}: geometry={geometry_difference:.3g}, "
+                f"relative Cp={cp_difference:.3g}; raw attempt retained at {directory}"
+            )
+        return volume, geometry_difference, cp_difference
+    raise RuntimeError(f"No unused visualization attempt remains in {case_root / sample['label']}")
+
+
+def visualization_sample(
+    test_path: Path = DEFAULT_TEST, config_path: Path = DEFAULT_SU2_CONFIG,
+    output_dir: Path = DEFAULT_OUTPUT,
+) -> dict[str, Path]:
+    """Render a 2x2 figure from two held-out centers and real SU2 flows."""
+    test_path, config_path, output_dir = map(Path, (test_path, config_path, output_dir))
+    test_hash = _sha256(test_path)
+    samples = _visualization_samples(test_path)
+    config = _read_json(config_path)
+    config["su2"].setdefault("dataset_only_overrides", {})["OUTPUT_FILES"] = (
+        "(SURFACE_CSV, PARAVIEW_ASCII)"
+    )
+    config["su2"]["cleanup_successful_endpoint_meshes"] = False
+    runner = SU2EndpointRunner(config, PROJECT_ROOT)
+    provenance = {
+        "test_sha256": test_hash,
+        "source_config_sha256": _sha256(config_path),
+        "template_sha256": _sha256(runner.template_path),
+        "mesh_sha256": _sha256(runner.mesh_path),
+        "su2_def_sha256": _sha256(runner.su2_def),
+        "su2_cfd_sha256": _sha256(runner.su2_cfd),
+        "seed": VISUALIZATION_SEED,
+        "volume_output": "PARAVIEW_ASCII Pressure",
+    }
+    case_root = test_path.parent / "visualization_sample" / f"seed{VISUALIZATION_SEED}_test{test_hash[:12]}"
+    for sample in samples:
+        volume, geometry_difference, cp_difference = _visualization_case(
+            runner, sample, case_root, provenance,
+        )
+        sample["volume_path"] = volume
+        sample["volume_sha256"] = _sha256(volume)
+        sample["geometry_max_abs_difference"] = geometry_difference
+        sample["cp_relative_l1_difference"] = cp_difference
+        sample["flow_points"], sample["flow_triangles"], sample["flow_pressure"] = (
+            _read_ascii_vtk_pressure(volume)
+        )
+
+    # Use one physical pressure scale and one viewport for a fair comparison.
+    x_limits, y_limits = (-0.2, 1.2), (-0.35, 0.35)
+    local_pressure = []
+    for sample in samples:
+        xy = sample["flow_points"]
+        visible = ((xy[:, 0] >= x_limits[0]) & (xy[:, 0] <= x_limits[1])
+                   & (xy[:, 1] >= y_limits[0]) & (xy[:, 1] <= y_limits[1]))
+        if not np.any(visible):
+            raise ValueError(f"SU2 pressure field misses the airfoil viewport: {sample['label']}")
+        local_pressure.append(sample["flow_pressure"][visible])
+    minimum = min(float(np.min(values)) for values in local_pressure)
+    maximum = max(float(np.max(values)) for values in local_pressure)
+    if minimum == maximum:
+        maximum = minimum + np.finfo(float).eps
+
+    output_dir.mkdir(parents=True, exist_ok=True)
+    stem = output_dir / "NACA_visualization_sample"
+    outputs = {"png": stem.with_suffix(".png"),
+               "svg": stem.with_suffix(".svg"),
+               "metadata": stem.with_suffix(".json")}
+    figure, axes = plt.subplots(2, 2, figsize=(12.8, 7.4), constrained_layout=True)
+    try:
+        for order, sample in enumerate(samples):
+            geometry, cp = sample["geometry"], sample["cp"]
+            x = geometry[2]
+            color = f"C{order}"
+            axes[0, 0].plot(x, geometry[0], color=color, linewidth=1.7, label=sample["label"])
+            axes[0, 0].plot(x, geometry[1], color=color, linewidth=1.7)
+            axes[0, 1].plot(x, cp[0], color=color, linewidth=1.5, label=sample["label"])
+            axes[0, 1].plot(x, cp[1], color=color, linewidth=1.5, linestyle="--")
+            axis = axes[1, order]
+            xy = sample["flow_points"]
+            grid = mtri.Triangulation(xy[:, 0], xy[:, 1], sample["flow_triangles"])
+            pressure_artist = axis.tripcolor(
+                grid, sample["flow_pressure"], shading="gouraud", cmap="viridis",
+                vmin=minimum, vmax=maximum, rasterized=True,
+            )
+            axis.fill_between(x, geometry[1], geometry[0], color="white", zorder=3)
+            axis.plot(x, geometry[0], color="black", linewidth=0.8, zorder=4)
+            axis.plot(x, geometry[1], color="black", linewidth=0.8, zorder=4)
+            axis.set(title=f"({chr(99 + order)}) Pressure: {sample['label']}",
+                     xlabel="$x/c$", ylabel="$y/c$", xlim=x_limits, ylim=y_limits)
+            axis.set_aspect("equal", adjustable="box")
+        axes[0, 0].set(title="(a) Two airfoils", xlabel="$x/c$", ylabel="$y/c$",
+                       xlim=(-0.05, 1.05), ylim=(-0.25, 0.25))
+        axes[0, 0].set_aspect("equal", adjustable="box")
+        axes[0, 0].legend(frameon=False, loc="upper right")
+        axes[0, 1].set(title="(b) Surface $C_p$", xlabel="$x/c$", ylabel="$C_p$")
+        axes[0, 1].set_box_aspect(0.5)
+        axes[0, 1].invert_yaxis()
+        axes[0, 1].legend(title="Solid: upper; dashed: lower", frameon=False,
+                          loc="lower right", fontsize=9, title_fontsize=8)
+        figure.colorbar(pressure_artist, ax=axes[1, :], label=None,
+                        fraction=0.035, pad=0.02)
+        figure.savefig(outputs["png"], dpi=250)
+        figure.savefig(outputs["svg"])
+    finally:
+        plt.close(figure)
+    metadata = {
+        "schema_version": 1, "test_sha256": test_hash,
+        "seed": VISUALIZATION_SEED, "layout": "2x2",
+        "pressure_field": None,
+        "pressure_color_limits": [minimum, maximum],
+        "samples": [
+            {key: (str(sample[key]) if key == "volume_path" else sample[key])
+             for key in ("label", "row_index", "candidate_index", "volume_path",
+                         "volume_sha256", "geometry_max_abs_difference",
+                         "cp_relative_l1_difference")}
+            for sample in samples
+        ],
+    }
+    outputs["metadata"].write_text(json.dumps(metadata, indent=2) + "\n", encoding="utf-8")
+    return outputs
+
+
 def render_plots(evaluation_path: Path = DEFAULT_EVALUATION,
                  optimization_root: Path = DEFAULT_OPTIMIZATION_ROOT,
                  output_dir: Path = DEFAULT_OUTPUT) -> dict[str, Path]:
@@ -356,13 +608,22 @@ def render_plots(evaluation_path: Path = DEFAULT_EVALUATION,
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--visualization_sample", "--visualization-sample",
+                        action="store_true",
+                        help="Draw two fixed-seed held-out airfoils, Cp, and genuine SU2 volume pressure in a 2x2 figure")
+    parser.add_argument("--test-npz", type=Path, default=DEFAULT_TEST,
+                        help="Held-out test archive used by --visualization_sample")
+    parser.add_argument("--su2-config", type=Path, default=DEFAULT_SU2_CONFIG,
+                        help="Original data-generation config with SU2 assets for --visualization_sample")
     parser.add_argument("--evaluation", type=Path, default=DEFAULT_EVALUATION)
     parser.add_argument("--optimization-root", type=Path, default=DEFAULT_OPTIMIZATION_ROOT)
     parser.add_argument("--output-dir", type=Path, default=DEFAULT_OUTPUT)
     args = parser.parse_args()
     try:
-        outputs = render_plots(args.evaluation, args.optimization_root, args.output_dir)
-    except (FileNotFoundError, KeyError, ValueError) as error:
+        outputs = (visualization_sample(args.test_npz, args.su2_config, args.output_dir)
+                   if args.visualization_sample else
+                   render_plots(args.evaluation, args.optimization_root, args.output_dir))
+    except (FileNotFoundError, KeyError, ValueError, RuntimeError) as error:
         parser.exit(2, f"Cannot plot NACA run: {error}\n")
     for name, path in outputs.items():
         print(f"{name}: {path}")

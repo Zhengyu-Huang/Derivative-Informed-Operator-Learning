@@ -5,7 +5,9 @@ from __future__ import annotations
 import csv
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
+import numpy as np
 import pytest
 
 from script.NACA import plot_results
@@ -216,3 +218,106 @@ def test_risk_figure_can_show_no_selected_candidates(tmp_path: Path) -> None:
     output = tmp_path / "empty_risk.png"
     plot_results._plot_risk(rows, output)
     assert output.read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
+
+
+def _write_small_pressure_vtk(path: Path, *, offset: float = 0.0) -> None:
+    path.write_text(
+        "# vtk DataFile Version 3.0\n"
+        "test pressure\nASCII\nDATASET UNSTRUCTURED_GRID\n"
+        "POINTS 4 double\n"
+        "-0.1 -0.2 0 1.1 -0.2 0 1.1 0.2 0 -0.1 0.2 0\n"
+        "CELLS 1 5\n4 0 1 2 3\nCELL_TYPES 1\n9\n"
+        "POINT_DATA 4\nSCALARS Pressure double 1\nLOOKUP_TABLE default\n"
+        f"{1 + offset} {1.1 + offset} {0.9 + offset} {1.2 + offset}\n",
+        encoding="utf-8",
+    )
+
+
+def _write_small_test_archive(path: Path) -> None:
+    count = 4
+    x = np.linspace(0.0, 1.0, 256)
+    geometry = np.zeros((count, 3, 256), dtype=np.float64)
+    geometry[:, 0, :] = 0.06 * np.sin(np.pi * x)
+    geometry[:, 1, :] = -0.06 * np.sin(np.pi * x)
+    geometry[:, 2, :] = x
+    cp = np.ones((count, 2, 256), dtype=np.float64)
+    cp[:, 0, :] += 0.1 * x
+    amplitudes = np.repeat(np.arange(count, dtype=np.float64)[:, None], 38, axis=1)
+    np.savez_compressed(
+        path, geometry_center=geometry, pressure_center=cp,
+        amplitude_center=amplitudes, candidate_indices=np.arange(10, 10 + count),
+    )
+
+
+def test_visualization_selects_two_distinct_matched_test_centers(tmp_path: Path) -> None:
+    archive = tmp_path / "test.npz"
+    _write_small_test_archive(archive)
+    first = plot_results._visualization_samples(archive)
+    second = plot_results._visualization_samples(archive)
+    assert [sample["row_index"] for sample in first] == [
+        sample["row_index"] for sample in second
+    ]
+    assert len({sample["row_index"] for sample in first}) == 2
+    assert [sample["label"] for sample in first] == ["C0", "C1"]
+    for sample in first:
+        assert sample["candidate_index"] == sample["row_index"] + 10
+        assert sample["amplitudes"][0] == sample["row_index"]
+
+
+def test_ascii_vtk_pressure_uses_actual_cells_and_pressure(tmp_path: Path) -> None:
+    path = tmp_path / "flow.vtk"
+    _write_small_pressure_vtk(path)
+    xy, triangles, pressure = plot_results._read_ascii_vtk_pressure(path)
+    assert xy.shape == (4, 2)
+    np.testing.assert_array_equal(triangles, [[0, 1, 2], [0, 2, 3]])
+    np.testing.assert_allclose(pressure, [1.0, 1.1, 0.9, 1.2])
+    path.write_text("surface Cp only", encoding="utf-8")
+    with pytest.raises(ValueError, match="ASCII VTK"):
+        plot_results._read_ascii_vtk_pressure(path)
+
+
+def test_visualization_writes_two_by_two_panels_from_two_real_volume_fields(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    archive = tmp_path / "test.npz"
+    _write_small_test_archive(archive)
+    config_path = tmp_path / "config.input.json"
+    _write_json(config_path, {"su2": {"dataset_only_overrides": {}}})
+    asset = tmp_path / "solver_asset"
+    asset.write_bytes(b"test asset")
+    selected = {sample["label"]: sample for sample in plot_results._visualization_samples(archive)}
+
+    class FakeRunner:
+        def __init__(self, config, workspace):
+            assert config["su2"]["dataset_only_overrides"]["OUTPUT_FILES"] == (
+                "(SURFACE_CSV, PARAVIEW_ASCII)"
+            )
+            assert config["su2"]["cleanup_successful_endpoint_meshes"] is False
+            self.template_path = self.mesh_path = self.su2_def = self.su2_cfd = asset
+
+        def run(self, amplitudes, directory):
+            sample = selected[directory.parent.name]
+            np.testing.assert_array_equal(amplitudes, sample["amplitudes"])
+            _write_small_pressure_vtk(
+                directory / "flow.vtk", offset=0.1 if sample["label"] == "C1" else 0.0,
+            )
+            _write_json(directory / "summary.json", {"success": True})
+            return SimpleNamespace(geometry=sample["geometry"], pressure=sample["cp"])
+
+    subplot_shape = []
+    original_subplots = plot_results.plt.subplots
+
+    def record_subplots(rows, columns, **kwargs):
+        subplot_shape.append((rows, columns))
+        return original_subplots(rows, columns, **kwargs)
+
+    monkeypatch.setattr(plot_results, "SU2EndpointRunner", FakeRunner)
+    monkeypatch.setattr(plot_results.plt, "subplots", record_subplots)
+    outputs = plot_results.visualization_sample(archive, config_path, tmp_path / "figures")
+    assert subplot_shape == [(2, 2)]
+    assert outputs["png"].read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
+    assert outputs["svg"].is_file()
+    metadata = json.loads(outputs["metadata"].read_text(encoding="utf-8"))
+    assert metadata["layout"] == "2x2"
+    assert [sample["label"] for sample in metadata["samples"]] == ["C0", "C1"]
+    assert metadata["pressure_color_limits"] == pytest.approx([0.9, 1.3])

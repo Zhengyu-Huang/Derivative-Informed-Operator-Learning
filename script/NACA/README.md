@@ -116,6 +116,31 @@ python -m venv .venv
 
 ## 5. 作图
 
+### 问题设置展示图
+
+```powershell
+.\.venv\Scripts\python.exe -m script.NACA.plot_results --visualization_sample
+```
+
+这个独立模式用固定种子 `20261009` 从 `data/NACA/data/test.npz` 随机选两个不同的中心翼型，按 **2×2** 画：上排为 C0/C1 翼型（两色）及两者的表面 Cp（两色；实线为上表面、虚线为下表面），下排分别为 C0、C1 的二维 SU2 pressure。两个流场共用色标和视窗。现有测试文件只含表面 Cp，因此脚本会在 `data/NACA/data/visualization_sample/` 的独立缓存中按原配置为这两个翼型补跑 SU2 并保存真实体场；需要 `config.input.json` 所指的 SU2 程序、模板和网格。它会核对重算的翼型及 Cp 与测试文件一致，不修改原测试标签或训练数据；再次运行可复用完整缓存。图片和含抽样索引、哈希的记录分别写入 `data/NACA/figures/NACA_visualization_sample.{png,svg,json}`。
+
+### 神经算子误差展示图
+
+### 神经算子误差展示图
+
+绘制 x1、x2、x3、x4 的**五个网络测试误差的均值、样本方差和标准差**，第一幅图画 `Cp` 的相对 L^1, L^2 误差和 `CD` `CL` 和 `CM` 的相对误差，以及标准差； 第二幅图画 它们的 JVP 的相对L^1 L^2 误差。
+
+在仓库根目录使用共享 Python 环境运行：
+
+```powershell
+# 读取并核验已有 40 个模型的测试误差，汇总后作图；无需 GPU
+..\.venv\Scripts\python.exe -m script.NRD.plot_results --test-errors `
+  --scales 0.25 0.5 1 2 `
+  --ensemble-metrics data/NRD/data/ensemble_metrics.json `
+  --output-dir data/NRD/figures/
+```
+
+### 神经算子优化
 ```powershell
 .\.venv\Scripts\python.exe -m script.NACA.plot_results `
   --optimization-root data/NACA/data/optimization_risk_8starts_3sigma
