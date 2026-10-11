@@ -122,23 +122,17 @@ python -m venv .venv
 .\.venv\Scripts\python.exe -m script.NACA.plot_results --visualization_sample
 ```
 
-这个独立模式用固定种子 `20261009` 从 `data/NACA/data/test.npz` 随机选两个不同的中心翼型，按 **2×2** 画：上排为 C0/C1 翼型（两色）及两者的表面 Cp（两色；实线为上表面、虚线为下表面），下排分别为 C0、C1 的二维 SU2 pressure。两个流场共用色标和视窗。现有测试文件只含表面 Cp，因此脚本会在 `data/NACA/data/visualization_sample/` 的独立缓存中按原配置为这两个翼型补跑 SU2 并保存真实体场；需要 `config.input.json` 所指的 SU2 程序、模板和网格。它会核对重算的翼型及 Cp 与测试文件一致，不修改原测试标签或训练数据；再次运行可复用完整缓存。图片和含抽样索引、哈希的记录分别写入 `data/NACA/figures/NACA_visualization_sample.{png,svg,json}`。
+这个独立模式用固定种子 `20261009` 从 `data/NACA/data/test.npz` 随机选两个不同的中心翼型，按 **2×2** 画：上排为 Airfoil 0/1 翼型（两色）及两者的表面 Cp（两色；实线为上表面、虚线为下表面），下排分别为 Airfoil 0、Airfoil 1 的二维 SU2 pressure。两个流场共用色标和视窗。现有测试文件只含表面 Cp，因此脚本会在 `data/NACA/data/visualization_sample/` 的独立缓存中按原配置为这两个翼型补跑 SU2 并保存真实体场；需要 `config.input.json` 所指的 SU2 程序、模板和网格。它会核对重算的翼型及 Cp 与测试文件一致，不修改原测试标签或训练数据；再次运行可复用完整缓存。图片和含抽样索引、哈希的记录分别写入 `data/NACA/figures/NACA_visualization_sample.{png,svg,json}`。
 
 ### 神经算子误差展示图
 
-### 神经算子误差展示图
-
-绘制 x1、x2、x3、x4 的**五个网络测试误差的均值、样本方差和标准差**，第一幅图画 `Cp` 的相对 L^1, L^2 误差和 `CD` `CL` 和 `CM` 的相对误差，以及标准差； 第二幅图画 它们的 JVP 的相对L^1 L^2 误差。
-
-在仓库根目录使用共享 Python 环境运行：
+现有数据规模为 **x1、x2、x4、x8**。以每组五个独立网络各自的锁定测试误差为五个样本，绘制两个 **log-log** 面板：左图仅显示 Cp 相对 $L^1$ 与 $C_D$ 相对误差，右图仅显示 Cp 的 JVP 相对 $L^1$。红色为 FNO，蓝色为 DIOL-FNO；左图 Cp 用实线、CD 用虚线，所有数据点均为圆圈。曲线点是五成员误差的算术均值，error bar 是五成员误差的样本标准差；样本方差（`ddof=1`）及五个原值另存 CSV。
 
 ```powershell
-# 读取并核验已有 40 个模型的测试误差，汇总后作图；无需 GPU
-..\.venv\Scripts\python.exe -m script.NRD.plot_results --test-errors `
-  --scales 0.25 0.5 1 2 `
-  --ensemble-metrics data/NRD/data/ensemble_metrics.json `
-  --output-dir data/NRD/figures/
+.\.venv\Scripts\python.exe -m script.NACA.plot_results --test_error
 ```
+
+脚本核对 `ensemble_metrics.json`、锁定 `test.npz`、40 个 `best.pt` 与对应 `metrics.json` 的哈希，只读取各网络已保存的 Cp、CD 和 Cp-JVP 测试误差，**不加载模型、不重新训练或调用 SU2**。Cp/JVP 的 $L^1$ 是逐翼型表面加权相对误差再平均，CD 是逐翼型绝对相对误差再平均。输出为 `data/NACA/figures/NACA_test_error_mean_std.png` 和 `NACA_test_error_statistics.csv`。CSV 只包含这三项指标；均值/标准差同时给出原始比例和百分数，方差给出比例平方和百分点平方。这些误差条不是 ensemble 均值预测的误差、模型预测分歧、标准误或置信区间。
 
 ### 神经算子优化
 ```powershell

@@ -220,6 +220,119 @@ def test_risk_figure_can_show_no_selected_candidates(tmp_path: Path) -> None:
     assert output.read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
 
 
+def _test_error_inputs(tmp_path: Path) -> tuple[Path, Path, Path]:
+    test_path = tmp_path / "test.npz"
+    # This mode verifies the archive hash; it does not load its pressure arrays.
+    np.savez_compressed(test_path, marker=np.array([1]))
+    test_hash = plot_results._sha256(test_path)
+    training_root = tmp_path / "training"
+    evaluation = {"schema_version": 1, "test_sha256": test_hash, "groups": {}}
+    for scale in plot_results.SCALES:
+        evaluation["groups"][str(scale)] = {}
+        for arm in plot_results.METHODS:
+            hashes = []
+            for index, seed in enumerate(plot_results.SEEDS):
+                directory = training_root / f"x{scale}" / arm / f"seed{seed}" / arm
+                directory.mkdir(parents=True)
+                checkpoint = directory / "best.pt"
+                checkpoint.write_bytes(f"{scale}-{arm}-{seed}".encode())
+                digest = plot_results._sha256(checkpoint)
+                hashes.append(digest)
+                _write_json(directory / "metrics.json", {
+                    "method": arm, "seed": seed,
+                    "checkpoint_sha256": digest, "data_sha256": {"test": test_hash},
+                    **{key: 0.01 * (index + 1)
+                       for _, key in plot_results.TEST_ERROR_METRICS},
+                })
+            evaluation["groups"][str(scale)][arm] = {
+                "scale": scale, "arm": arm, "labels": 3072 * scale,
+                "test_sha256": test_hash, "member_checkpoint_sha256": hashes,
+            }
+    evaluation_path = tmp_path / "ensemble_metrics.json"
+    _write_json(evaluation_path, evaluation)
+    return evaluation_path, training_root, test_path
+
+
+def test_member_error_summary_uses_sample_variance() -> None:
+    summary = plot_results._test_error_summary([0.01, 0.02, 0.03, 0.04, 0.05])
+    assert summary["mean_fraction"] == pytest.approx(0.03)
+    assert summary["sample_variance_fraction_squared"] == pytest.approx(0.00025)
+    assert summary["sample_std_fraction"] == pytest.approx(np.sqrt(0.00025))
+    assert summary["sample_variance_percentage_points_squared"] == pytest.approx(2.5)
+    assert summary["sample_std_percentage_points"] == pytest.approx(np.sqrt(2.5))
+
+
+def test_test_error_writes_two_panels_and_member_statistics(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    evaluation, training_root, test_path = _test_error_inputs(tmp_path)
+    subplot_shapes = []
+    subplot_axes = []
+    original_subplots = plot_results.plt.subplots
+
+    def record_subplots(rows, columns, **kwargs):
+        subplot_shapes.append((rows, columns))
+        figure, axes = original_subplots(rows, columns, **kwargs)
+        subplot_axes.append(axes)
+        return figure, axes
+
+    monkeypatch.setattr(plot_results.plt, "subplots", record_subplots)
+    paths = plot_results.test_error(evaluation, training_root, test_path,
+                                    tmp_path / "figures")
+    assert subplot_shapes == [(1, 2)]
+    assert all(axis.get_xscale() == "log" and axis.get_yscale() == "log"
+               for axis in subplot_axes[0])
+    left_handles, left_labels = subplot_axes[0][0].get_legend_handles_labels()
+    right_handles, right_labels = subplot_axes[0][1].get_legend_handles_labels()
+    assert left_labels == ["FNO (Cp)", "FNO (Cd)",
+                           "DIOL-FNO (Cp)", "DIOL-FNO (Cd)"]
+    assert right_labels == ["FNO", "DIOL-FNO"]
+    for handles, labels in ((left_handles, left_labels),
+                            (right_handles, right_labels)):
+        for handle, label in zip(handles, labels):
+            line = handle.lines[0]
+            assert line.get_color() == ("#d62728" if label.startswith("FNO")
+                                        else "#1f77b4")
+            assert line.get_marker() == "o"
+            assert line.get_linestyle() == ("--" if label.endswith("(Cd)") else "-")
+    assert paths["test_error_plot"].read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
+    with paths["test_error_statistics"].open(newline="", encoding="utf-8") as stream:
+        rows = list(csv.DictReader(stream))
+    assert len(rows) == len(plot_results.SCALES) * len(plot_results.METHODS) * 3
+    assert {row["metric"] for row in rows} == {"cp_l1", "cd", "jvp_l1"}
+    cp = next(row for row in rows if row["scale"] == "1" and row["training"] == "diol"
+              and row["metric"] == "cp_l1")
+    assert float(cp["mean_percent"]) == pytest.approx(3.0)
+    assert float(cp["sample_variance_percentage_points_squared"]) == pytest.approx(2.5)
+    assert float(cp["sample_std_percentage_points"]) == pytest.approx(np.sqrt(2.5))
+
+
+def test_log_test_error_rejects_nonpositive_lower_error_bar(tmp_path: Path) -> None:
+    rows = [
+        {"scale": scale, "training": arm, "metric": name, "labels": 3072 * scale,
+         "mean_percent": 2.0, "sample_std_percentage_points": 0.1}
+        for scale in plot_results.SCALES for arm in plot_results.METHODS
+        for name, _ in plot_results.TEST_ERROR_METRICS
+    ]
+    rows[0]["sample_std_percentage_points"] = 2.0
+    output = tmp_path / "test_error.png"
+    with pytest.raises(ValueError, match="cannot be shown on a log axis"):
+        plot_results._plot_test_error(rows, output)
+    assert not output.exists()
+
+
+def test_test_error_rejects_changed_checkpoint_before_writing(
+    tmp_path: Path,
+) -> None:
+    evaluation, training_root, test_path = _test_error_inputs(tmp_path)
+    checkpoint = training_root / "x4" / "output" / f"seed{plot_results.SEEDS[2]}" / "output" / "best.pt"
+    checkpoint.write_bytes(b"modified checkpoint")
+    output = tmp_path / "figures"
+    with pytest.raises(ValueError, match="checkpoint/metrics/test mismatch"):
+        plot_results.test_error(evaluation, training_root, test_path, output)
+    assert not output.exists()
+
+
 def _write_small_pressure_vtk(path: Path, *, offset: float = 0.0) -> None:
     path.write_text(
         "# vtk DataFile Version 3.0\n"
@@ -258,7 +371,7 @@ def test_visualization_selects_two_distinct_matched_test_centers(tmp_path: Path)
         sample["row_index"] for sample in second
     ]
     assert len({sample["row_index"] for sample in first}) == 2
-    assert [sample["label"] for sample in first] == ["C0", "C1"]
+    assert [sample["label"] for sample in first] == ["Airfoil 0", "Airfoil 1"]
     for sample in first:
         assert sample["candidate_index"] == sample["row_index"] + 10
         assert sample["amplitudes"][0] == sample["row_index"]
@@ -299,7 +412,7 @@ def test_visualization_writes_two_by_two_panels_from_two_real_volume_fields(
             sample = selected[directory.parent.name]
             np.testing.assert_array_equal(amplitudes, sample["amplitudes"])
             _write_small_pressure_vtk(
-                directory / "flow.vtk", offset=0.1 if sample["label"] == "C1" else 0.0,
+                directory / "flow.vtk", offset=0.1 if sample["label"] == "Airfoil 1" else 0.0,
             )
             _write_json(directory / "summary.json", {"success": True})
             return SimpleNamespace(geometry=sample["geometry"], pressure=sample["cp"])
@@ -319,5 +432,5 @@ def test_visualization_writes_two_by_two_panels_from_two_real_volume_fields(
     assert outputs["svg"].is_file()
     metadata = json.loads(outputs["metadata"].read_text(encoding="utf-8"))
     assert metadata["layout"] == "2x2"
-    assert [sample["label"] for sample in metadata["samples"]] == ["C0", "C1"]
+    assert [sample["label"] for sample in metadata["samples"]] == ["Airfoil 0", "Airfoil 1"]
     assert metadata["pressure_color_limits"] == pytest.approx([0.9, 1.3])

@@ -4,6 +4,8 @@ The input JSON files are produced by evaluate_ensembles and optimize_risk.
 The default plots read those records offline and never run a model or SU2.
 ``--visualization_sample`` is an independent mode: it selects two held-out
 airfoils and runs SU2 in a separate cache to obtain genuine volume pressure.
+``--test_error`` summarizes five individual networks' locked-test errors;
+it reads only saved Cp, CD, and Cp-JVP metrics without model inference.
 """
 
 from __future__ import annotations
@@ -41,9 +43,11 @@ DEFAULT_OPTIMIZATION_ROOT = RUN_ROOT / "optimization_risk_8starts_3sigma"
 DEFAULT_OUTPUT = RUN_ROOT.parent / "figures"
 DEFAULT_TEST = RUN_ROOT / "test.npz"
 DEFAULT_SU2_CONFIG = RUN_ROOT / "config.input.json"
+DEFAULT_TRAINING_ROOT = RUN_ROOT / "training"
 VISUALIZATION_SEED = 20261009
 SCALES = (1, 2, 4, 8)
 METHODS = ("diol", "output")
+SEEDS = tuple(range(20260920, 20260925))
 STYLE = {
     "diol": {"label": "DIOL", "color": "#1765a5", "marker": "o"},
     "output": {"label": "Output-only", "color": "#d27c1e", "marker": "s"},
@@ -75,6 +79,18 @@ PREDICTION_STD_METRICS = {
     "drag_prediction_std_percent": "drag_mean_sample_relative",
     "lift_prediction_std_percent": "lift_mean_sample_relative",
 }
+TEST_ERROR_METRICS = (
+    ("cp_l1", "cp_surface_sample_relative_l1_mean"),
+    ("cd", "drag_mean_sample_relative_error"),
+    ("jvp_l1", "centered_jvp_surface_sample_relative_l1_mean"),
+)
+TEST_ERROR_COLUMNS = (
+    "scale", "training", "labels", "metric", "test_sha256",
+    *(f"seed{seed}_error_fraction" for seed in SEEDS),
+    *(f"seed{seed}_checkpoint_sha256" for seed in SEEDS),
+    "mean_fraction", "sample_variance_fraction_squared", "sample_std_fraction",
+    "mean_percent", "sample_variance_percentage_points_squared", "sample_std_percentage_points",
+)
 
 
 def _read_json(path: Path) -> dict[str, Any]:
@@ -85,6 +101,146 @@ def _read_json(path: Path) -> dict[str, Any]:
 def _sha256(path: Path) -> str:
     with path.open("rb") as stream:
         return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def _test_error_summary(values: list[float]) -> dict[str, float]:
+    """Use five network-level errors, not pointwise ensemble disagreement."""
+    errors = np.asarray(values, dtype=np.float64)
+    if errors.shape != (len(SEEDS),) or not np.all(np.isfinite(errors)) or np.any(errors < 0):
+        raise ValueError("Expected five finite, nonnegative member test errors")
+    mean = float(errors.mean())
+    variance = float(errors.var(ddof=1))
+    standard_deviation = math.sqrt(variance)
+    return {
+        "mean_fraction": mean,
+        "sample_variance_fraction_squared": variance,
+        "sample_std_fraction": standard_deviation,
+        "mean_percent": 100.0 * mean,
+        "sample_variance_percentage_points_squared": 10000.0 * variance,
+        "sample_std_percentage_points": 100.0 * standard_deviation,
+    }
+
+
+def _test_error_rows(
+    evaluation_path: Path, training_root: Path, test_path: Path,
+) -> list[dict[str, Any]]:
+    """Authenticate all members, then summarize their individual test errors."""
+    evaluation = _read_json(evaluation_path)
+    test_hash = _sha256(test_path)
+    if evaluation.get("schema_version") != 1 or evaluation.get("test_sha256") != test_hash:
+        raise ValueError("Ensemble evaluation and locked test archive differ")
+    verified: dict[tuple[int, str], list[tuple[Path, dict[str, Any], str]]] = {}
+    for scale in SCALES:
+        for arm in METHODS:
+            group = evaluation["groups"][str(scale)][arm]
+            hashes = group["member_checkpoint_sha256"]
+            if (group["scale"] != scale or group["arm"] != arm
+                    or group["labels"] != 3072 * scale
+                    or group["test_sha256"] != test_hash
+                    or len(hashes) != len(SEEDS)):
+                raise ValueError(f"Incomplete or inconsistent test group: x{scale} {arm}")
+            members = []
+            for index, seed in enumerate(SEEDS):
+                directory = training_root / f"x{scale}" / arm / f"seed{seed}" / arm
+                checkpoint = directory / "best.pt"
+                checkpoint_hash = _sha256(checkpoint)
+                record = _read_json(directory / "metrics.json")
+                if (checkpoint_hash != hashes[index]
+                        or record.get("checkpoint_sha256") != checkpoint_hash
+                        or record.get("seed") != seed or record.get("method") != arm
+                        or record.get("data_sha256", {}).get("test") != test_hash):
+                    raise ValueError(f"Member checkpoint/metrics/test mismatch: x{scale} {arm} seed{seed}")
+                for name, key in TEST_ERROR_METRICS:
+                    value = float(record[key])
+                    if not math.isfinite(value) or value < 0:
+                        raise ValueError(f"Invalid {name} test error: x{scale} {arm} seed{seed}")
+                members.append((checkpoint, record, checkpoint_hash))
+            verified[(scale, arm)] = members
+
+    rows = []
+    for scale in SCALES:
+        for arm in METHODS:
+            members = verified[(scale, arm)]
+            for name, key in TEST_ERROR_METRICS:
+                values = [float(record[key]) for _, record, _ in members]
+                rows.append({
+                    "scale": scale, "training": arm, "labels": 3072 * scale,
+                    "metric": name,
+                    "test_sha256": test_hash,
+                    **{f"seed{seed}_error_fraction": values[index]
+                       for index, seed in enumerate(SEEDS)},
+                    **{f"seed{seed}_checkpoint_sha256": members[index][2]
+                       for index, seed in enumerate(SEEDS)},
+                    **_test_error_summary(values),
+                })
+    return rows
+
+
+def _plot_test_error(rows: list[dict[str, Any]], output: Path) -> None:
+    """Log-log panels for Cp L1/CD and JVP L1, with member-error SD bars."""
+    indexed = {(int(row["scale"]), row["training"], row["metric"]): row for row in rows}
+    figure, axes = plt.subplots(1, 2, figsize=(16, 5.5), constrained_layout=True)
+    try:
+        for arm, model_label, color in (("output", "FNO", "#d62728"),
+                                         ("diol", "DIOL-FNO", "#1f77b4")):
+            for name, metric_label, linestyle in (("cp_l1", "Cp", "-"),
+                                                   ("cd", "Cd", "--"),
+                                                   ("jvp_l1", None, "-")):
+                axis = axes[1] if name == "jvp_l1" else axes[0]
+                selected = [indexed[(scale, arm, name)] for scale in SCALES]
+                if any(row["mean_percent"] - row["sample_std_percentage_points"] <= 0
+                       for row in selected):
+                    raise ValueError(
+                        f"Mean minus sample SD is nonpositive for {name} {arm}; "
+                        "its full error bar cannot be shown on a log axis"
+                    )
+                axis.errorbar(
+                    [row["labels"] for row in selected],
+                    [row["mean_percent"] for row in selected],
+                    yerr=[row["sample_std_percentage_points"] for row in selected],
+                    label=(model_label if metric_label is None
+                           else f"{model_label} ({metric_label})"),
+                    color=color, linestyle=linestyle,
+                    marker="o", linewidth=1.5,
+                    markersize=4.5, capsize=3, elinewidth=1.0,
+                )
+        for axis, title, ylabel in zip(
+            axes,
+            ("Solution error", "Jacobian-vector product error"),
+            ("Relative error (%)", "Relative $L_1$ error (%)"),
+        ):
+            axis.set(title=title, xlabel="Training data size ($N$)",
+                     ylabel=ylabel)
+            axis.set_xscale("log", base=2)
+            axis.set_yscale("log")
+            axis.set_xticks([3072 * scale for scale in SCALES],
+                            [f"{3072 * scale:,}" for scale in SCALES])
+            axis.grid(alpha=0.25)
+            axis.margins(y=0.12)
+        axes[0].legend(frameon=False, fontsize=10, ncol=2,
+                       loc="upper right")
+        axes[1].legend(frameon=False, fontsize=10, ncol=2,
+                       loc="upper right")
+        figure.savefig(output, dpi=250, facecolor="white", bbox_inches="tight")
+    finally:
+        plt.close(figure)
+
+
+def test_error(
+    evaluation_path: Path = DEFAULT_EVALUATION,
+    training_root: Path = DEFAULT_TRAINING_ROOT,
+    test_path: Path = DEFAULT_TEST,
+    output_dir: Path = DEFAULT_OUTPUT,
+) -> dict[str, Path]:
+    """Export member-error mean, ddof=1 variance/SD, and a two-panel figure."""
+    rows = _test_error_rows(Path(evaluation_path), Path(training_root), Path(test_path))
+    output = Path(output_dir)
+    output.mkdir(parents=True, exist_ok=True)
+    paths = {"test_error_plot": output / "NACA_test_error_mean_std.png",
+             "test_error_statistics": output / "NACA_test_error_statistics.csv"}
+    _plot_test_error(rows, paths["test_error_plot"])
+    _write_csv(paths["test_error_statistics"], TEST_ERROR_COLUMNS, rows)
+    return paths
 
 
 def _accuracy_rows(evaluation_path: Path) -> list[dict[str, Any]]:
@@ -608,21 +764,30 @@ def render_plots(evaluation_path: Path = DEFAULT_EVALUATION,
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--visualization_sample", "--visualization-sample",
-                        action="store_true",
-                        help="Draw two fixed-seed held-out airfoils, Cp, and genuine SU2 volume pressure in a 2x2 figure")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--visualization_sample", "--visualization-sample",
+                      action="store_true",
+                      help="Draw two fixed-seed held-out airfoils, Cp, and genuine SU2 volume pressure in a 2x2 figure")
+    mode.add_argument("--test_error", "--test-error", "--test-errors",
+                      action="store_true",
+                      help="Plot mean and sample SD of five individual-network test errors in two panels; write variance to CSV")
     parser.add_argument("--test-npz", type=Path, default=DEFAULT_TEST,
-                        help="Held-out test archive used by --visualization_sample")
+                        help="Held-out test archive used by --visualization_sample and for --test_error hash verification")
     parser.add_argument("--su2-config", type=Path, default=DEFAULT_SU2_CONFIG,
                         help="Original data-generation config with SU2 assets for --visualization_sample")
     parser.add_argument("--evaluation", type=Path, default=DEFAULT_EVALUATION)
+    parser.add_argument("--training-root", type=Path, default=DEFAULT_TRAINING_ROOT)
     parser.add_argument("--optimization-root", type=Path, default=DEFAULT_OPTIMIZATION_ROOT)
     parser.add_argument("--output-dir", type=Path, default=DEFAULT_OUTPUT)
     args = parser.parse_args()
     try:
-        outputs = (visualization_sample(args.test_npz, args.su2_config, args.output_dir)
-                   if args.visualization_sample else
-                   render_plots(args.evaluation, args.optimization_root, args.output_dir))
+        if args.visualization_sample:
+            outputs = visualization_sample(args.test_npz, args.su2_config, args.output_dir)
+        elif args.test_error:
+            outputs = test_error(args.evaluation, args.training_root, args.test_npz,
+                                 args.output_dir)
+        else:
+            outputs = render_plots(args.evaluation, args.optimization_root, args.output_dir)
     except (FileNotFoundError, KeyError, ValueError, RuntimeError) as error:
         parser.exit(2, f"Cannot plot NACA run: {error}\n")
     for name, path in outputs.items():
