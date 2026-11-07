@@ -1675,7 +1675,8 @@ def test_errors(data_dir=DEFAULT_DATA, output_dir=DEFAULT_OUTPUT, *, ensemble_me
     colors, labels = {"diol": "#176b87", "output": "#bb5a24"}, {"diol": "DIOL-FNO", "output": "FNO"}
     files = {"test_error_mean_std": {"png": str(output / "NRD_test_error_mean_std.png")},
              "test_error_statistics": {"csv": str(output / "NRD_test_error_statistics.csv")}}
-    budgets = sorted({row["training_forward_labels"] for row in summaries})
+    # budgets = sorted({row["training_forward_labels"] for row in summaries})
+    budgets = [192, 384, 768, 1536, 3072, 6144]
     with plt.rc_context({"font.family": "DejaVu Sans", "figure.facecolor": "white"}):
         figure, axes = plt.subplots(1, 2, figsize=(9.2, 4.2), layout="constrained")
         try:
@@ -1686,16 +1687,28 @@ def test_errors(data_dir=DEFAULT_DATA, output_dir=DEFAULT_OUTPUT, *, ensemble_me
                     y = [row[f"{quantity}_error_mean_percent"] for row in rows]
                     sd = [row[f"{quantity}_error_sample_std_percentage_points"] for row in rows]
                     ax.errorbar(x, y, yerr=sd, fmt="o-", capsize=4, color=colors[arm], label=labels[arm])
+                
                 low = min(row[f"{quantity}_error_mean_percent"] - row[f"{quantity}_error_sample_std_percentage_points"] for row in summaries)
                 high = max(row[f"{quantity}_error_mean_percent"] + row[f"{quantity}_error_sample_std_percentage_points"] for row in summaries)
-                ax.set_ylim(min(0, low * 1.1), high * 1.2 if high > 0 else 1.)
+                # ax.set_ylim(min(0, low * 1.1), high * 1.2 if high > 0 else 1.)
                 ax.set(xlabel=r"Training data size ($N$)", ylabel=r"Relative $L_2$ error (%)",
                        title=f"Solution error" if quantity == "state" else f"Jacobian-vector product error")
                 ax.set_xscale("log", base=2)
                 ax.set_xticks(budgets, [f"{value:,}" for value in budgets])
                 ax.xaxis.set_minor_locator(ticker.NullLocator())
                 ax.grid(alpha=.2)
-                ax.legend()
+                
+
+            dino_data = np.load("data/NRD/poisson_results.npz")
+            axes[0].plot(dino_data["n_train_values"], 100*dino_data["dino_mixed_res_l2"], marker="s", linestyle="--", label="DINO Mixed Res")
+            axes[0].plot(dino_data["n_train_values"], 100*dino_data["dino_subspace_l2"], marker="^", linestyle="--", label="DINO KLE-POD")
+            axes[0].plot(dino_data["n_train_values"], 100*dino_data["dino_as_l2"], marker="d", linestyle="--", label="DINO DIS")
+            axes[1].plot(dino_data["n_train_values"], 100*dino_data["dino_mixed_res_jac"], marker="s", linestyle="--", label="DINO Mixed Res")
+            axes[1].plot(dino_data["n_train_values"], 100*dino_data["dino_subspace_jac"], marker="^", linestyle="--", label="DINO KLE-POD")
+            axes[1].plot(dino_data["n_train_values"], 100*dino_data["dino_as_jac"], marker="d", linestyle="--", label="DINO DIS")
+            axes[0].legend()
+            axes[1].legend()
+
             figure.savefig(files["test_error_mean_std"]["png"], dpi=dpi, facecolor="white")
         finally:
             plt.close(figure)

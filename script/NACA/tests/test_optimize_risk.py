@@ -196,6 +196,45 @@ def test_starts_and_surrogate_only_selection() -> None:
         optimize_risk._validate_records(rows, complete=False)
 
 
+def test_reference_starts_reuse_the_small_box_physical_points() -> None:
+    """Both direct-SU2 boxes must start from the same eight airfoils."""
+    points = optimize_risk.reference_starts()
+    assert points.shape == (8, optimize_risk.DIMENSION)
+    np.testing.assert_array_equal(points[0], np.zeros(optimize_risk.DIMENSION))
+    np.testing.assert_array_equal(
+        points, optimize_risk.TRAINING_BOUND * optimize_risk.starts()
+    )
+    assert np.max(np.abs(points)) <= optimize_risk.SEARCH_BOUND
+    assert np.max(np.abs(points)) > 0.0
+    np.testing.assert_array_equal(points, optimize_risk.reference_starts())
+
+
+def test_reference_selection_uses_only_quality_passing_feasible_su2_drag() -> None:
+    """A failed or infeasible direct solve cannot become the box's best design."""
+    records = [
+        {"start_index": 0, "verification_status": "verified",
+         "su2": {"quality_pass": True, "feasible": True, "drag": 0.030}},
+        {"start_index": 1, "verification_status": "quality_failed",
+         "su2": {"quality_pass": False, "feasible": False, "drag": 0.001}},
+        {"start_index": 2, "verification_status": "verified",
+         "su2": {"quality_pass": True, "feasible": False, "drag": 0.010}},
+        {"start_index": 3, "verification_status": "verified",
+         "su2": {"quality_pass": True, "feasible": True, "drag": 0.020}},
+        {"start_index": 4, "verification_status": "verified",
+         "su2": {"quality_pass": True, "feasible": True, "drag": 0.020}},
+    ]
+    assert optimize_risk._select_reference_record(records) == 3
+    assert optimize_risk._select_reference_record(records[1:3]) is None
+
+
+def test_reference_cli_is_available_without_a_subcommand() -> None:
+    parser = optimize_risk.build_parser()
+    args = parser.parse_args(["--reference", "--reference-dry-run"])
+    assert args.reference is True
+    assert args.reference_dry_run is True
+    assert args.command is None
+
+
 @pytest.mark.parametrize("multiplier", [2.0, 3.0])
 def test_ensemble_problem_uses_sample_standard_deviations(
     monkeypatch: pytest.MonkeyPatch,

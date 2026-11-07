@@ -114,6 +114,16 @@ python -m venv .venv
 
 若需要同样八个初值的 2σ 对照，在独立目录运行 `search` 和 `verify`，两次都指定 `--risk-multiplier 2 --output-root data/NACA/data/optimization_risk_8starts_2sigma`；`verify` 仍需上面的三个 SU2 路径参数。2σ 搜索须独立运行，不依赖其他起点数量的搜索。
 
+### SU2 直接优化参考
+
+直接以 SU2 最小化确定性的 CD，分别在 `[-0.0025,0.0025]^38` 和 `[-0.005,0.005]^38` 盒子中运行。两个盒子**复用同一组物理初值**：零向量和上述固定 Sobol 序列的前 7 点，共 8 个起点；约束为 `CL≥0.327`、`CMz≥0`、最大厚度/弦长 `≥0.12`。这不是五成员 `3σ` 风险目标，而是独立的直接求解参考。
+
+```powershell
+.\.venv\Scripts\python.exe -m script.NACA.optimize_risk --reference
+```
+
+每个起点的求解记录及两个盒子各自质量合格、满足约束且 CD 最低的设计保存在 `data/NACA/data/reference_su2_8starts/`；若某盒没有可行结果，明确记录未找到。8 起点中的最佳设计不保证是全局最优。
+
 ## 5. 作图
 
 ### 问题设置展示图
@@ -141,3 +151,13 @@ python -m venv .venv
 ```
 
 作图器只读取本次 `ensemble_metrics.json` 与 `optimization_risk_8starts_3sigma/` 的冻结搜索和 SU2 验证结果，默认将全部 PNG 和 CSV 输出到 `data/NACA/figures/`。精度图比较 x1/x2/x4/x8 的 DIOL 与 output，优化图和 CSV **只展示加风险项的候选**，不插入 mean-only 控制。SU2 验证失败、无可行候选和负面结果也保留，不以其他候选补位。
+
+### 最终优化翼型与压力场
+
+```powershell
+.\.venv\Scripts\python.exe -m script.NACA.plot_results --optimization
+```
+
+此独立模式画 **2×2 四面板**：左上先画灰色实线 NACA0012 基线，再用虚线叠加小盒 `[-0.0025,0.0025]^38` 的直接 SU2 最优翼型、x8 FNO（`output`）和 x8 DIOL-FNO（`diol`）的冻结选中翼型；右上显示直接 SU2 翼型周围的 pressure，左下显示 FNO 翼型的 pressure，右下显示 DIOL-FNO 翼型的 pressure。NACA0012 基线取自已生成的 `test.npz` 中 `baseline_geometry`，并核对其来源哈希；不使用测试标签进行优化或选择。三个体场使用相同视窗和色标；当前 SU2 算例采用 `REF_DIMENSIONALIZATION=FREESTREAM_PRESS_EQ_ONE`，所画 Pressure 是以远场压力为 1 的无量纲值，并非 Pa。FNO/DIOL-FNO 设计来自 `optimization_risk_8starts_3sigma/x8/` 的 **3σ、8 初值**搜索及其事后 SU2 验证；直接 SU2 设计来自 `reference_su2_8starts/box_0.0025/best_design.json`，其目标为确定性的 CD，而不是 3σ 风险。
+
+原有优化验证仅保存表面 Cp、没有二维体场，因此脚本核对冻结搜索、参考报告、设计参数、源 SU2 表面结果及求解资产后，只对这三个**已选中的设计**在 `data/NACA/data/optimization_visualization/` 的独立缓存补跑 SU2，开启 `PARAVIEW_ASCII` 输出真实体 pressure；复算的几何、Cp、CD/CL/CMz 必须与原验证一致。已完成且来源一致的体场可复用；失败或来源不符的尝试保留，不覆盖冻结优化结果，也不根据复算结果重新挑选设计。图片及含来源哈希、压力范围和复算差异的记录写入 `data/NACA/figures/NACA_optimization.{png,svg,json}`。同时生成 `data/NACA/figures/NACA_optimization_metrics.csv`，逐行列出 x1/x2/x4/x8 的 FNO 与 DIOL-FNO 共 8 个选中设计：冻结搜索预测的 CD、CL、CMz 五成员均值和样本标准差，以及事后 SU2 验证的 CD、CL、CMz、最大厚度/弦长和质量/可行性状态。未选中或质量验证失败时保留该行与状态，无法可信报告的数值留空，不改选其他设计。默认无选项的旧精度/风险图入口不变。

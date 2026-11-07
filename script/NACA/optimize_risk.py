@@ -25,6 +25,7 @@ import math
 import os
 from pathlib import Path
 import re
+import shutil
 import sys
 import tempfile
 import time
@@ -43,11 +44,12 @@ REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
 if str(REPOSITORY_ROOT) not in sys.path:
     sys.path.insert(0, str(REPOSITORY_ROOT))
 
-from script.NACA.data_utility import _read_numeric_csv, canonicalize_surface
+from script.NACA.data_utility import _read_numeric_csv, _set_option, canonicalize_surface
 from script.NACA.train_utility import _surface_quadrature_weights
 
 DEFAULT_DATA_ROOT = REPOSITORY_ROOT / "data" / "NACA" / "data"
 DEFAULT_OUTPUT_ROOT = DEFAULT_DATA_ROOT / "optimization_risk_8starts_3sigma"
+DEFAULT_REFERENCE_ROOT = DEFAULT_DATA_ROOT / "reference_su2_8starts"
 SCALES = (1, 2, 4, 8)
 ARMS = ("diol", "output")
 SOURCE_TRAIN_TRIPLES = 24576
@@ -66,6 +68,10 @@ RISK_MULTIPLIER = 3.0
 # A public, predeclared conditioning scale. It is not fitted to this run.
 DRAG_SCALE = 0.02
 FEASIBILITY_TOLERANCE = 1.0e-6
+REFERENCE_BOUNDS = (SEARCH_BOUND, TRAINING_BOUND)
+REFERENCE_MAX_ITERATIONS = 100
+REFERENCE_FTOL = 1.0e-8
+DEFAULT_SU2_PYTHON = REPOSITORY_ROOT.parent / "tools" / "su2-ad-source" / "SU2_PY"
 SCALAR_KEYS = (
     "mean_drag", "std_drag", "robust_drag", "mean_lift", "std_lift",
     "conservative_lift", "mean_moment_z", "std_moment_z",
@@ -621,6 +627,33 @@ def starts(sobol_starts: int = SOBOL_STARTS) -> np.ndarray:
                            NORMALIZED_BOUND * (2.0 * unit[:sobol_starts] - 1.0)))
 
 
+def reference_starts() -> np.ndarray:
+    """The same eight physical starts as the frozen small-box FNO search.
+
+    Both reference boxes use these *identical* physical points. Only the box
+    changes, so a comparison does not conflate initialisation with bounds.
+    """
+    return TRAINING_BOUND * starts()
+
+
+def _select_reference_record(records: list[dict[str, Any]]) -> int | None:
+    """Select the lowest verified SU2 drag, never a failed/infeasible run."""
+    eligible = [
+        row for row in records
+        if row.get("verification_status") == "verified"
+        and isinstance(row.get("su2"), dict)
+        and row["su2"].get("quality_pass") is True
+        and row["su2"].get("feasible") is True
+        and row["su2"].get("drag") is not None
+        and math.isfinite(float(row["su2"]["drag"]))
+    ]
+    if not eligible:
+        return None
+    return int(min(eligible, key=lambda row: (float(row["su2"]["drag"]),
+                                               int(row["start_index"])))
+               ["start_index"])
+
+
 def select_record(records: list[dict[str, Any]]) -> int | None:
     """Choose by the FNO alone; a failed SU2 verification cannot replace it."""
     feasible = [row for row in records if row["surrogate"]["feasible"]]
@@ -1159,9 +1192,452 @@ def verify(output_root: Path, inputs: Inputs, *, template: Path | None = None,
         return summary
 
 
+def _reference_inputs(data_root: Path, su2_python: Path) -> tuple[dict[str, Any], Any, dict[str, Any]]:
+    """Bind solver assets and the generated aerodynamic problem, without FNO weights."""
+    from script.NACA.data_utility import SU2EndpointRunner
+
+    data_root = data_root.resolve()
+    su2_python = su2_python.resolve()
+    paths = {name: data_root / name for name in
+             ("config.input.json", "protocol.json", "manifest.json")}
+    for path in paths.values():
+        if not path.is_file():
+            raise FileNotFoundError(path)
+    config = _read_json(paths["config.input.json"])
+    protocol = _read_json(paths["protocol.json"])
+    manifest = _read_json(paths["manifest.json"])
+    limits = config["optimization"]["constraints"]
+    if (config["shape"]["dimension"] != DIMENSION
+            or config["shape"]["primary_training_and_optimization_bounds_chords"]
+            != [-TRAINING_BOUND, TRAINING_BOUND]
+            or limits != {"CL_min": 0.327, "CMz_min": 0.0,
+                          "maximum_thickness_over_chord_min": 0.12}
+            or protocol["config_sha256"] != _sha256(paths["config.input.json"])
+            or manifest["protocol_sha256"] != _sha256(paths["protocol.json"])):
+        raise ValueError("Generated NACA configuration/provenance differs from the reference problem")
+    runner = SU2EndpointRunner(config, REPOSITORY_ROOT)
+    assets = {
+        "template": runner.template_path, "mesh": runner.mesh_path,
+        "SU2_DEF": runner.su2_def, "SU2_CFD": runner.su2_cfd,
+        "SU2_CFD_AD": runner.su2_bin / "SU2_CFD_AD.exe",
+        "SU2_DOT_AD": runner.su2_bin / "SU2_DOT_AD.exe",
+        "SU2_GEO": runner.su2_bin / "SU2_GEO.exe",
+        "SU2_project_python": su2_python / "SU2" / "opt" / "project.py",
+        "SU2_design_python": su2_python / "SU2" / "eval" / "design.py",
+        "SU2_interface_python": su2_python / "SU2" / "run" / "interface.py",
+    }
+    for path in assets.values():
+        if not path.is_file():
+            raise FileNotFoundError(path)
+    hashes = {name: _sha256(path) for name, path in assets.items()}
+    if any(hashes[name] != protocol["source_hashes"][name]
+           for name in ("template", "mesh", "SU2_DEF", "SU2_CFD")):
+        raise ValueError("Reference SU2 assets differ from the generated-data protocol")
+    source = {
+        "config_sha256": _sha256(paths["config.input.json"]),
+        "protocol_sha256": _sha256(paths["protocol.json"]),
+        "manifest_sha256": _sha256(paths["manifest.json"]),
+        "heldout_sha256": {split: manifest["splits"][split]["sha256"]
+                            for split in ("validation", "test")},
+        "assets_sha256": hashes,
+        "su2_bin": str(runner.su2_bin),
+        "su2_python": str(su2_python),
+    }
+    return config, runner, source
+
+
+def _reference_plan(config: dict[str, Any], source: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "schema_version": 1,
+        "kind": "direct_su2_reference_not_fno_risk_optimization",
+        "source": source,
+        "objective": "minimize deterministic SU2 CD",
+        "constraints": config["optimization"]["constraints"],
+        "physical_bounds": [[-bound, bound] for bound in REFERENCE_BOUNDS],
+        "shared_physical_starts": reference_starts().tolist(),
+        "start_rule": "zero plus first seven scrambled Sobol points from the fixed 64-point sequence, seed 20260921, mapped to [-0.0025,0.0025]^38",
+        "optimizer": {"method": "SLSQP", "variables": "physical Hicks-Henne chord amplitudes",
+                      "gradient": "SU2 discrete adjoint (geometry via SU2_GEO)",
+                      "max_iterations": REFERENCE_MAX_ITERATIONS,
+                      "ftol": REFERENCE_FTOL},
+        "selection": "minimum independently quality-checked, physically feasible SU2 CD per box; no replacement by FNO or test set",
+        "feasibility_tolerance": 1.0e-4,
+        "solver_fidelity": {
+            "iterations": int(config["su2"]["maximum_inner_iterations"]),
+            "residual_limit_log10": float(config["su2"]["dataset_acceptance_residual_log10"]),
+            "dataset_overrides_except_OUTPUT_FILES": {
+                key: value for key, value in config["su2"]["dataset_only_overrides"].items()
+                if key != "OUTPUT_FILES"
+            },
+            "restart_output_retained_for_adjoint": True,
+        },
+    }
+
+
+def _render_reference_config(runner: Any, bound: float) -> str:
+    """Use the generation's flow settings, retaining restart output for AD."""
+    text = runner.template
+    for key, value in runner.physical_options.items():
+        text = _set_option(text, key, value)
+    for key, value in runner.dataset_overrides.items():
+        if key != "OUTPUT_FILES":
+            text = _set_option(text, key, value)
+    definitions = [(surface, center) for surface in runner.surfaces
+                   for center in runner.centers]
+    if len(definitions) != DIMENSION:
+        raise ValueError("Expected 38 Hicks-Henne design variables")
+    definition = "; ".join(
+        f"( 30, 1.0 | airfoil | {0 if surface == 'lower' else 1}, {center:.12g} )"
+        for surface, center in definitions
+    )
+    limits = runner.config["optimization"]["constraints"]
+    options = {
+        "MESH_FILENAME": "mesh_baseline.su2",
+        "RESTART_SOL": "NO",
+        "OUTPUT_FILES": "(RESTART_ASCII, SURFACE_CSV)",
+        "DEFINITION_DV": definition,
+        "DV_KIND": "HICKS_HENNE",
+        "DV_PARAM": "( 0, 0.05 )",
+        "DV_VALUE": "0.0",
+        "GRADIENT_METHOD": "DISCRETE_ADJOINT",
+        "OPT_GRADIENT_FACTOR": "1.0",
+        "OPT_OBJECTIVE": "DRAG * 1.0",
+        # The SU2 8.5 con_dcieq wrapper omits OPT_CONSTRAINT's scale.
+        # Unit scales make the constraint values and Jacobian consistent.
+        "OPT_CONSTRAINT": (
+            f"( LIFT > {float(limits['CL_min']):.17g} ) * 1.0; "
+            f"( MOMENT_Z > {float(limits['CMz_min']):.17g} ) * 1.0; "
+            f"( AIRFOIL_THICKNESS > {float(limits['maximum_thickness_over_chord_min']):.17g} ) * 1.0"
+        ),
+        "OPT_ITERATIONS": str(REFERENCE_MAX_ITERATIONS),
+        "OPT_ACCURACY": f"{REFERENCE_FTOL:.17g}",
+        "OPT_BOUND_LOWER": f"{-bound:.17g}",
+        "OPT_BOUND_UPPER": f"{bound:.17g}",
+        "NUMBER_PART": "1",
+        "NZONES": "1",
+    }
+    for key, value in options.items():
+        text = _set_option(text, key, value)
+    return text
+
+
+@contextmanager
+def _working_directory(path: Path) -> Iterator[None]:
+    previous = Path.cwd()
+    os.chdir(path)
+    try:
+        yield
+    finally:
+        os.chdir(previous)
+
+
+def _load_reference_su2(runner: Any, su2_python: Path) -> Any:
+    # SU2.run.interface captures SU2_RUN at import time.
+    os.environ["SU2_RUN"] = str(runner.su2_bin)
+    if str(runner.su2_bin) not in os.environ.get("PATH", "").split(os.pathsep):
+        os.environ["PATH"] = str(runner.su2_bin) + os.pathsep + os.environ.get("PATH", "")
+    os.environ["OMP_NUM_THREADS"] = str(runner.threads)
+    if str(su2_python) not in sys.path:
+        sys.path.insert(0, str(su2_python))
+    import SU2
+    return SU2
+
+
+def _preflight_reference_configs(data_root: Path, runner: Any,
+                                 su2_python: Path) -> None:
+    """Check both rendered cases with SU2's own parser, without a CFD call."""
+    SU2 = _load_reference_su2(runner, su2_python)
+    for bound in REFERENCE_BOUNDS:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", newline="\n", dir=data_root,
+            prefix=".reference_preflight_", suffix=".cfg", delete=False,
+        ) as stream:
+            temporary = Path(stream.name)
+            stream.write(_render_reference_config(runner, bound))
+        try:
+            parsed = SU2.io.Config(str(temporary))
+            constraints = parsed["OPT_CONSTRAINT"]
+            if (sum(parsed["DEFINITION_DV"]["SIZE"]) != DIMENSION
+                    or parsed["GRADIENT_METHOD"] != "DISCRETE_ADJOINT"
+                    or list(constraints["INEQUALITY"])
+                    != ["LIFT", "MOMENT_Z", "AIRFOIL_THICKNESS"]
+                    or constraints["EQUALITY"]
+                    or any(item["SCALE"] != 1.0
+                           for item in constraints["INEQUALITY"].values())):
+                raise ValueError(f"SU2 parsed an unexpected reference case for bound {bound}")
+        finally:
+            if temporary.resolve().parent != data_root.resolve():
+                raise RuntimeError("Reference preflight temporary file escaped the data root")
+            temporary.unlink(missing_ok=True)
+
+
+def _reference_optimize_start(start_dir: Path, runner: Any, su2_python: Path,
+                              initial: np.ndarray, bound: float,
+                              plan_sha256: str) -> dict[str, Any]:
+    """Run/resume one native-SU2 project without ever deleting its designs."""
+    start_dir.mkdir(parents=True, exist_ok=True)
+    cfg_path = start_dir / "reference.cfg"
+    rendered = _render_reference_config(runner, bound)
+    if cfg_path.exists():
+        if cfg_path.read_text(encoding="utf-8") != rendered:
+            raise ValueError(f"Saved reference SU2 configuration changed: {cfg_path}")
+    else:
+        cfg_path.write_text(rendered, encoding="utf-8")
+    mesh_path = start_dir / "mesh_baseline.su2"
+    if mesh_path.exists():
+        if _sha256(mesh_path) != _sha256(runner.mesh_path):
+            raise ValueError(f"Reference baseline mesh changed: {mesh_path}")
+    else:
+        shutil.copy2(runner.mesh_path, mesh_path)
+    optimizer_path = start_dir / "optimizer.json"
+    if optimizer_path.exists():
+        result = _read_json(optimizer_path)
+        if (result["plan_sha256"] != plan_sha256
+                or result["initial_physical_design_variables"] != initial.tolist()
+                or result["physical_bound"] != bound):
+            raise ValueError(f"Saved reference optimizer differs from plan: {optimizer_path}")
+        return result
+
+    SU2 = _load_reference_su2(runner, su2_python)
+    project_dir = start_dir / "PROJECT"
+    project_pickle = project_dir / "project.pkl"
+    progress_path = start_dir / "optimizer_progress.json"
+    progress = _read_json(progress_path) if progress_path.exists() else {
+        "plan_sha256": plan_sha256, "iterations_completed": 0,
+        "last_physical_design_variables": initial.tolist(),
+    }
+    if progress["plan_sha256"] != plan_sha256:
+        raise ValueError(f"Saved optimizer progress differs from plan: {progress_path}")
+    x0 = np.asarray(progress["last_physical_design_variables"], dtype=np.float64)
+    if (x0.shape != (DIMENSION,) or not np.isfinite(x0).all()
+            or np.max(np.abs(x0)) > bound + 1.0e-12):
+        raise ValueError(f"Saved reference optimizer point is invalid: {progress_path}")
+    with _working_directory(start_dir):
+        su2_config = SU2.io.Config(cfg_path.name)
+        parsed_constraints = su2_config["OPT_CONSTRAINT"]
+        if (sum(su2_config["DEFINITION_DV"]["SIZE"]) != DIMENSION
+                or su2_config["GRADIENT_METHOD"] != "DISCRETE_ADJOINT"
+                or list(parsed_constraints["INEQUALITY"])
+                != ["LIFT", "MOMENT_Z", "AIRFOIL_THICKNESS"]
+                or parsed_constraints["EQUALITY"]):
+            raise ValueError(f"SU2 parsed an unexpected reference configuration: {cfg_path}")
+        su2_config["NUMBER_PART"] = 1
+        su2_config["NZONES"] = 1
+        if project_pickle.exists():
+            project = SU2.io.load_data(str(project_pickle))
+            if (project.config["DEFINITION_DV"] != su2_config["DEFINITION_DV"]
+                    or project.config["OPT_CONSTRAINT"] != su2_config["OPT_CONSTRAINT"]
+                    or project.config["OPT_OBJECTIVE"] != su2_config["OPT_OBJECTIVE"]
+                    or any(project.config[key] != su2_config[key] for key in (
+                        "ITER", "CFL_NUMBER", "CONV_RESIDUAL_MINVAL",
+                        "MESH_FILENAME", "GRADIENT_METHOD", "OUTPUT_FILES",
+                        "NUMBER_PART", "NZONES", "RESTART_SOL",
+                    ))):
+                raise ValueError(f"Saved SU2 project differs from reference configuration: {project_pickle}")
+            # Project.init_design allocates DSN_(len(designs)+1). A crash can
+            # leave an orphan folder not listed in project.pkl; running again
+            # would reuse that name and overwrite raw solver evidence.
+            recorded_folders = {str(design.folder).replace("\\", "/")
+                                for design in project.designs}
+            actual_folders = {path.relative_to(project_dir).as_posix()
+                              for path in (project_dir / "DESIGNS").glob("DSN_*")
+                              if path.is_dir()}
+            if actual_folders != recorded_folders:
+                raise RuntimeError(
+                    f"SU2 project has unrecorded or missing raw design folders: {project_dir}; "
+                    f"recorded={sorted(recorded_folders)}, actual={sorted(actual_folders)}"
+                )
+        else:
+            if project_dir.exists() and any(project_dir.iterdir()):
+                raise RuntimeError(f"Nonempty SU2 project has no restorable pickle: {project_dir}")
+            project = SU2.opt.Project(su2_config, folder=str(project_dir), warn=False)
+
+        def objective(u: np.ndarray) -> float:
+            values = np.asarray(project.obj_f((bound * np.asarray(u)).tolist()),
+                                dtype=np.float64).reshape(-1)
+            if values.size != 1 or not np.isfinite(values).all():
+                raise RuntimeError(f"SU2 returned an invalid DRAG objective: {values}")
+            return float(values[0])
+
+        def objective_gradient(u: np.ndarray) -> np.ndarray:
+            return bound * np.asarray(project.obj_df((bound * np.asarray(u)).tolist()),
+                                      dtype=np.float64).reshape(DIMENSION)
+
+        def constraints(u: np.ndarray) -> np.ndarray:
+            # SU2 reports c<=0; SciPy SLSQP requires c>=0.
+            return -np.asarray(project.con_cieq((bound * np.asarray(u)).tolist()),
+                               dtype=np.float64).reshape(3)
+
+        def constraints_jacobian(u: np.ndarray) -> np.ndarray:
+            return -bound * np.asarray(
+                project.con_dcieq((bound * np.asarray(u)).tolist()),
+                dtype=np.float64,
+            ).reshape(3, DIMENSION)
+
+        def checkpoint(u: np.ndarray) -> None:
+            progress["iterations_completed"] += 1
+            progress["last_physical_design_variables"] = (bound * np.asarray(u)).tolist()
+            _write_json_atomic(progress_path, progress)
+
+        result = minimize(
+            objective, x0 / bound, method="SLSQP", jac=objective_gradient,
+            bounds=[(-1.0, 1.0)] * DIMENSION,
+            constraints=[{"type": "ineq", "fun": constraints,
+                          "jac": constraints_jacobian}],
+            callback=checkpoint,
+            options={"maxiter": REFERENCE_MAX_ITERATIONS,
+                     "ftol": REFERENCE_FTOL, "disp": True},
+        )
+    final = bound * np.asarray(result.x, dtype=np.float64)
+    if (final.shape != (DIMENSION,) or not np.isfinite(final).all()
+            or np.max(np.abs(final)) > bound + 1.0e-9
+            or not math.isfinite(float(result.fun))):
+        raise RuntimeError(f"SU2 reference optimizer returned an invalid point: {start_dir}")
+    document = {
+        "plan_sha256": plan_sha256, "physical_bound": bound,
+        "initial_physical_design_variables": initial.tolist(),
+        "physical_design_variables": final.tolist(),
+        "optimizer": {"success": bool(result.success), "status": int(result.status),
+                      "message": str(result.message), "iterations": int(result.nit),
+                      "function_evaluations": int(result.nfev),
+                      "gradient_evaluations": int(result.njev),
+                      "native_objective_CD": float(result.fun)},
+        "native_project_path": project_dir.relative_to(start_dir).as_posix(),
+        "config_sha256": _sha256(cfg_path),
+    }
+    _write_once(optimizer_path, document)
+    return document
+
+
+def _reference_verify_start(start_dir: Path, output_root: Path, runner: Any,
+                            optimized: dict[str, Any], index: int,
+                            plan_sha256: str) -> dict[str, Any]:
+    result_path = start_dir / "result.json"
+    if result_path.exists():
+        row = _read_json(result_path)
+        if (row["plan_sha256"] != plan_sha256 or row["start_index"] != index
+                or row["optimizer_sha256"] != _sha256(start_dir / "optimizer.json")):
+            raise ValueError(f"Saved SU2 reference result differs from plan: {result_path}")
+        return row
+    physical = np.asarray(optimized["physical_design_variables"], dtype=np.float64)
+    raw = _next_attempt(start_dir / "verification")
+    try:
+        actual = runner.run(physical, raw)
+        thickness = _su2_surface_maximum_thickness(raw)
+        if not all(math.isfinite(float(value)) for value in
+                   (actual.drag, actual.lift, actual.moment_z,
+                    actual.residual_log10, thickness)):
+            raise RuntimeError("Nonfinite SU2 coefficient, residual, or thickness")
+    except RuntimeError as error:
+        if not _is_candidate_quality_failure(error):
+            raise
+        status = "quality_failed"
+        su2 = _quality_failure(error, raw)
+    else:
+        limits = runner.config["optimization"]["constraints"]
+        margins = _physical_margins(
+            lift=actual.lift, moment_z=actual.moment_z,
+            maximum_thickness=thickness,
+            lift_min=float(limits["CL_min"]),
+            moment_min=float(limits["CMz_min"]),
+            maximum_thickness_min=float(limits["maximum_thickness_over_chord_min"]),
+        )
+        status = "verified"
+        su2 = {"quality_pass": True, "drag": actual.drag, "lift": actual.lift,
+               "moment_z": actual.moment_z, "maximum_thickness": thickness,
+               "margins": margins, "feasible": _is_feasible(margins),
+               "residual_log10": actual.residual_log10,
+               "iterations": actual.iterations}
+    row = {
+        "plan_sha256": plan_sha256, "start_index": index,
+        "initial_physical_design_variables": optimized["initial_physical_design_variables"],
+        "physical_design_variables": optimized["physical_design_variables"],
+        "physical_bound": optimized["physical_bound"],
+        "optimizer_sha256": _sha256(start_dir / "optimizer.json"),
+        "optimizer": optimized["optimizer"],
+        "verification_status": status,
+        "raw_path": raw.relative_to(output_root).as_posix(), "su2": su2,
+    }
+    _write_once(result_path, row)
+    return row
+
+
+def reference(data_root: Path = DEFAULT_DATA_ROOT,
+              output_root: Path = DEFAULT_REFERENCE_ROOT,
+              su2_python: Path = DEFAULT_SU2_PYTHON,
+              *, dry_run: bool = False) -> dict[str, Any]:
+    """Run 8 direct-SU2 starts in each of two boxes, independent of the FNO."""
+    config, runner, source = _reference_inputs(data_root, su2_python)
+    _preflight_reference_configs(data_root.resolve(), runner, su2_python.resolve())
+    plan = _reference_plan(config, source)
+    output_root = output_root.resolve()
+    if dry_run:
+        return {"mode": "reference", "output_root": str(output_root),
+                "boxes": len(REFERENCE_BOUNDS), "starts_per_box": len(reference_starts()),
+                "su2_calls": 0, "plan": plan}
+    with _output_lock(output_root):
+        plan_path = output_root / "reference_plan.json"
+        _write_once(plan_path, plan)
+        plan_hash = _sha256(plan_path)
+        starts_physical = reference_starts()
+        boxes: dict[str, Any] = {}
+        for bound in REFERENCE_BOUNDS:
+            label = f"box_{bound:.4f}"
+            box_dir = output_root / label
+            records: list[dict[str, Any]] = []
+            for index, initial in enumerate(starts_physical):
+                start_dir = box_dir / f"start_{index:02d}"
+                print(f"Reference SU2 {label} start {index + 1}/8", flush=True)
+                optimized = _reference_optimize_start(
+                    start_dir, runner, su2_python, initial, bound, plan_hash)
+                row = _reference_verify_start(start_dir, output_root, runner,
+                                              optimized, index, plan_hash)
+                records.append(row)
+                _write_json_atomic(box_dir / "progress.json", {
+                    "plan_sha256": plan_hash, "completed_starts": len(records),
+                    "results": [{"start_index": item["start_index"],
+                                 "result_sha256": _sha256(box_dir / f"start_{item['start_index']:02d}" / "result.json")}
+                                for item in records],
+                })
+            selected_index = _select_reference_record(records)
+            selected = None if selected_index is None else records[selected_index]
+            best = {
+                "plan_sha256": plan_hash, "physical_bounds": [-bound, bound],
+                "start_index": selected_index,
+                "physical_design_variables": (None if selected is None else
+                                              selected["physical_design_variables"]),
+                "su2": None if selected is None else selected["su2"],
+                "selection": "lowest quality-passing physically feasible SU2 CD among eight starts",
+                "no_feasible_design": selected is None,
+                "result_sha256": None if selected is None else _sha256(
+                    box_dir / f"start_{selected_index:02d}" / "result.json"),
+            }
+            _write_once(box_dir / "best_design.json", best)
+            boxes[label] = {"bounds": [-bound, bound],
+                            "best_design_sha256": _sha256(box_dir / "best_design.json"),
+                            "best": best,
+                            "results": [{"start_index": item["start_index"],
+                                         "result_sha256": _sha256(
+                                             box_dir / f"start_{item['start_index']:02d}" / "result.json")}
+                                        for item in records]}
+        report = {"plan_sha256": plan_hash, "boxes": boxes,
+                  "scope": "16 independent direct-SU2 runs; 8 shared physical starts per box",
+                  "global_optimum_claimed": False}
+        _write_once(output_root / "reference_report.json", report)
+        return report
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
-    commands = parser.add_subparsers(dest="command", required=True)
+    parser.add_argument("--reference", action="store_true",
+                        help="Run direct SU2 CD optimization from eight shared starts in each of two boxes")
+    parser.add_argument("--reference-dry-run", action="store_true",
+                        help="Validate and describe the direct SU2 reference without running the solver")
+    parser.add_argument("--reference-data-root", type=Path, default=DEFAULT_DATA_ROOT)
+    parser.add_argument("--reference-output-root", type=Path, default=DEFAULT_REFERENCE_ROOT)
+    parser.add_argument("--reference-su2-python", type=Path, default=DEFAULT_SU2_PYTHON,
+                        help="Directory containing the locally installed SU2 Python package")
+    commands = parser.add_subparsers(dest="command")
     for name in ("search", "verify"):
         command = commands.add_parser(name)
         command.add_argument("--data-root", type=Path, default=DEFAULT_DATA_ROOT)
@@ -1184,7 +1660,25 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if args.reference:
+        if args.command is not None:
+            parser.error("--reference is independent of search/verify")
+        result = reference(args.reference_data_root, args.reference_output_root,
+                           args.reference_su2_python,
+                           dry_run=args.reference_dry_run)
+        if args.reference_dry_run:
+            print(json.dumps(result, indent=2))
+        else:
+            print(json.dumps({"reference_report": str(
+                args.reference_output_root.resolve() / "reference_report.json"),
+                "boxes": list(result["boxes"])}, indent=2))
+        return 0
+    if args.command is None:
+        parser.error("choose search, verify, or --reference")
+    if args.reference_dry_run:
+        parser.error("--reference-dry-run requires --reference")
     settings = SearchSettings(risk_multiplier=args.risk_multiplier)
     inputs = prepare_inputs(args.data_root)
     output_root = args.output_root.resolve()
