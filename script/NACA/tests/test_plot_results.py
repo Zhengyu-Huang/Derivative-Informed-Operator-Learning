@@ -14,8 +14,16 @@ import pytest
 from script.NACA import plot_results
 
 
-def test_default_figures_path_is_sibling_of_run_data_directory() -> None:
-    assert plot_results.DEFAULT_OUTPUT == plot_results.RUN_ROOT.parent / "figures"
+def test_default_plot_paths_use_the_three_method_experiment() -> None:
+    root = plot_results.PROJECT_ROOT / "data/NACA/data/m3_t2p5e-3"
+    assert plot_results.RUN_ROOT == root
+    assert plot_results.DEFAULT_EVALUATION == root / "ensemble_metrics.json"
+    assert plot_results.DEFAULT_TRAINING_ROOT == root / "training"
+    assert plot_results.DEFAULT_TEST == root / "test.npz"
+    assert plot_results.DEFAULT_SU2_CONFIG == root / "config.input.json"
+    assert plot_results.DEFAULT_OUTPUT == root / "figures"
+    assert plot_results.DEFAULT_SELECTION_ROOT == root / "selection_all_candidates_su2"
+    assert plot_results.DEFAULT_REFERENCE_ROOT == root / "reference_su2_8starts"
     assert (plot_results.DEFAULT_OPTIMIZATION_ROOT
             == plot_results.RUN_ROOT / "optimization_risk_8starts_3sigma")
 
@@ -121,18 +129,18 @@ def test_plot_exports_fresh_risk_and_handles_missing_su2(tmp_path: Path) -> None
         assert paths[name].read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
     with paths["risk_csv"].open(newline="", encoding="utf-8") as stream:
         risk_rows = list(csv.DictReader(stream))
-    assert len(risk_rows) == 8
-    assert [row["training"] for row in risk_rows[:2]] == ["diol", "output"]
+    assert len(risk_rows) == 12
+    assert [row["training"] for row in risk_rows[:3]] == ["diol", "diol_dt", "output"]
     assert risk_rows[0]["verification_status"] == "no_surrogate_feasible_candidate"
     assert risk_rows[0]["selected_start_index"] == ""
     assert risk_rows[0]["su2_drag"] == ""
-    assert risk_rows[3]["verification_status"] == "quality_failed"
-    assert risk_rows[3]["su2_drag"] == ""
-    assert risk_rows[4]["verification_status"] == "not_run"
-    assert risk_rows[7]["su2_feasible"] == "False"
+    assert risk_rows[5]["verification_status"] == "quality_failed"
+    assert risk_rows[5]["su2_drag"] == ""
+    assert risk_rows[6]["verification_status"] == "not_run"
+    assert risk_rows[11]["su2_feasible"] == "False"
     with paths["accuracy_csv"].open(newline="", encoding="utf-8") as stream:
         accuracy_rows = list(csv.DictReader(stream))
-    assert len(accuracy_rows) == 8
+    assert len(accuracy_rows) == 12
     assert float(accuracy_rows[0]["cp_l1_percent"]) == pytest.approx(1.0)
     assert float(accuracy_rows[0]["cp_prediction_std_percent"]) == pytest.approx(0.1)
 
@@ -286,14 +294,16 @@ def test_test_error_writes_two_panels_and_member_statistics(
     left_handles, left_labels = subplot_axes[0][0].get_legend_handles_labels()
     right_handles, right_labels = subplot_axes[0][1].get_legend_handles_labels()
     assert left_labels == ["FNO (Cp)", "FNO (Cd)",
-                           "DIOL-FNO (Cp)", "DIOL-FNO (Cd)"]
-    assert right_labels == ["FNO", "DIOL-FNO"]
+                           "DIOL-chord (Cp)", "DIOL-chord (Cd)",
+                           "DIOL-DT (Cp)", "DIOL-DT (Cd)"]
+    assert right_labels == ["FNO", "DIOL-chord", "DIOL-DT"]
     for handles, labels in ((left_handles, left_labels),
                             (right_handles, right_labels)):
         for handle, label in zip(handles, labels):
             line = handle.lines[0]
-            assert line.get_color() == ("#d62728" if label.startswith("FNO")
-                                        else "#1f77b4")
+            expected_color = next(style["color"] for style in plot_results.STYLE.values()
+                                  if label.startswith(style["label"]))
+            assert line.get_color() == expected_color
             assert line.get_marker() == "o"
             assert line.get_linestyle() == ("--" if label.endswith("(Cd)") else "-")
     assert paths["test_error_plot"].read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
@@ -463,177 +473,193 @@ def _write_optimization_endpoint(
     })
 
 
-def _optimization_inputs(tmp_path: Path) -> tuple[Path, Path, Path, Path, dict]:
-    """Complete synthetic frozen x8 searches and both direct SU2 box reports."""
-    baseline_geometry, _ = _optimization_geometry_and_cp(np.zeros(38))
-    test_path = tmp_path / "test.npz"
-    np.savez_compressed(test_path, baseline_geometry=baseline_geometry)
+def _optimization_inputs(tmp_path: Path, *, no_feasible_x8: bool = False):
+    """All eight true endpoints, with the true winner different from proxy choice."""
+    from script.NACA.verify_all_candidates import _digest, _group_result, _su2_values
+
+    baseline, _ = _optimization_geometry_and_cp(np.zeros(38))
+    test_path, config_path = tmp_path / "test.npz", tmp_path / "config.input.json"
+    np.savez_compressed(test_path, baseline_geometry=baseline)
+    _write_json(config_path, {
+        "su2": {"mach": .8, "angle_of_attack_deg": 1.25,
+                "maximum_inner_iterations": 500, "dataset_acceptance_residual_log10": -8.,
+                "dataset_only_overrides": {"ITER": "500", "CONV_RESIDUAL_MINVAL": "-8"}},
+        "shape": {"dimension": 38, "kind": "HICKS_HENNE", "surface_points_per_branch": 256},
+        "optimization": {"moment_reference": [.25, 0., 0.], "constraints": {
+            "CL_min": .327, "CMz_min": 0., "maximum_thickness_over_chord_min": .12}},
+    })
     test_hash = plot_results._sha256(test_path)
-    evaluation, risk_root = _inputs(tmp_path, test_hash=test_hash)
-    config_path = tmp_path / "config.input.json"
-    _write_json(config_path, {"su2": {"dataset_only_overrides": {}}})
+    manifest_path = tmp_path / "manifest.json"
+    _write_json(manifest_path, {"training_layout": "three_neighbors_without_base",
+                               "base_forward_solves": 0, "splits": {"test": {"sha256": test_hash}}})
+    manifest_hash = plot_results._sha256(manifest_path)
     asset = tmp_path / "solver_asset"
     asset.write_bytes(b"fixed synthetic SU2 asset")
-    asset_hash = plot_results._sha256(asset)
-    assets = {key: asset_hash for key in ("template", "mesh", "SU2_DEF", "SU2_CFD")}
-    designs = {
-        "SU2": np.full(38, 0.0005),
-        "FNO": np.full(38, 0.0010),
-        "DIOL-FNO": np.full(38, 0.0015),
-    }
-    coefficients = {
-        "SU2": {"quality_pass": True, "drag": 0.012, "lift": 0.34,
-                "moment_z": 0.025, "maximum_thickness": 0.12, "feasible": True},
-        "FNO": {"quality_pass": True, "drag": 0.014, "lift": 0.35,
-                "moment_z": 0.024, "maximum_thickness": 0.12, "feasible": True},
-        "DIOL-FNO": {"quality_pass": True, "drag": 0.013, "lift": 0.36,
-                     "moment_z": 0.026, "maximum_thickness": 0.12, "feasible": True},
-    }
-    frozen_path = risk_root / "frozen_searches.json"
-    frozen = json.loads(frozen_path.read_text(encoding="utf-8"))
-    surrogates = {}
+    assets = {key: plot_results._sha256(asset) for key in ("template", "mesh", "SU2_DEF", "SU2_CFD")}
+    evaluation = {"schema_version": 1, "test_sha256": test_hash, "groups": {}}
+    frozen = {"strategy": "mean_std", "risk_multiplier": 3,
+              "run_manifest_sha256": manifest_hash, "searches": {}}
+    risk_root, selection_root = tmp_path / "searches", tmp_path / "selection"
+    searches = {}
     for scale in plot_results.SCALES:
-        for arm in ("output", "diol"):
-            search_path = risk_root / f"x{scale}" / arm / "search.json"
-            search = json.loads(search_path.read_text(encoding="utf-8"))
-            selected_index = search["selected_start_index"]
-            if selected_index is not None:
-                arm_offset = 0 if arm == "output" else 1
-                surrogate = search["records"][selected_index]["surrogate"]
-                surrogate.update({
-                    "mean_drag": 0.010 + scale * 0.001 + arm_offset * 0.0001,
-                    "std_drag": 0.0001 + scale * 0.00001 + arm_offset * 0.000001,
-                    "mean_lift": 0.330 + scale * 0.001 + arm_offset * 0.0001,
-                    "std_lift": 0.001 + scale * 0.0001 + arm_offset * 0.00001,
-                    "mean_moment_z": 0.010 + scale * 0.0005 + arm_offset * 0.0001,
-                    "std_moment_z": 0.0002 + scale * 0.00002 + arm_offset * 0.00001,
-                })
-                surrogate["robust_drag"] = surrogate["mean_drag"] + 3 * surrogate["std_drag"]
-                surrogates[(scale, arm)] = surrogate.copy()
-                if scale == 8:
-                    label = "FNO" if arm == "output" else "DIOL-FNO"
-                    search["records"][selected_index]["physical_design_variables"] = (
-                        designs[label].tolist()
-                    )
-                    frozen["searches"]["8"][arm]["selected_candidate"] = {
-                        "start_index": selected_index,
-                        "physical_design_variables": designs[label].tolist(),
-                    }
-            _write_json(search_path, search)
-            frozen["searches"][str(scale)][arm]["search_sha256"] = (
-                plot_results._sha256(search_path)
-            )
-    _write_json(frozen_path, frozen)
-    freeze_hash = plot_results._sha256(frozen_path)
+        evaluation["groups"][str(scale)] = {}
+        frozen["searches"][str(scale)] = {}
+        for method_index, arm in enumerate(("output", "diol", "diol_dt")):
+            checkpoints = [f"{arm}-{scale}-{seed}" for seed in range(5)]
+            evaluation["groups"][str(scale)][arm] = {
+                "test_sha256": test_hash, "member_checkpoint_sha256": checkpoints}
+            records = []
+            for index in range(8):
+                design = [0.001 + method_index * .0005 + (index - 2) * .00001] * 38
+                records.append({
+                    "start_index": index, "physical_design_variables": design,
+                    "optimizer": {"success": index != 2},
+                    "surrogate": {"mean_drag": .014 + index * .001, "std_drag": .0001,
+                                  "mean_lift": .35, "std_lift": .001,
+                                  "mean_moment_z": .024, "std_moment_z": .001}})
+            search = {"fingerprint": {
+                "config_sha256": plot_results._sha256(config_path),
+                "heldout_sha256": {"test": test_hash}, "run_manifest_sha256": manifest_hash,
+                "checkpoint_sha256": checkpoints, "physical_bounds": [-.0025, .0025],
+                "risk_multiplier": 3},
+                "selected_start_index": 0, "su2_calls_during_search": 0, "records": records}
+            path = risk_root / f"x{scale}/{arm}/search.json"
+            _write_json(path, search)
+            frozen["searches"][str(scale)][arm] = {"search_sha256": plot_results._sha256(path)}
+            searches[(scale, arm)] = search
+    freeze_path = risk_root / "frozen_searches.json"
+    _write_json(freeze_path, frozen)
+    plan = {"global_freeze_sha256": plot_results._sha256(freeze_path),
+            "searches": frozen["searches"], "manifest_sha256": manifest_hash,
+            "assets_sha256": assets, "physical_bound": .0025, "physical_margin_tolerance": 1e-4,
+            "selection": "minimum (true SU2 drag,start_index) among all quality-passing physically feasible endpoints"}
+    plan_path = selection_root / "plan.json"
+    _write_json(plan_path, plan)
+    report = {"status": "complete", "candidate_count": 96, "group_count": 12,
+              "plan_sha256": plot_results._sha256(plan_path), "groups": {}}
     for scale in plot_results.SCALES:
-        for arm in plot_results.METHODS:
-            path = risk_root / f"x{scale}" / arm / "verification.json"
-            if not path.exists():
-                continue
-            verification = json.loads(path.read_text(encoding="utf-8"))
-            verification["global_freeze_sha256"] = freeze_hash
-            verification["frozen_search_sha256"] = (
-                frozen["searches"][str(scale)][arm]["search_sha256"]
-            )
-            verification["selected_by_fno"] = frozen["searches"][str(scale)][arm]["selected_candidate"]
-            verification["verification_assets_sha256"] = assets
-            if scale == 8:
-                label = "FNO" if arm == "output" else "DIOL-FNO"
-                raw_relative = f"x8/{arm}/raw/attempt_000"
-                verification["result"].update({
-                    "verification_status": "verified", "start_index": 0,
-                    "raw_path": raw_relative, "su2": coefficients[label],
-                })
-                _write_optimization_endpoint(risk_root / raw_relative,
-                                             designs[label], coefficients[label])
-            _write_json(path, verification)
+        report["groups"][str(scale)] = {}
+        for method_index, arm in enumerate(("output", "diol", "diol_dt")):
+            search_hash = frozen["searches"][str(scale)][arm]["search_sha256"]
+            candidates = []
+            for record in searches[(scale, arm)]["records"]:
+                index = record["start_index"]
+                infeasible = (scale == 1 and arm == "diol") or (no_feasible_x8 and scale == 8)
+                coefficients = {"drag": .014 - method_index * .001 + abs(index - 2) * .001,
+                                "lift": .30 if infeasible else .35, "moment_z": .024,
+                                "residual_log10": -9., "iterations": 100}
+                su2 = _su2_values(coefficients, .12)
+                fingerprint = {"scale": scale, "arm": arm, "start_index": index,
+                               "plan_sha256": report["plan_sha256"], "source_search_sha256": search_hash,
+                               "physical_design_variables": record["physical_design_variables"]}
+                raw = selection_root / f"x{scale}/{arm}/start_{index:02d}/raw/attempt_000"
+                _write_optimization_endpoint(raw, np.asarray(record["physical_design_variables"]), coefficients)
+                _write_json(raw / "candidate_input.json", fingerprint)
+                candidate = {**record, "fingerprint": fingerprint, "verification_status": "verified",
+                             "su2": su2, "raw_path": raw.relative_to(selection_root).as_posix(),
+                             "evidence": {path.relative_to(selection_root).as_posix(): plot_results._sha256(path)
+                                          for path in raw.iterdir()}}
+                candidate["result_sha256"] = _digest(candidate)
+                _write_json(raw.parent.parent / "result.json", candidate)
+                candidates.append(candidate)
+            report["groups"][str(scale)][arm] = _group_result(selection_root, scale, arm, candidates, search_hash)
+    _write_json(selection_root / "selection_report.json", report)
+    evaluation_path = tmp_path / "ensemble_metrics.json"
+    _write_json(evaluation_path, evaluation)
+    reference = _optimization_reference_inputs(tmp_path, config_path, assets)
+    return (evaluation_path, risk_root, selection_root, config_path,
+            {"asset": asset, "test_path": test_path, "baseline": baseline,
+             "report": report, "reference": reference})
 
-    reference_root = tmp_path / "reference_su2_8starts"
-    plan_path = reference_root / "reference_plan.json"
-    _write_json(plan_path, {"source": {
-        "config_sha256": plot_results._sha256(config_path),
-        "assets_sha256": assets,
-        "heldout_sha256": {"test": test_hash},
-    }})
-    plan_hash = plot_results._sha256(plan_path)
-    boxes = {}
-    for bound, selected_index in ((0.0025, 2), (0.005, 3)):
-        box_label = f"box_{bound:.4f}"
-        box_dir = reference_root / box_label
-        results = []
-        selected_result = None
-        for index in range(8):
-            # The large box deliberately has a lower CD, but the requested
-            # SU2 plot must show the small-box optimum.
-            design = (designs["SU2"] if bound == 0.0025 and index == selected_index
-                      else np.full(38, bound * (index + 1) / 10.0))
-            su2 = (coefficients["SU2"] if bound == 0.0025 and index == selected_index
-                   else {"quality_pass": True, "drag": 0.015 + index / 1000
-                         if bound == 0.0025 else 0.005 + index / 1000,
-                         "lift": 0.34, "moment_z": 0.02,
-                         "maximum_thickness": 0.12, "feasible": True})
-            raw_relative = f"{box_label}/start_{index:02d}/verification/raw/attempt_000"
-            result_path = box_dir / f"start_{index:02d}" / "result.json"
-            result = {
-                "plan_sha256": plan_hash, "start_index": index,
-                "physical_design_variables": design.tolist(),
-                "verification_status": "verified", "raw_path": raw_relative,
-                "su2": su2,
-            }
-            _write_json(result_path, result)
-            results.append({"start_index": index,
-                            "result_sha256": plot_results._sha256(result_path)})
-            if index == selected_index:
-                selected_result = result
-                _write_optimization_endpoint(reference_root / raw_relative,
-                                             design, su2)
-        assert selected_result is not None
-        best = {
-            "plan_sha256": plan_hash, "physical_bounds": [-bound, bound],
-            "start_index": selected_index,
-            "physical_design_variables": selected_result["physical_design_variables"],
-            "su2": selected_result["su2"], "no_feasible_design": False,
-            "result_sha256": results[selected_index]["result_sha256"],
-        }
-        best_path = box_dir / "best_design.json"
-        _write_json(best_path, best)
-        boxes[box_label] = {
-            "bounds": [-bound, bound],
-            "best_design_sha256": plot_results._sha256(best_path),
-            "best": best, "results": results,
-        }
-    _write_json(reference_root / "reference_report.json",
-                {"plan_sha256": plan_hash, "boxes": boxes})
-    return evaluation, risk_root, reference_root, config_path, {
-        "asset": asset, "designs": designs, "coefficients": coefficients,
-        "test_path": test_path, "baseline_geometry": baseline_geometry,
-        "surrogates": surrogates,
+
+def _optimization_reference_inputs(tmp_path: Path, config_path: Path, assets: dict) -> Path:
+    """An independent direct-SU2 search, whose best design is not a neural candidate."""
+    from script.NACA.verify_all_candidates import _su2_values
+
+    root = tmp_path / "reference_su2_8starts"
+    config = json.loads(config_path.read_text())
+    # Direct optimization is independent of training; match physics, not training metadata.
+    config["training_neighbors_without_base"] = {"enabled": False}
+    source_config = root / "source_config.input.json"
+    _write_json(source_config, config)
+    starts = [[0.] * 38] + [[index * .0001] * 38 for index in range(1, 8)]
+    plan = {
+        "schema_version": 1, "kind": "direct_su2_reference_not_fno_risk_optimization",
+        "source": {"config_sha256": plot_results._sha256(source_config),
+                   "assets_sha256": assets},
+        "objective": "minimize deterministic SU2 CD",
+        "constraints": config["optimization"]["constraints"],
+        "physical_bounds": [[-.0025, .0025], [-.005, .005]],
+        "shared_physical_starts": starts,
+        "selection": "minimum independently quality-checked, physically feasible SU2 CD per box; no replacement by FNO or test set",
+        "feasibility_tolerance": 1e-4,
+        "solver_fidelity": {
+            "iterations": 500, "residual_limit_log10": -8.,
+            "dataset_overrides_except_OUTPUT_FILES": config["su2"]["dataset_only_overrides"],
+            "restart_output_retained_for_adjoint": True},
     }
+    _write_json(root / "reference_plan.json", plan)
+    plan_hash = plot_results._sha256(root / "reference_plan.json")
+    results = []
+    for index in range(8):
+        directory = root / "box_0.0025" / f"start_{index:02d}"
+        design = np.full(38, .0005 + (index - 3) * .00001)
+        optimizer = {
+            "plan_sha256": plan_hash, "physical_bound": .0025,
+            "initial_physical_design_variables": starts[index],
+            "physical_design_variables": design.tolist(),
+            "optimizer": {"success": True},
+        }
+        _write_json(directory / "optimizer.json", optimizer)
+        coefficients = {"drag": .011 + abs(index - 3) * .001, "lift": .35,
+                        "moment_z": .024, "residual_log10": -9., "iterations": 100}
+        raw = directory / "verification/attempt_000"
+        _write_optimization_endpoint(raw, design, coefficients)
+        result = {
+            **optimizer, "start_index": index,
+            "optimizer_sha256": plot_results._sha256(directory / "optimizer.json"),
+            "verification_status": "verified", "raw_path": raw.relative_to(root).as_posix(),
+            "su2": _su2_values(coefficients, .12),
+        }
+        _write_json(directory / "result.json", result)
+        results.append(result)
+    best = {
+        "plan_sha256": plan_hash, "physical_bounds": [-.0025, .0025],
+        "start_index": 3, "physical_design_variables": results[3]["physical_design_variables"],
+        "su2": results[3]["su2"], "no_feasible_design": False,
+        "selection": "lowest quality-passing physically feasible SU2 CD among eight starts",
+        "result_sha256": plot_results._sha256(root / "box_0.0025/start_03/result.json"),
+    }
+    _write_json(root / "box_0.0025/best_design.json", best)
+    _write_json(root / "reference_report.json", {
+        "plan_sha256": plan_hash, "global_optimum_claimed": False,
+        "boxes": {"box_0.0025": {
+            "bounds": [-.0025, .0025], "best": best,
+            "best_design_sha256": plot_results._sha256(root / "box_0.0025/best_design.json"),
+            "results": [{"start_index": index, "result_sha256": plot_results._sha256(
+                root / f"box_0.0025/start_{index:02d}/result.json")} for index in range(8)],
+        }},
+    })
+    return root
 
 
-def _fake_optimization_runner(monkeypatch: pytest.MonkeyPatch, asset: Path) -> type:
+def _fake_optimization_runner(monkeypatch, asset):
     class FakeRunner:
-        calls: list[tuple[np.ndarray, Path]] = []
+        calls = []
 
         def __init__(self, config, workspace):
-            assert config["su2"]["dataset_only_overrides"]["OUTPUT_FILES"] == (
-                "(SURFACE_CSV, PARAVIEW_ASCII)"
-            )
+            assert config["su2"]["dataset_only_overrides"]["OUTPUT_FILES"] == "(SURFACE_CSV, PARAVIEW_ASCII)"
             assert config["su2"]["cleanup_successful_endpoint_meshes"] is False
             self.template_path = self.mesh_path = self.su2_def = self.su2_cfd = asset
 
         def run(self, amplitudes, directory):
-            design = np.asarray(amplitudes, dtype=np.float64)
+            design = np.asarray(amplitudes)
             label = directory.parent.name
-            expected = {"SU2": 0.0005, "FNO": 0.0010, "DIOL-FNO": 0.0015}
-            assert design.shape == (38,)
-            assert design == pytest.approx(np.full(38, expected[label]))
+            expected = {"SU2": (.0005, .011), "DIOL-DT": (.002, .012)}
+            amplitude, drag = expected[label]
+            np.testing.assert_allclose(design, np.full(38, amplitude))
             self.calls.append((design.copy(), directory))
-            coefficients = {
-                "SU2": {"drag": 0.012, "lift": 0.34, "moment_z": 0.025},
-                "FNO": {"drag": 0.014, "lift": 0.35, "moment_z": 0.024},
-                "DIOL-FNO": {"drag": 0.013, "lift": 0.36, "moment_z": 0.026},
-            }[label]
+            coefficients = {"drag": drag, "lift": .35, "moment_z": .024}
             _write_optimization_endpoint(directory, design, coefficients)
             _write_small_pressure_vtk(directory / "flow.vtk", offset=100 * design[0])
             geometry, cp = _optimization_geometry_and_cp(design)
@@ -643,275 +669,174 @@ def _fake_optimization_runner(monkeypatch: pytest.MonkeyPatch, asset: Path) -> t
     return FakeRunner
 
 
-def test_optimization_four_panels_use_exact_frozen_designs_and_one_pressure_scale(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    evaluation, risk_root, reference_root, config_path, fixture = _optimization_inputs(tmp_path)
+def test_optimization_uses_direct_su2_and_true_diol_winners(tmp_path, monkeypatch):
+    evaluation, risk, selection, config, fixture = _optimization_inputs(tmp_path)
     runner = _fake_optimization_runner(monkeypatch, fixture["asset"])
-    subplot_shapes = []
-    subplot_axes = []
-    original_subplots = plot_results.plt.subplots
+    captured = []
+    original = plot_results.plt.subplots
 
-    def record_subplots(rows, columns, **kwargs):
-        subplot_shapes.append((rows, columns))
-        figure, axes = original_subplots(rows, columns, **kwargs)
-        subplot_axes.append(axes)
+    def capture(*args, **kwargs):
+        figure, axes = original(*args, **kwargs)
+        captured.append(axes)
         return figure, axes
 
-    monkeypatch.setattr(plot_results.plt, "subplots", record_subplots)
-    outputs = plot_results.optimization(
-        evaluation, risk_root, reference_root, config_path, tmp_path / "figures",
-    )
-    assert set(outputs) == {"png", "svg", "metadata", "csv"}
-    assert outputs["png"].read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
-    assert "<svg" in outputs["svg"].read_text(encoding="utf-8")
-    assert subplot_shapes == [(2, 2)]
-    axes = subplot_axes[0]
-    assert [axes[0, 0].get_title(), axes[0, 1].get_title(),
-            axes[1, 0].get_title(), axes[1, 1].get_title()] == [
-        "(a) Optimized airfoils", "(b) SU2 pressure",
-        "(c) FNO pressure", "(d) DIOL-FNO pressure",
-    ]
-    assert axes[0, 0].get_legend_handles_labels()[1] == [
-        "NACA0012", "SU2", "FNO", "DIOL-FNO",
-    ]
-    lines = axes[0, 0].get_lines()
-    assert len(lines) == 8
-    for surface in range(2):
-        np.testing.assert_allclose(lines[surface].get_ydata(),
-                                   fixture["baseline_geometry"][surface])
-        assert lines[surface].get_color() == "0.6"
-        assert lines[surface].get_linestyle() == "-"
-    for index, label in enumerate(("SU2", "FNO", "DIOL-FNO")):
-        expected_geometry, _ = _optimization_geometry_and_cp(fixture["designs"][label])
-        np.testing.assert_allclose(lines[2 * (index + 1)].get_ydata(),
-                                   expected_geometry[0])
-        np.testing.assert_allclose(lines[2 * (index + 1) + 1].get_ydata(),
-                                   expected_geometry[1])
-        assert lines[2 * (index + 1)].get_linestyle() == "--"
-        assert lines[2 * (index + 1) + 1].get_linestyle() == "--"
-    assert [directory.parent.name for _, directory in runner.calls] == [
-        "SU2", "FNO", "DIOL-FNO",
-    ]
-    for (actual, _), label in zip(runner.calls, ("SU2", "FNO", "DIOL-FNO")):
-        np.testing.assert_array_equal(actual, fixture["designs"][label])
-    color_limits = [axis.collections[0].get_clim()
-                    for axis in (axes[0, 1], axes[1, 0], axes[1, 1])]
-    assert color_limits == [color_limits[0]] * 3
-    assert color_limits[0] == pytest.approx((0.95, 1.35))
-
-    metadata = json.loads(outputs["metadata"].read_text(encoding="utf-8"))
+    monkeypatch.setattr(plot_results.plt, "subplots", capture)
+    outputs = plot_results.optimization(evaluation, risk, selection, config, tmp_path / "figures",
+                                        reference_root=fixture["reference"])
+    assert not list(risk.rglob("verification.json"))
+    assert [path.parent.name for _, path in runner.calls] == ["SU2", "DIOL-DT"]
+    axes = captured[0]
+    assert axes.shape == (2, 2)
+    assert axes[0, 0].get_legend_handles_labels()[1] == ["NACA0012", "SU2", "DIOL-FNO"]
+    assert axes[0, 1].get_legend_handles_labels()[1] == ["SU2", "DIOL-FNO"]
+    assert [a.get_title() for a in axes[1]] == ["(c) Pressure: SU2", "(d) Pressure: DIOL-FNO"]
+    np.testing.assert_allclose([a.collections[0].get_clim() for a in axes[1]], [(0.95, 1.4)] * 2)
+    direct_geometry, direct_cp = _optimization_geometry_and_cp(np.full(38, .0005))
+    np.testing.assert_allclose(axes[0, 0].lines[2].get_ydata(), direct_geometry[0])
+    np.testing.assert_allclose(axes[0, 1].lines[0].get_ydata(), direct_cp[0])
+    metadata = json.loads(outputs["metadata"].read_text())
     assert metadata["layout"] == "2x2"
-    assert metadata["baseline"] == {
-        "label": "NACA0012", "source": str(fixture["test_path"]),
-        "source_sha256": plot_results._sha256(fixture["test_path"]),
-    }
-    assert metadata["pressure_color_limits"] == pytest.approx([0.95, 1.35])
-    assert [case["label"] for case in metadata["cases"]] == [
-        "SU2", "FNO", "DIOL-FNO",
-    ]
-    assert metadata["cases"][0]["source_record"].endswith(
-        "box_0.0025\\best_design.json"
-    ) or metadata["cases"][0]["source_record"].endswith(
-        "box_0.0025/best_design.json"
-    )
-    for case, label in zip(metadata["cases"], ("SU2", "FNO", "DIOL-FNO")):
-        np.testing.assert_array_equal(case["physical_design_variables"],
-                                      fixture["designs"][label])
-        assert case["verified_su2"]["drag"] == fixture["coefficients"][label]["drag"]
-        assert Path(case["volume_path"]).is_file()
-        assert case["volume_sha256"] == plot_results._sha256(Path(case["volume_path"]))
-        assert case["replay_difference"]["geometry_max_abs"] == pytest.approx(0.0)
-        assert case["replay_difference"]["cp_relative_l1"] == pytest.approx(0.0)
+    assert metadata["displayed_methods"] == ["su2", "diol_dt"]
+    assert [c["label"] for c in metadata["cases"]] == ["SU2", "DIOL-DT"]
+    assert [c["start_index"] for c in metadata["cases"]] == [3, 2]
+    np.testing.assert_allclose(metadata["cases"][0]["physical_design_variables"], [.0005] * 38)
+    np.testing.assert_allclose(metadata["cases"][1]["physical_design_variables"], [.002] * 38)
+    assert "selection_report_sha256" in metadata["source_sha256"]
+    assert outputs["png"].read_bytes().startswith(b"\x89PNG")
+    assert outputs["svg"].is_file()
+    with outputs["csv"].open(newline="") as stream:
+        rows = list(csv.DictReader(stream))
+    assert len(rows) == 12
+    assert rows[1]["verification_status"] == "no_feasible_candidate"
+    assert rows[1]["su2_cd"] == ""
+    assert rows[-1]["selected_start_index"] == "2"
+    assert float(rows[-1]["predicted_cd"]) == pytest.approx(.016)
+    assert float(rows[-1]["su2_cd"]) == pytest.approx(.012)
+    with outputs["displayed_csv"].open(newline="") as stream:
+        displayed = list(csv.DictReader(stream))
+    assert [row["method"] for row in displayed] == ["SU2", "DIOL-DT"]
+    assert displayed[0]["scale"] == displayed[0]["sample_size"] == ""
+    assert displayed[1]["scale"] == "8" and displayed[1]["sample_size"] == "24576"
+    assert float(displayed[0]["drag"]) == pytest.approx(.011)
 
 
-def test_optimization_csv_reports_all_eight_selected_predictions_and_su2_results(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    evaluation, risk_root, reference_root, config_path, fixture = _optimization_inputs(tmp_path)
-    _fake_optimization_runner(monkeypatch, fixture["asset"])
-    outputs = plot_results.optimization(
-        evaluation, risk_root, reference_root, config_path, tmp_path / "figures",
-    )
-    assert outputs["csv"].name == "NACA_optimization_metrics.csv"
-    with outputs["csv"].open(newline="", encoding="utf-8") as stream:
-        reader = csv.DictReader(stream)
-        assert reader.fieldnames == [
-            "scale", "training", "selected_start_index", "verification_status",
-            "predicted_cd", "predicted_cd_sample_std",
-            "predicted_cl", "predicted_cl_sample_std",
-            "predicted_cmz", "predicted_cmz_sample_std",
-            "su2_cd", "su2_cl", "su2_cmz", "su2_maximum_thickness",
-            "su2_quality_pass", "su2_feasible", "su2_strict_feasible",
-        ]
-        rows = list(reader)
-    assert [(int(row["scale"]), row["training"]) for row in rows] == [
-        (scale, arm) for scale in (1, 2, 4, 8) for arm in ("output", "diol")
-    ]
-    statuses = {
-        (1, "diol"): "no_surrogate_feasible_candidate",
-        (2, "output"): "quality_failed",
-        (4, "diol"): "not_run",
-    }
-    prediction_columns = {
-        "predicted_cd": "mean_drag",
-        "predicted_cd_sample_std": "std_drag",
-        "predicted_cl": "mean_lift",
-        "predicted_cl_sample_std": "std_lift",
-        "predicted_cmz": "mean_moment_z",
-        "predicted_cmz_sample_std": "std_moment_z",
-    }
-    su2_columns = ("su2_cd", "su2_cl", "su2_cmz", "su2_maximum_thickness",
-                   "su2_quality_pass", "su2_feasible", "su2_strict_feasible")
-    for row in rows:
-        key = (int(row["scale"]), row["training"])
-        status = statuses.get(key, "verified")
-        assert row["verification_status"] == status
-        if key == (1, "diol"):
-            assert row["selected_start_index"] == ""
-            assert all(row[column] == "" for column in prediction_columns)
-        else:
-            assert row["selected_start_index"] == "0"
-            surrogate = fixture["surrogates"][key]
-            for column, source_key in prediction_columns.items():
-                assert float(row[column]) == pytest.approx(surrogate[source_key])
-        if status == "verified":
-            if key[0] == 8:
-                label = "FNO" if key[1] == "output" else "DIOL-FNO"
-                expected_su2 = fixture["coefficients"][label]
-            else:
-                expected_su2 = {"drag": 0.0015, "lift": 0.33,
-                                "moment_z": 0.02, "maximum_thickness": 0.12}
-            for column, source_key in (("su2_cd", "drag"), ("su2_cl", "lift"),
-                                       ("su2_cmz", "moment_z"),
-                                       ("su2_maximum_thickness", "maximum_thickness")):
-                assert float(row[column]) == pytest.approx(expected_su2[source_key])
-            assert [row[column] for column in su2_columns[4:]] == ["True"] * 3
-        elif status == "quality_failed":
-            assert [row[column] for column in su2_columns] == [
-                "", "", "", "", "False", "", "",
-            ]
-        else:
-            assert all(row[column] == "" for column in su2_columns)
-
-
-def test_optimization_reuses_complete_pressure_cache(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    evaluation, risk_root, reference_root, config_path, fixture = _optimization_inputs(tmp_path)
+def test_optimization_reuses_authenticated_pressure_cache(tmp_path, monkeypatch):
+    evaluation, risk, selection, config, fixture = _optimization_inputs(tmp_path)
     runner = _fake_optimization_runner(monkeypatch, fixture["asset"])
-    args = (evaluation, risk_root, reference_root, config_path, tmp_path / "figures")
-    first = plot_results.optimization(*args)
-    first_metadata = json.loads(first["metadata"].read_text(encoding="utf-8"))
-    assert len(runner.calls) == 3
-    second = plot_results.optimization(*args)
-    second_metadata = json.loads(second["metadata"].read_text(encoding="utf-8"))
-    assert len(runner.calls) == 3
-    assert first_metadata == second_metadata
-    for case in second_metadata["cases"]:
-        volume = Path(case["volume_path"])
-        assert volume.parent.name == "attempt_000"
-        assert not volume.parent.with_name("attempt_001").exists()
+    args = evaluation, risk, selection, config, tmp_path / "figures"
+    first = plot_results.optimization(*args, reference_root=fixture["reference"])
+    metadata = first["metadata"].read_text()
+    second = plot_results.optimization(*args, reference_root=fixture["reference"])
+    assert len(runner.calls) == 2
+    assert second["metadata"].read_text() == metadata
 
 
-@pytest.mark.parametrize("changed", ["geometry", "pressure", "drag", "lift", "moment_z"])
-def test_optimization_rejects_volume_replay_that_disagrees_with_saved_su2(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, changed: str,
-) -> None:
-    evaluation, risk_root, reference_root, config_path, fixture = _optimization_inputs(tmp_path)
+@pytest.mark.parametrize("changed", ["search", "raw", "test", "config", "evaluation", "manifest", "report"])
+def test_optimization_rejects_changed_evidence_before_solver(tmp_path, monkeypatch, changed):
+    evaluation, risk, selection, config, fixture = _optimization_inputs(tmp_path)
     runner = _fake_optimization_runner(monkeypatch, fixture["asset"])
-    original_run = runner.run
-
-    def inconsistent_run(self, amplitudes, directory):
-        result = original_run(self, amplitudes, directory)
-        if directory.parent.name == "SU2":
-            if changed in ("geometry", "pressure"):
-                value = getattr(result, changed).copy()
-                value[0, 50] += 2.0 if changed == "pressure" else 0.02
-            else:
-                value = getattr(result, changed) + 0.02
-            setattr(result, changed, value)
-        return result
-
-    monkeypatch.setattr(runner, "run", inconsistent_run)
-    with pytest.raises(ValueError, match="volume replay differs"):
-        plot_results.optimization(
-            evaluation, risk_root, reference_root, config_path, tmp_path / "figures",
-        )
-    assert [directory.parent.name for _, directory in runner.calls] == ["SU2"]
-    assert runner.calls[0][1].is_dir()  # Preserve failed raw evidence.
-    assert not (tmp_path / "figures").exists()
-
-
-@pytest.mark.parametrize("tamper", ["search_hash", "reference_hash", "raw_design"])
-def test_optimization_rejects_tampered_sources_before_su2(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tamper: str,
-) -> None:
-    evaluation, risk_root, reference_root, config_path, fixture = _optimization_inputs(tmp_path)
-    runner = _fake_optimization_runner(monkeypatch, fixture["asset"])
-    if tamper == "search_hash":
-        search = risk_root / "x8" / "output" / "search.json"
-        document = json.loads(search.read_text(encoding="utf-8"))
-        document["records"][0]["physical_design_variables"][0] = -0.002
-        _write_json(search, document)
-    elif tamper == "reference_hash":
-        best = reference_root / "box_0.0025" / "best_design.json"
-        document = json.loads(best.read_text(encoding="utf-8"))
-        document["physical_design_variables"][0] = -0.002
-        _write_json(best, document)
+    paths = {"search": risk / "x8/output/search.json",
+             "raw": selection / "x8/output/start_02/raw/attempt_000/endpoint.npz",
+             "test": fixture["test_path"], "config": config, "evaluation": evaluation,
+             "manifest": tmp_path / "manifest.json", "report": selection / "selection_report.json"}
+    path = paths[changed]
+    if changed in ("raw", "test"):
+        path.write_bytes(path.read_bytes() + b"changed")
     else:
-        raw_summary = (risk_root / "x8" / "diol" / "raw" /
-                       "attempt_000" / "summary.json")
-        document = json.loads(raw_summary.read_text(encoding="utf-8"))
-        document["amplitudes"][0] = -0.002
-        _write_json(raw_summary, document)
+        doc = json.loads(path.read_text())
+        if changed == "evaluation":
+            doc["test_sha256"] = "different"
+        elif changed == "report":
+            doc["groups"]["8"]["output"]["selected_start_index"] = 0
+        elif changed == "manifest":
+            doc["base_forward_solves"] = 8192
+        else:
+            doc["changed"] = True
+        _write_json(path, doc)
     with pytest.raises(ValueError):
-        plot_results.optimization(
-            evaluation, risk_root, reference_root, config_path, tmp_path / "figures",
-        )
-    assert runner.calls == []
+        plot_results.optimization(evaluation, risk, selection, config, tmp_path / "figures",
+                                  reference_root=fixture["reference"])
+    assert not runner.calls
     assert not (tmp_path / "figures").exists()
 
 
-def test_optimization_rejects_changed_baseline_archive_before_su2(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    evaluation, risk_root, reference_root, config_path, fixture = _optimization_inputs(tmp_path)
+def test_optimization_all_infeasible_x8_retains_missing_status(tmp_path, monkeypatch):
+    evaluation, risk, selection, config, fixture = _optimization_inputs(tmp_path, no_feasible_x8=True)
     runner = _fake_optimization_runner(monkeypatch, fixture["asset"])
-    changed = fixture["baseline_geometry"].copy()
-    changed[0, 50] += 0.01
-    np.savez_compressed(fixture["test_path"], baseline_geometry=changed)
-    with pytest.raises(ValueError, match="baseline archive differs"):
-        plot_results.optimization(
-            evaluation, risk_root, reference_root, config_path, tmp_path / "figures",
-        )
-    assert runner.calls == []
-    assert not (tmp_path / "figures").exists()
+    outputs = plot_results.optimization(evaluation, risk, selection, config, tmp_path / "figures",
+                                        reference_root=fixture["reference"])
+    assert [path.parent.name for _, path in runner.calls] == ["SU2"]
+    metadata = json.loads(outputs["metadata"].read_text())
+    assert [case["label"] for case in metadata["cases"]] == ["SU2"]
+    assert set(metadata["selected_groups"].values()) == {"no_feasible_candidate"}
 
 
-def test_optimization_cli_routes_all_paths(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
-) -> None:
+def test_optimization_cli_routes_all_paths(tmp_path, monkeypatch, capsys):
     requested = [tmp_path / name for name in (
-        "evaluation.json", "searches", "reference", "config.json", "figures",
-        "test.npz",
-    )]
+        "evaluation.json", "searches", "selection", "config.json", "figures", "test.npz", "reference")]
     called = []
-
-    def fake_optimization(*paths):
-        called.append(paths)
-        return {"png": tmp_path / "figure.png"}
-
-    monkeypatch.setattr(plot_results, "optimization", fake_optimization)
+    monkeypatch.setattr(plot_results, "optimization",
+                        lambda *paths: called.append(paths) or {"png": tmp_path / "figure.png"})
     monkeypatch.setattr(sys, "argv", [
-        "plot_results", "--optimization",
-        "--evaluation", str(requested[0]),
-        "--optimization-root", str(requested[1]),
-        "--reference-root", str(requested[2]),
-        "--su2-config", str(requested[3]),
-        "--output-dir", str(requested[4]),
-        "--test-npz", str(requested[5]),
-    ])
+        "plot_results", "--optimization", "--evaluation", str(requested[0]),
+        "--optimization-root", str(requested[1]), "--selection-root", str(requested[2]),
+        "--su2-config", str(requested[3]), "--output-dir", str(requested[4]),
+        "--test-npz", str(requested[5]), "--reference-root", str(requested[6])])
     plot_results.main()
     assert called == [tuple(requested)]
     assert "png:" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("changed", ["wrong_box", "nonminimum_winner", "raw_coefficients", "flow_physics"])
+def test_optimization_reference_rejects_incompatible_or_wrong_best(tmp_path, changed):
+    _, _, _, config, fixture = _optimization_inputs(tmp_path)
+    reference = fixture["reference"]
+    if changed in ("wrong_box", "nonminimum_winner"):
+        best_path = reference / "box_0.0025/best_design.json"
+        report_path = reference / "reference_report.json"
+        best = json.loads(best_path.read_text())
+        report = json.loads(report_path.read_text())
+        if changed == "wrong_box":
+            best["physical_bounds"] = [-.005, .005]
+            report["boxes"]["box_0.0025"]["bounds"] = [-.005, .005]
+        else:
+            result_path = reference / "box_0.0025/start_00/result.json"
+            result = json.loads(result_path.read_text())
+            best.update({key: result[key] for key in ("start_index", "physical_design_variables", "su2")})
+            best["result_sha256"] = plot_results._sha256(result_path)
+        _write_json(best_path, best)
+        report["boxes"]["box_0.0025"].update({
+            "best": best, "best_design_sha256": plot_results._sha256(best_path)})
+        _write_json(report_path, report)
+    elif changed == "raw_coefficients":
+        path = reference / "box_0.0025/start_03/verification/attempt_000/summary.json"
+        summary = json.loads(path.read_text())
+        summary["drag"] += .01
+        _write_json(path, summary)
+    else:
+        source = json.loads(config.read_text())
+        source["su2"]["mach"] = .7
+        _write_json(config, source)
+    with pytest.raises(ValueError):
+        plot_results._optimization_reference_case(reference, config)
+
+
+def test_render_plots_uses_true_selection_instead_of_missing_legacy_verification(tmp_path):
+    evaluation, risk, selection, config, fixture = _optimization_inputs(tmp_path)
+    document = json.loads(evaluation.read_text())
+    for scale in plot_results.SCALES:
+        for arm in plot_results.METHODS:
+            document["groups"][str(scale)][arm].update({
+                "scale": scale, "arm": arm, "labels": 3072 * scale,
+                "test_metrics": {key: .01 for key in plot_results.METRICS.values()},
+                "test_member_prediction_std": {key: .001 for key in plot_results.PREDICTION_STD_METRICS.values()},
+            })
+    _write_json(evaluation, document)
+    paths = plot_results.render_plots(evaluation, risk, tmp_path / "figures", selection)
+    with paths["risk_csv"].open(newline="") as stream:
+        rows = list(csv.DictReader(stream))
+    assert len(rows) == 12
+    assert all(row["verification_status"] != "not_run" for row in rows)
+    assert rows[-1]["selected_start_index"] == "2"
+    assert float(rows[-1]["su2_drag"]) == pytest.approx(.012)
+    assert float(rows[-1]["surrogate_mean_drag"]) == pytest.approx(.016)

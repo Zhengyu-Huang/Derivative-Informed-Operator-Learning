@@ -7,7 +7,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from script.NACA.data_utility import SU2EndpointRunner, _local_pair_samples, _shape_basis, load_config
+from script.NACA.data_utility import SU2EndpointRunner, _local_pair_samples, _three_neighbor_samples, _shape_basis, load_config
 from script.NACA import generate_data
 from script.NACA.generate_data import centered_samples, prepare_heldout
 
@@ -39,11 +39,14 @@ def test_local_ou_neighbors_are_reproducible_and_in_box():
 
 def test_fresh_recipe_and_hicks_henne_basis():
     config = load_config(REPOSITORY_ROOT / "data" / "NACA" / "config.input.json")
-    assert config["data"]["local_pair_triples"] == {"train": 24576, "validation": 512}
+    assert config["data"]["local_pair_triples"] == {"train": 8192, "validation": 512}
     assert config["data"]["centered_triples"] == {"test": 64}
-    assert config["large_generation"]["candidate_pool_size"] == 32768
-    assert 3 * config["data"]["local_pair_triples"]["train"] == 73728
-    assert config["training"]["methods"] == ["diol", "output"]
+    assert config["large_generation"]["candidate_pool_size"] == 16384
+    assert 3 * config["data"]["local_pair_triples"]["train"] == 24576
+    assert config["training_neighbors_without_base"]["fno_points"] == 24576
+    assert config["training_neighbors_without_base"]["time"] == .0025
+    assert config["local_pair_triple_transport"]["time"] == .00125
+    assert config["training"]["methods"] == ["diol", "diol_dt", "output"]
     assert (config["local_pair_triple_transport"]["validation_scramble_seed"]
             + config["local_pair_triple_transport"]["split_seed_offsets"]["validation"]
             == 20261021)
@@ -51,6 +54,25 @@ def test_fresh_recipe_and_hicks_henne_basis():
     assert basis.shape == (38, 3, 256)
     assert np.all(basis[:19, 0] == 0)  # First 19 parameters act on the lower surface.
     assert np.all(basis[19:, 1] == 0)  # Last 19 act on the upper surface.
+
+
+def test_three_neighbors_use_same_latent_base_and_three_distinct_innovations():
+    parameters = dict(count=16, dimension=38, bound=.005,
+                      rho=float(np.exp(-.0025)), beta=float(np.sqrt(-np.expm1(-.005))),
+                      seed=20261025, secondary_seed=21261028, third_seed=20261101)
+    first = _three_neighbor_samples(**parameters)
+    repeated = _three_neighbor_samples(**parameters)
+    for key, values in first.items():
+        np.testing.assert_array_equal(values, repeated[key])
+    for suffix in ("center", "minus", "plus"):
+        np.testing.assert_array_equal(first[f"latent_{suffix}"],
+                                      parameters["rho"] * first["latent_base"]
+                                      + parameters["beta"] * first[f"innovation_{suffix}"])
+        assert not np.array_equal(first[f"amplitude_{suffix}"], first["amplitude_base"])
+        assert np.max(np.abs(first[f"amplitude_{suffix}"])) < .005
+    innovations = [first[f"innovation_{s}"] for s in ("center", "minus", "plus")]
+    assert all(not np.array_equal(innovations[a], innovations[b])
+               for a, b in ((0, 1), (0, 2), (1, 2)))
 
 
 def test_rendered_su2_case_uses_recipe_physics_not_template_defaults(tmp_path: Path):
@@ -148,11 +170,16 @@ def test_fresh_heldouts_have_required_fields_and_resume_by_hash(tmp_path: Path):
 
 
 @pytest.mark.parametrize("rejected_prefix", (0, 4, 5))
+@pytest.mark.parametrize("neighbor_only", (False, True))
 def test_small_full_generation_respects_fixed_candidate_pool(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-    rejected_prefix: int,
+    rejected_prefix: int, neighbor_only: bool,
 ):
     config = load_config(REPOSITORY_ROOT / "data" / "NACA" / "config.input.json")
+    if neighbor_only:
+        config["training_neighbors_without_base"].update(fno_points=12, fno_candidate_pool=16)
+    else:
+        config.pop("training_neighbors_without_base")
     config["data"]["local_pair_triples"] = {"train": 4, "validation": 2}
     config["data"]["centered_triples"] = {"test": 2}
     config["large_generation"]["shard_triples"] = 2
@@ -169,10 +196,12 @@ def test_small_full_generation_respects_fixed_candidate_pool(
     baseline[2] = np.linspace(0, 1, 256)
     transport = config["local_pair_triple_transport"]
     seed = int(transport["scramble_seed"]) + int(transport["split_seed_offsets"]["train"])
-    candidate_plan = _local_pair_samples(
+    time = .0025 if neighbor_only else float(transport["time"])
+    candidate_plan = (_three_neighbor_samples if neighbor_only else _local_pair_samples)(
         count=8, dimension=38, bound=0.005,
-        rho=float(transport["rho"]), beta=float(transport["beta"]),
+        rho=float(np.exp(-time)), beta=float(np.sqrt(-np.expm1(-2*time))),
         seed=seed, secondary_seed=seed + int(transport["secondary_direction_seed_offset"]),
+        **({"third_seed": config["training_neighbors_without_base"]["third_direction_seed"]} if neighbor_only else {}),
     )
     rejected_amplitudes = [
         candidate_plan[f"amplitude_{suffix}"][index]
@@ -189,6 +218,8 @@ def test_small_full_generation_respects_fixed_candidate_pool(
             self.mesh_path, self.template_path, self.su2_cfd, self.su2_def = assets
 
         def run(self, amplitude: np.ndarray, _path: Path):
+            if neighbor_only and "shards" in _path.parts:
+                assert not any(np.array_equal(amplitude, base) for base in candidate_plan["amplitude_base"])
             if any(np.array_equal(amplitude, rejected) for rejected in rejected_amplitudes):
                 raise RuntimeError("Flow residual did not meet the quality gate")
             geometry = baseline + np.einsum("d,dcp->cp", amplitude, self.basis)
@@ -220,7 +251,7 @@ def test_small_full_generation_respects_fixed_candidate_pool(
     manifest = generate_data.generate(args)
     assert manifest is not None
     assert manifest["training_triples"] == 4
-    assert manifest["training_successful_endpoint_labels"] == 12
+    assert manifest["training_successful_endpoint_labels"] == (24 if neighbor_only else 12)
     assert manifest["candidate_pool"] == 8
     assert manifest["splits"]["train"]["attempted_candidates"] == 4 + rejected_prefix
     assert manifest["unattempted_training_candidates"] == 4 - rejected_prefix
@@ -229,6 +260,23 @@ def test_small_full_generation_respects_fixed_candidate_pool(
     assert manifest["splits"]["test"]["sha256"] == heldout_hash
     with np.load(output / "train.npz", allow_pickle=False) as train:
         assert train["geometry_center"].shape == (4, 3, 256)
+        if neighbor_only:
+            assert str(train["training_layout"]) == "three_neighbors_without_base"
+            assert train["endpoint_roles"].tolist() == ["neighbor_1", "neighbor_2", "neighbor_3"]
+            assert float(train["training_time"]) == pytest.approx(.0025)
+            indices = train["candidate_indices"]
+            for suffix in ("center", "minus", "plus"):
+                np.testing.assert_array_equal(train[f"amplitude_{suffix}"], candidate_plan[f"amplitude_{suffix}"][indices])
+            assert "pressure_base" not in train
+    if neighbor_only:
+        with np.load(output / "fno_train.npz") as fno:
+            assert fno["geometry"].shape == (12, 3, 256)
+            assert str(fno["endpoint_role"]) == "independent_fno"
+        assert manifest["base_forward_solves"] == 0
+        assert manifest["splits"]["fno_train"]["points"] == 12
+        completed_hash = generate_data._sha256(output / "fno_train.npz")
+        generate_data.generate(args)
+        assert generate_data._sha256(output / "fno_train.npz") == completed_hash
 
 
 def test_authenticated_training_prefix_import_resumes_without_training_solves(
@@ -236,6 +284,7 @@ def test_authenticated_training_prefix_import_resumes_without_training_solves(
 ):
     """Only authenticated old training shards are copied; held-outs are fresh."""
     config = load_config(REPOSITORY_ROOT / "data" / "NACA" / "config.input.json")
+    config.pop("training_neighbors_without_base")  # Explicit legacy source-import coverage.
     config["data"]["local_pair_triples"] = {"train": 6, "validation": 2}
     config["data"]["centered_triples"] = {"test": 2}
     config["large_generation"].update(shard_triples=2, candidate_pool_size=16,

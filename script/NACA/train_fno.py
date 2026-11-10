@@ -4,10 +4,10 @@ Run from the repository root, for example::
 
     python -m script.NACA.train_fno --scale 1 --arm diol --seed 20260920
 
-The input layout is ``data/NACA/data/subsets/x{scale}/{arm}``, where each arm has
+The input layout is ``data/NACA/data/m3_t2p5e-3/subsets/x{scale}/{arm}``, where each arm has
 ``train.npz``, ``validation.npz``, ``test.npz``, and ``config.input.json``.
 Only existing SU2 labels are read here; training does not launch the solver.
-Use ``--all`` to visit all four scales, both arms, and five seeds in order.
+Use ``--all`` to visit all four scales, three arms, and five seeds in order.
 Each run has its own restart state and best checkpoint under the output root.
 """
 
@@ -27,10 +27,11 @@ if str(REPOSITORY_ROOT) not in sys.path:
     sys.path.insert(0, str(REPOSITORY_ROOT))
 
 SCALES = (1, 2, 4, 8)
-ARMS = ("diol", "output")
+ARMS = ("diol", "diol_dt", "output")
 SEEDS = (20260920, 20260921, 20260922, 20260923, 20260924)
-DEFAULT_DATA_ROOT = REPOSITORY_ROOT / "data" / "NACA" / "data" / "subsets"
-DEFAULT_OUTPUT_ROOT = REPOSITORY_ROOT / "data" / "NACA" / "data" / "training"
+RUN_ROOT = REPOSITORY_ROOT / "data" / "NACA" / "data" / "m3_t2p5e-3"
+DEFAULT_DATA_ROOT = RUN_ROOT / "subsets"
+DEFAULT_OUTPUT_ROOT = RUN_ROOT / "training"
 
 
 @dataclass(frozen=True)
@@ -64,7 +65,7 @@ def plan_jobs(args: argparse.Namespace) -> list[TrainingJob]:
             scale=scale,
             arm=arm,
             seed=seed,
-            dataset_dir=data_root / f"x{scale}" / arm,
+            dataset_dir=data_root / f"x{scale}" / ("diol" if arm == "diol_dt" else arm),
             output_dir=output_root / f"x{scale}" / arm / f"seed{seed}",
         )
         for scale in scales for arm in arms for seed in seeds
@@ -87,6 +88,16 @@ def _preflight(jobs: list[TrainingJob], device: str) -> None:
     if missing:
         names = "\n".join(str(path) for path in missing)
         raise FileNotFoundError(f"Required generated data are missing:\n{names}")
+    from .train_utility import validate_training_layout
+
+    checked: set[tuple[Path, str]] = set()
+    for job in jobs:
+        key = (job.dataset_dir, job.arm)
+        if key not in checked:
+            files = _input_files(job)
+            config = json.loads(files["config"].read_text(encoding="utf-8"))
+            validate_training_layout(files["train"], config, job.arm)
+            checked.add(key)
     if device == "cuda":
         import torch
 
@@ -97,7 +108,8 @@ def _preflight(jobs: list[TrainingJob], device: str) -> None:
 def run_job(job: TrainingJob, *, epochs: int, device: str) -> Path:
     """Call the matching numerical trainer with the fixed comparison settings.
 
-    DIOL uses all three secants per local triple,
+    DIOL uses all three neighbor-neighbor secants per local triple, without
+    the latent generating base in its input or pressure loss,
     lambda_DF=1, and no drag loss. Output-only FNO uses 3072*scale pressure
     labels and no JVP loss. Both arms select the lowest validation total loss
     over 500 epochs by default. The restart plans guard against data/config
@@ -113,7 +125,7 @@ def run_job(job: TrainingJob, *, epochs: int, device: str) -> Path:
         seed=job.seed,
         device=device,
     )
-    if job.arm == "diol":
+    if job.arm in ("diol", "diol_dt"):
         arguments = argparse.Namespace(
             **namespace,
             dataset_dir=job.dataset_dir,
@@ -122,7 +134,7 @@ def run_job(job: TrainingJob, *, epochs: int, device: str) -> Path:
             lambda_df=1.0,
             lambda_drag=0.0,
             restartable_fno=True,
-            methods=["diol"],
+            methods=[job.arm],
         )
         # A per-run advisory file lock guards last.pt and best.pt on Windows
         # and POSIX systems if two training commands target the same model.
@@ -149,11 +161,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--scale", type=int, choices=SCALES,
                         help="One data scale: 1, 2, 4, or 8")
     parser.add_argument("--arm", choices=ARMS,
-                        help="DIOL or output-only FNO")
+                        help="DIOL-chord (diol), DIOL-DT (diol_dt), or output-only FNO")
     parser.add_argument("--seed", type=int, choices=SEEDS,
                         help="One of the five fixed ensemble initialization seeds")
     parser.add_argument("--all", action="store_true",
-                        help="Fill in omitted selectors with all four scales, two arms, and five seeds")
+                        help="Fill in omitted selectors with all four scales, three arms, and five seeds")
     parser.add_argument("--epochs", type=int, default=500,
                         help="500 for the full comparison; shorter runs are for local smoke checks")
     parser.add_argument("--device", choices=("auto", "cpu", "cuda"), default="auto")

@@ -1,8 +1,8 @@
 """Shared NACA data-generation and subset-extraction utilities.
 
 Generation entry point: `python -m script.NACA.generate_data`.
-After generation, extract the matching center pool and training subsets with
-`python -m script.NACA.data_utility pool` and `... subsets`.
+Generation writes three-neighbor training groups and an independent FNO pool.
+Create budget-matched prefixes with `python -m script.NACA.data_utility subsets`.
 """
 
 from __future__ import annotations
@@ -584,6 +584,32 @@ def _local_pair_samples(
     }
 
 
+def _three_neighbor_samples(*, count: int, dimension: int, bound: float,
+                            rho: float, beta: float, seed: int,
+                            secondary_seed: int, third_seed: int) -> dict[str, np.ndarray]:
+    """Three OU neighbors of a latent base; the base has no pressure label.
+
+    Archive suffixes center/minus/plus are retained for the three-endpoint
+    readers, but represent neighbor_1/neighbor_2/neighbor_3 in this layout.
+    """
+    original = _local_pair_samples(count=count, dimension=dimension, bound=bound,
+                                  rho=rho, beta=beta, seed=seed,
+                                  secondary_seed=secondary_seed)
+    exponent = math.ceil(math.log2(max(count, 1)))
+    uniform = qmc.Sobol(d=dimension, scramble=True, seed=third_seed).random_base2(exponent)[:count]
+    epsilon = np.finfo(np.float64).eps
+    third = ndtri(np.clip(uniform, epsilon, 1.0 - epsilon))
+    base = original["latent_center"]
+    result = {"latent_base": base, "amplitude_base": original["amplitude_center"]}
+    for suffix, innovation in zip(SUFFIXES, (original["innovation_minus"],
+                                            original["innovation_plus"], third)):
+        latent = rho * base + beta * innovation
+        result[f"innovation_{suffix}"] = innovation
+        result[f"latent_{suffix}"] = latent
+        result[f"amplitude_{suffix}"] = bound * (2.0 * ndtr(latent) - 1.0)
+    return result
+
+
 def _empty_records() -> dict[str, list[Any]]:
     records: dict[str, list[Any]] = {}
     for suffix in SUFFIXES:
@@ -744,6 +770,13 @@ def _generate_split(
             "rejection_count": np.asarray(rejection_count, dtype=np.int64),
         }
     )
+    if "latent_base" in samples:
+        arrays.update(
+            sampling_kind=np.asarray("three_ou_neighbors_without_base"),
+            training_layout=np.asarray("three_neighbors_without_base"),
+            endpoint_roles=np.asarray(["neighbor_1", "neighbor_2", "neighbor_3"]),
+            training_time=np.asarray(-math.log(rho)),
+        )
     output_path = output_dir / f"{split}.npz"
     np.savez_compressed(output_path, **arrays)
     return arrays
@@ -751,12 +784,14 @@ def _generate_split(
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
 DATA_ROOT = REPOSITORY_ROOT / "data" / "NACA" / "data"
-SUBSETS_ROOT = DATA_ROOT / "subsets"
+RUN_ROOT = DATA_ROOT / "m3_t2p5e-3"
+SUBSETS_ROOT = RUN_ROOT / "subsets"
 SCALES = (1, 2, 4, 8)
 TRIPLES_PER_SCALE = 1024
 SOURCE_SINGLETON_FIELDS = {
     "baseline_geometry", "rho", "beta", "half_step",
     "uniform_bound_chords", "sampling_kind", "rejection_count",
+    "training_layout", "endpoint_roles", "training_time",
 }
 SOURCE_ROW_FIELDS = {
     f"{name}_{suffix}"
@@ -766,9 +801,10 @@ SOURCE_ROW_FIELDS = {
         "maximum_thickness", "residual", "iterations", "wall_seconds",
         "latent", "amplitude",
     )
-} | {"innovation_minus", "innovation_plus", "candidate_indices"}
+} | {"innovation_center", "innovation_minus", "innovation_plus", "candidate_indices",
+     "latent_base", "amplitude_base"}
 SOURCE_REQUIRED = SOURCE_SINGLETON_FIELDS | SOURCE_ROW_FIELDS
-# This map also encodes the original selected-single-point training schema.
+# Legacy center-pool extraction remains explicit; it is not a valid M3 FNO pool.
 POOL_FROM_SOURCE = {
     "geometry": "geometry_center",
     "pressure": "pressure_center",
@@ -778,6 +814,38 @@ POOL_FROM_SOURCE = {
     "residual_log10": "residual_center",
     "candidate_indices": "candidate_indices",
 }
+POOL_SINGLETON_FIELDS = {
+    "sampling_kind", "endpoint_role", "uniform_bound_chords", "seed", "rejection_count",
+}
+POOL_REQUIRED = set(POOL_FROM_SOURCE) | POOL_SINGLETON_FIELDS
+TRAINING_LAYOUT = "three_neighbors_without_base"
+TRAINING_ENDPOINT_ROLES = ("neighbor_1", "neighbor_2", "neighbor_3")
+
+
+def _check_independent_pool(pool: Path) -> None:
+    """Refuse a legacy center/neighbor extraction as the independent FNO arm."""
+    if missing := POOL_REQUIRED - set(_archive_fields(pool)):
+        raise ValueError(f"Independent FNO pool lacks fields: {sorted(missing)}")
+    if (str(read_prefix(pool, "sampling_kind").item()) != "independent_scrambled_sobol"
+            or str(read_prefix(pool, "endpoint_role").item()) != "independent_fno"):
+        raise ValueError("FNO pool must contain independent scrambled Sobol points")
+    if float(read_prefix(pool, "uniform_bound_chords")) != 0.005:
+        raise ValueError("Expected the registered ±0.005 FNO training box")
+
+
+def _check_neighbor_source(source: Path) -> None:
+    """Storage suffixes are slots: center is neighbor 1, never the latent base."""
+    if missing := SOURCE_REQUIRED - set(_archive_fields(source)):
+        raise ValueError(f"M3 neighbor archive lacks fields: {sorted(missing)}")
+    if (str(read_prefix(source, "training_layout").item()) != TRAINING_LAYOUT
+            or tuple(read_prefix(source, "endpoint_roles").tolist()) != TRAINING_ENDPOINT_ROLES):
+        raise ValueError("Training must contain three OU neighbors without the base")
+    training_time = float(read_prefix(source, "training_time"))
+    rho, beta = float(read_prefix(source, "rho")), float(read_prefix(source, "beta"))
+    if (not math.isclose(training_time, 0.0025, rel_tol=1e-12, abs_tol=0)
+            or not math.isclose(rho, math.exp(-training_time), rel_tol=0, abs_tol=1e-14)
+            or not math.isclose(beta, math.sqrt(-math.expm1(-2 * training_time)), rel_tol=0, abs_tol=1e-14)):
+        raise ValueError("M3 training requires OU time 0.0025 and its matching rho/beta")
 
 
 def _archive_fields(path: Path) -> tuple[str, ...]:
@@ -878,21 +946,27 @@ def _check_selected_quality(triples: Path, pool: Path, *, triple_rows: int,
             raise ValueError(f"Unexpected NACA geometry/pressure shape at {suffix}")
         if amplitude.shape != (triple_rows, 38) or np.max(np.abs(amplitude)) > 0.005 + 1e-12:
             raise ValueError(f"Training amplitudes leave the registered box at {suffix}")
-        if not np.isfinite(geometry).all() or not np.isfinite(pressure).all():
+        if (not np.isfinite(geometry).all() or not np.isfinite(pressure).all()
+                or not np.isfinite(amplitude).all() or not np.isfinite(residual).all()):
             raise ValueError(f"Nonfinite NACA fields at {suffix}")
         if np.min(geometry[:, 0] - geometry[:, 1]) <= 0 or np.max(residual) > -8.0:
             raise ValueError(f"Geometry or SU2 residual quality failed at {suffix}")
     amplitude = read_prefix(pool, "amplitude", pool_rows)
     residual = read_prefix(pool, "residual_log10", pool_rows)
+    geometry = read_prefix(pool, "geometry", pool_rows)
+    pressure = read_prefix(pool, "pressure", pool_rows)
+    if geometry.shape != (pool_rows, 3, 256) or pressure.shape != (pool_rows, 2, 256):
+        raise ValueError("Unexpected independent FNO geometry/pressure shape")
     if amplitude.shape != (pool_rows, 38) or np.max(np.abs(amplitude)) > 0.005 + 1e-12:
-        raise ValueError("Center-pool amplitudes leave the registered box")
-    if not np.isfinite(amplitude).all() or np.max(residual) > -8.0:
-        raise ValueError("Center-pool accepted-label quality failed")
+        raise ValueError("FNO-pool amplitudes leave the registered box")
+    if (not all(np.isfinite(value).all() for value in (amplitude, residual, geometry, pressure))
+            or np.max(residual) > -8.0 or np.min(geometry[:, 0] - geometry[:, 1]) <= 0):
+        raise ValueError("FNO-pool accepted-label quality failed")
 
 
 def _check_heldout_overlap(triples: Path, pool: Path, validation: Path,
                            test: Path, *, triple_rows: int, pool_rows: int) -> None:
-    """Reject exact training/held-out coefficient overlaps in every arm."""
+    """Reject exact training/held-out and DIOL/FNO coefficient overlaps."""
 
     heldout: set[bytes] = set()
     for heldout_path in (validation, test):
@@ -901,17 +975,21 @@ def _check_heldout_overlap(triples: Path, pool: Path, validation: Path,
             if values.ndim != 2 or values.shape[1] != 38:
                 raise ValueError(f"Expected 38 shape parameters in {heldout_path}")
             heldout.update(row.tobytes() for row in np.ascontiguousarray(values))
+    diol_training: set[bytes] = set()
     for suffix in ("center", "minus", "plus"):
         values = read_prefix(triples, f"amplitude_{suffix}", triple_rows)
         if values.shape != (triple_rows, 38):
             raise ValueError(f"Expected 38 shape parameters in {triples}")
         if any(row.tobytes() in heldout for row in np.ascontiguousarray(values)):
             raise ValueError(f"DIOL {suffix} training labels overlap held-out data")
+        diol_training.update(row.tobytes() for row in np.ascontiguousarray(values))
     values = read_prefix(pool, "amplitude", pool_rows)
     if values.shape != (pool_rows, 38):
         raise ValueError(f"Expected 38 shape parameters in {pool}")
     if any(row.tobytes() in heldout for row in np.ascontiguousarray(values)):
-        raise ValueError("Output-only center training labels overlap held-out data")
+        raise ValueError("Independent FNO training labels overlap held-out data")
+    if any(row.tobytes() in diol_training for row in np.ascontiguousarray(values)):
+        raise ValueError("Independent FNO training labels overlap DIOL neighbor labels")
 
 
 def write_prefix_archive(source: Path, destination: Path, *, rows: int,
@@ -946,12 +1024,20 @@ def _copy_input(source: Path, destination: Path) -> None:
         shutil.copyfileobj(input_stream, output_stream, length=8 * 1024 * 1024)
 
 
-def prepare(*, source_triples: Path, center_pool: Path, validation_npz: Path,
+def prepare(*, source_triples: Path, center_pool: Path | None = None,
+            fno_pool: Path | None = None, validation_npz: Path,
             test_npz: Path, config: Path, output_root: Path,
             scales: tuple[int, ...] = SCALES,
             triples_per_scale: int = TRIPLES_PER_SCALE) -> dict[str, Any]:
-    """Validate external source identity, then publish all subsets at once."""
+    """Publish matched label budgets from M3 neighbors and independent FNO points.
 
+    ``center_pool`` is a CLI/API spelling retained for compatibility; its
+    content must now be an explicitly identified independent FNO archive.
+    """
+
+    if (center_pool is None) == (fno_pool is None):
+        raise ValueError("Supply exactly one independent fno_pool (or center_pool alias)")
+    center_pool = fno_pool if fno_pool is not None else center_pool
     inputs = (source_triples, center_pool, validation_npz, test_npz, config)
     inputs = tuple(path.resolve(strict=True) for path in inputs)
     source_triples, center_pool, validation_npz, test_npz, config = inputs
@@ -963,26 +1049,29 @@ def prepare(*, source_triples: Path, center_pool: Path, validation_npz: Path,
         raise ValueError("Triples per scale must be positive")
     target = output_root.resolve()
     subsets_root = SUBSETS_ROOT.resolve()
-    if target != subsets_root and not target.is_relative_to(subsets_root):
+    cohort_target = (target.name == "subsets" and target.is_relative_to(DATA_ROOT.resolve())
+                     and all(path.parent == target.parent for path in inputs))
+    if target != subsets_root and not target.is_relative_to(subsets_root) and not cohort_target:
         raise ValueError(f"Output directory must be {SUBSETS_ROOT} or a child of it")
     if target.exists():
         raise FileExistsError(f"Refusing to overwrite existing output: {target}")
 
     triple_rows = triples_per_scale * max(scales)
     pool_rows = 3 * triple_rows
-    source_fields = _archive_fields(source_triples)
-    pool_fields = _archive_fields(center_pool)
-    if not SOURCE_REQUIRED.issubset(source_fields):
-        raise ValueError(f"Full triple archive lacks fields: {sorted(SOURCE_REQUIRED - set(source_fields))}")
-    if set(pool_fields) != set(POOL_FROM_SOURCE):
-        raise ValueError("Center pool lacks the original seven selected-point fields")
-    _check_shared_source(source_triples, center_pool, pool_rows=pool_rows)
+    _check_neighbor_source(source_triples)
+    _check_independent_pool(center_pool)
     _check_selected_quality(source_triples, center_pool,
                             triple_rows=triple_rows, pool_rows=pool_rows)
     _check_heldout_overlap(source_triples, center_pool, validation_npz, test_npz,
                            triple_rows=triple_rows, pool_rows=pool_rows)
-    if json.loads(config.read_text(encoding="utf-8"))["shape"]["dimension"] != 38:
+    source_config = json.loads(config.read_text(encoding="utf-8"))
+    if source_config["shape"]["dimension"] != 38:
         raise ValueError("The registered NACA experiment has 38 shape variables")
+    neighbors = source_config.get("training_neighbors_without_base", {})
+    if (neighbors.get("enabled") is not True or neighbors.get("count") != 3
+            or neighbors.get("time") != 0.0025
+            or neighbors.get("fno_seed") != int(read_prefix(center_pool, "seed"))):
+        raise ValueError("Configuration must match three OU neighbors and the independent FNO seed")
     if float(read_prefix(source_triples, "uniform_bound_chords")) != 0.005:
         raise ValueError("Expected the registered ±0.005 training box")
 
@@ -992,17 +1081,22 @@ def prepare(*, source_triples: Path, center_pool: Path, validation_npz: Path,
     with tempfile.TemporaryDirectory(prefix=".naca-subsets-", dir=DATA_ROOT) as temporary:
         stage = Path(temporary)
         plan: dict[str, Any] = {
-            "schema_version": 1,
+            "schema_version": 2,
             "source_sha256": {
                 "full_triples": _sha256(source_triples),
                 "center_pool": _sha256(center_pool),
+                "fno_pool": _sha256(center_pool),
                 "validation": _sha256(validation_npz),
                 "test": _sha256(test_npz),
                 "config": _sha256(config),
             },
             "selection": "accepted-row prefix after SU2 quality filtering",
             "sobol_note": "Quality filtering means accepted rows need not form an exact Sobol net.",
-            "center_overlap": "DIOL centers are the first equally numbered output-only centers; output-only has additional independent center designs.",
+            "training_layout": TRAINING_LAYOUT,
+            "endpoint_roles": list(TRAINING_ENDPOINT_ROLES),
+            "training_time": 0.0025,
+            "fno_sampling": "independent_scrambled_sobol",
+            "center_overlap": "The latent base has no training label; FNO uses its own independent Sobol stream.",
             "scales": {},
         }
         for scale in scales:
@@ -1010,8 +1104,6 @@ def prepare(*, source_triples: Path, center_pool: Path, validation_npz: Path,
             output_count = 3 * ou_count
             ou_indices = _candidate_prefix(source_triples, ou_count)
             output_indices = _candidate_prefix(center_pool, output_count)
-            if not np.array_equal(ou_indices, output_indices[:ou_count]):
-                raise ValueError(f"DIOL centers are not the output prefix at x{scale}")
             for arm, source, count in (
                 ("diol", source_triples, ou_count),
                 ("output", center_pool, output_count),
@@ -1020,8 +1112,8 @@ def prepare(*, source_triples: Path, center_pool: Path, validation_npz: Path,
                 directory.mkdir(parents=True)
                 write_prefix_archive(
                     source, directory / "train.npz", rows=count,
-                    singleton_fields=SOURCE_SINGLETON_FIELDS if arm == "diol" else frozenset(),
-                    rejection_count=_reject_count(ou_indices) if arm == "diol" else None,
+                    singleton_fields=SOURCE_SINGLETON_FIELDS if arm == "diol" else POOL_SINGLETON_FIELDS,
+                    rejection_count=_reject_count(ou_indices if arm == "diol" else output_indices),
                 )
                 for name, path in (("validation.npz", validation_npz),
                                    ("test.npz", test_npz),
@@ -1032,7 +1124,7 @@ def prepare(*, source_triples: Path, center_pool: Path, validation_npz: Path,
                 "diol_su2_labels": 3 * ou_count,
                 "output_points": output_count,
                 "output_su2_labels": output_count,
-                "shared_center_labels": ou_count,
+                "shared_center_labels": 0,
                 "diol_rejected_candidates_before_last": _reject_count(ou_indices),
                 "output_rejected_candidates_before_last": _reject_count(output_indices),
                 "train_sha256": {
@@ -1051,10 +1143,10 @@ def prepare(*, source_triples: Path, center_pool: Path, validation_npz: Path,
 def write_center_pool(
     source_triples: Path, destination: Path, *, rows: int = 3 * TRIPLES_PER_SCALE * max(SCALES)
 ) -> None:
-    """Extract a matching seven-field center pool from an accepted triple stream.
+    """Legacy helper: extract a center pool only from a base-containing stream.
 
-    The pool's candidate order and labels are copied exactly from the full
-    source. A separately generated or historical pool is not interchangeable.
+    New M3 training has no base label. Its first neighbor must never be
+    silently relabelled as an independent FNO point.
     """
     source = source_triples.resolve(strict=True)
     target = destination.resolve()
@@ -1065,6 +1157,8 @@ def write_center_pool(
     if target.exists():
         raise FileExistsError(f"Refusing to overwrite existing center pool: {target}")
     fields = set(_archive_fields(source))
+    if "training_layout" in fields:
+        raise ValueError("Cannot extract a center pool from M3 neighbors; use independent fno_train.npz")
     required = set(POOL_FROM_SOURCE.values())
     if missing := required - fields:
         raise ValueError(f"Full triple archive lacks center-pool fields: {sorted(missing)}")
@@ -1091,17 +1185,18 @@ def write_center_pool(
 
 
 def subsets_main(argv: list[str] | None = None) -> None:
-    """Publish x1/x2/x4/x8 prefixes from matching source and pool archives."""
+    """Publish x1/x2/x4/x8 prefixes with equal labels in the two methods."""
     parser = argparse.ArgumentParser(description="Extract NACA training subsets.")
     parser.add_argument("--source-triples", type=Path, required=True)
-    parser.add_argument("--center-pool", type=Path, required=True)
+    parser.add_argument("--fno-pool", "--center-pool", dest="fno_pool", type=Path, required=True,
+                        help="Independent fno_train.npz; --center-pool is a legacy spelling only")
     parser.add_argument("--validation-npz", type=Path, required=True)
     parser.add_argument("--test-npz", type=Path, required=True)
     parser.add_argument("--config", type=Path, required=True)
     parser.add_argument("--output-root", type=Path, default=SUBSETS_ROOT)
     args = parser.parse_args(argv)
     plan = prepare(
-        source_triples=args.source_triples, center_pool=args.center_pool,
+        source_triples=args.source_triples, fno_pool=args.fno_pool,
         validation_npz=args.validation_npz, test_npz=args.test_npz,
         config=args.config, output_root=args.output_root,
     )
@@ -1110,8 +1205,8 @@ def subsets_main(argv: list[str] | None = None) -> None:
 
 
 def pool_main(argv: list[str] | None = None) -> None:
-    """Extract center labels from the same accepted triple stream."""
-    parser = argparse.ArgumentParser(description="Extract a matching NACA center pool.")
+    """Legacy base-containing streams only; M3 generation already writes FNO data."""
+    parser = argparse.ArgumentParser(description="Legacy NACA center-pool extraction (not M3).")
     parser.add_argument("--source-triples", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--rows", type=int, default=3 * TRIPLES_PER_SCALE * max(SCALES))

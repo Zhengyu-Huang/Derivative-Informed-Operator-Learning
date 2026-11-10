@@ -28,7 +28,7 @@ from .train_utility import FEML2, load_checkpoint
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
-DEFAULT_DATA = PROJECT_ROOT / "data" / "NRD" / "data"
+DEFAULT_DATA = PROJECT_ROOT / "data/NRD/data/m3_t2p5e-3"
 SCALES = (0.25, 0.5, 1, 2)
 LEGACY_FULL_SCALES = (1, 2, 4, 8)
 SEEDS = (20260920, 20260921, 20260922, 20260923, 20260924)
@@ -460,11 +460,14 @@ def run_evaluation(data_dir=DEFAULT_DATA, training_root=None, output_path=None, 
     cohort = "_".join(f"x{scale_label(scale)}" for scale in scales)
     full_cohort = set(scales) == set(SCALES)
     default_name = "ensemble_metrics.json" if full_cohort else f"ensemble_metrics_{cohort}.json"
+    if root.name == "m3_t2p5e-3":
+        from .run_experiment import cohort_paths
+        default_name = cohort_paths(root, scales)["evaluation"].name
     output_path = Path(output_path).resolve() if output_path else root / default_name
     if not full_cohort and output_path == root / "ensemble_metrics.json":
         raise ValueError("A subset-scale evaluation requires its own cohort output path")
     mode = "smoke" if allow_incomplete_training else "formal"
-    if allow_incomplete_training and output_path == (DEFAULT_DATA / "ensemble_metrics.json").resolve():
+    if allow_incomplete_training and output_path == (DEFAULT_DATA / default_name).resolve():
         raise ValueError("Smoke ensemble evaluation requires a separate output path")
     if output_path.exists():
         existing = _read_json(output_path)

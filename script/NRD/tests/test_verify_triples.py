@@ -62,3 +62,25 @@ def test_report_cannot_be_written_into_the_dataset(tiny_dataset):
     with pytest.raises(ValueError, match="outside the immutable dataset"):
         data_utility.verify_triples(tiny_dataset, tiny_dataset / "verification.json", progress=False)
     assert not (tiny_dataset / "verification.json").exists()
+
+
+@pytest.mark.parametrize("key", ["base_log_diffusivity", "innovations"])
+def test_verifier_rejects_forged_shared_base_or_third_innovation_even_after_checksum_update(tiny_dataset, tmp_path, key):
+    root = tiny_dataset
+    path = root / "train/00000000-00000001.npz"
+    arrays = data_utility.load_npz(path)
+    if key == "innovations":
+        arrays[key][0, 2, 0, 0] += .1
+    else:
+        arrays[key][0, 0, 0] += .1
+    data_utility.atomic_write_npz(path, **arrays)
+    commit_path = path.with_suffix(".json")
+    commit = data_utility.read_json(commit_path)
+    commit["sha256"] = data_utility.file_sha256(path)
+    data_utility.atomic_write_json(commit_path, commit)
+    manifest_path = root / "triples_manifest.json"
+    manifest = data_utility.read_json(manifest_path)
+    manifest["shards"][0].update(sha256=commit["sha256"], commit_sha256=data_utility.file_sha256(commit_path))
+    data_utility.atomic_write_json(manifest_path, manifest)
+    with pytest.raises(ValueError, match="Triple construction"):
+        data_utility.verify_triples(root, tmp_path / "failed.json", progress=False)

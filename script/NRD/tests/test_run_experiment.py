@@ -21,7 +21,7 @@ def test_dry_run_has_frozen_search_before_pde_verification_and_creates_nothing(t
     assert Path(result["paths"]["subsets"]) == root / "subsets"
     names = [stage["name"] for stage in result["stages"]]
     assert names == ["training", "ensemble_evaluation", "surrogate_MAP_search",
-                     "true_PDE_verification", "comparison_figures", "inversion_figure"]
+                     "true_PDE_verification", "member_predictions", "comparison_figures", "inversion_figure"]
     assert "--maxiter" in result["stages"][2]["command"]
     for index, mode in ((2, "search"), (3, "verify")):
         command = result["stages"][index]["command"]
@@ -45,6 +45,16 @@ def test_x1_cohort_reuses_training_protocol_but_limits_jobs_and_separates_result
         assert "--allow-incomplete-training" not in command
     inversion = stages["inversion_figure"]
     assert inversion[inversion.index("--scale") + 1] == "1"
+    assert inversion[inversion.index("--scales") + 1:] == ["1"]
+    predictions = stages["member_predictions"]
+    prediction_root = tmp_path / "member_predictions_at_ensemble_map_x1"
+    assert Path(predictions[predictions.index("--output-root") + 1]) == prediction_root
+    assert Path(predictions[predictions.index("--results-dirs") + 1]) == tmp_path / "optimization_map_x1_8starts"
+    assert Path(inversion[inversion.index("--member-predictions-dir") + 1]) == prediction_root
+    reference = tmp_path / "optimize_risk_newton_cg_8starts"
+    for name in ("comparison_figures","inversion_figure"):
+        command = stages[name]
+        assert Path(command[command.index("--results-dir") + 1]) == reference
     assert Path(result["paths"]["experiment"]) == tmp_path / "experiment_x1"
     assert Path(result["paths"]["evaluation"]).name == "ensemble_metrics_x1.json"
     assert Path(result["paths"]["optimization"]).name == "optimization_map_x1_8starts"
@@ -72,7 +82,7 @@ def test_subset_pipeline_finishes_after_its_own_plots(tmp_path, monkeypatch):
     monkeypatch.setattr(pipeline.subprocess, "Popen", Process)
     result = pipeline.run_experiment(tmp_path, scales=[1])
     assert result["status"] == "complete" and result["models"] == 10
-    assert len(calls) == 6
+    assert len(calls) == 7
     assert [stage["name"] for stage in result["stages"]][-1] == "inversion_figure"
     assert not (tmp_path / "experiment").exists()
     protocol = json.loads((tmp_path / "experiment_x1/protocol.json").read_text())["protocol"]
@@ -101,7 +111,7 @@ def test_stage_failure_is_persisted_and_stops_dependent_work(tmp_path, monkeypat
     if failure_stage is None:
         result = pipeline.run_experiment(tmp_path)
         assert result["status"] == "complete"
-        assert len(calls) == 6
+        assert len(calls) == 7
     else:
         with pytest.raises(RuntimeError, match="exited with code 7"):
             pipeline.run_experiment(tmp_path)
@@ -128,14 +138,15 @@ def test_half_only_training_then_comparison_reads_existing_x1(tmp_path):
     assert Path(result["paths"]["comparison_evaluation"]).name == "ensemble_metrics_x0.5_x1.json"
     assert Path(result["paths"]["comparison_figures"]).name == "x0.5_vs_x1"
     stages = result["stages"]
-    assert len(stages) == 8
+    assert len(stages) == 9
     train = stages[0]["command"]
     assert train[train.index("--scale") + 1] == "0.5"
     search = stages[2]["command"]
     assert search[search.index("--scales") + 1:] == ["0.5"]
-    assert stages[6]["name"] == "comparison_ensemble_evaluation"
-    assert stages[6]["command"][-3:] == ["--scales", "0.5", "1"]
-    plot = stages[7]["command"]
+    assert stages[7]["name"] == "comparison_ensemble_evaluation"
+    assert stages[7]["command"][-3:] == ["--scales", "0.5", "1"]
+    plot = stages[8]["command"]
+    assert Path(plot[plot.index("--results-dir") + 1]) == tmp_path / "data/optimize_risk_newton_cg_8starts"
     assert "--additional-surrogate-results-dir" in plot
     assert Path(plot[plot.index("--additional-surrogate-results-dir") + 1]).name == "optimization_map_x1_8starts"
     assert all("--allow-incomplete-training" not in stage["command"] for stage in stages)
@@ -214,7 +225,7 @@ def test_quarter_pipeline_only_trains_and_optimizes_new_scale_then_compares_thre
     assert Path(result["paths"]["comparison_evaluation"]).name == "ensemble_metrics_x0.25_x0.5_x1_x2.json"
     assert Path(result["paths"]["comparison_figures"]).name == "x0.25_vs_x0.5_vs_x1_vs_x2"
     stages = result["stages"]
-    assert len(stages) == 8
+    assert len(stages) == 9
     training = [stage["command"] for stage in stages if "script.NRD.train_fno" in stage["command"]]
     searches = [stage["command"] for stage in stages if "search" in stage["command"]]
     assert len(training) == len(searches) == 1

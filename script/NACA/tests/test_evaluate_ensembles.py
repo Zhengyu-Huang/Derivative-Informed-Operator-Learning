@@ -1,4 +1,4 @@
-"""Fast ensemble aggregation checks without training 40 models."""
+"""Fast ensemble aggregation checks without training 60 models."""
 
 import hashlib
 import json
@@ -21,10 +21,11 @@ class ConstantPressure(torch.nn.Module):
 
 
 def test_default_result_path_is_in_data_directory():
-    assert DEFAULT_OUTPUT == DATA / "data" / "ensemble_metrics.json"
-    assert evaluation.DEFAULT_DATA_ROOT == DATA / "data" / "subsets"
-    assert evaluation.DEFAULT_TRAINING_ROOT == DATA / "data" / "training"
-    assert evaluation.ARMS == ("diol", "output")
+    root = DATA / "data" / "m3_t2p5e-3"
+    assert DEFAULT_OUTPUT == root / "ensemble_metrics.json"
+    assert evaluation.DEFAULT_DATA_ROOT == root / "subsets"
+    assert evaluation.DEFAULT_TRAINING_ROOT == root / "training"
+    assert evaluation.ARMS == ("diol", "diol_dt", "output")
 
 
 def test_mean_fno_averages_fields_before_forces():
@@ -87,8 +88,9 @@ def test_member_prediction_std_uses_sample_std_before_relative_aggregation():
     assert result["lift_mean_sample_relative"] == pytest.approx(spread * abs(lift.item()))
 
 
+@pytest.mark.parametrize("arm", ["diol", "diol_dt"])
 def test_evaluate_group_reads_generated_test_and_new_training_checkpoints(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, arm: str,
 ) -> None:
     data_root = tmp_path / "subsets"
     training_root = tmp_path / "training"
@@ -105,8 +107,8 @@ def test_evaluate_group_reads_generated_test_and_new_training_checkpoints(
     def fake_load_model(path: Path, device: torch.device):
         observed.append(path)
         seed = int(path.parent.parent.name.removeprefix("seed"))
-        assert path == training_root / "x2" / "diol" / f"seed{seed}" / "diol" / "best.pt"
-        return ConstantPressure(1.0), {"method": "diol", "experiment_config": {"seed": seed}}
+        assert path == training_root / "x2" / arm / f"seed{seed}" / arm / "best.pt"
+        return ConstantPressure(1.0), {"method": arm, "experiment_config": {"seed": seed}}
 
     def fake_metrics(model, dataset, *, batch_size, device, aoa_deg):
         assert isinstance(model, MeanFNO)
@@ -121,11 +123,11 @@ def test_evaluate_group_reads_generated_test_and_new_training_checkpoints(
         return {key: 0.05 for key in evaluation.DISAGREEMENT_KEYS}
 
     for seed in evaluation.SEEDS:
-        checkpoint = training_root / "x2" / "diol" / f"seed{seed}" / "diol" / "best.pt"
+        checkpoint = training_root / "x2" / arm / f"seed{seed}" / arm / "best.pt"
         checkpoint.parent.mkdir(parents=True)
         checkpoint.write_bytes(f"member {seed}".encode())
         checkpoint.with_name("metrics.json").write_text(json.dumps({
-            "method": "diol", "seed": seed,
+            "method": arm, "seed": seed,
             "data_sha256": data_hashes,
             "checkpoint_sha256": hashlib.sha256(checkpoint.read_bytes()).hexdigest(),
         }), encoding="utf-8")
@@ -135,10 +137,11 @@ def test_evaluate_group_reads_generated_test_and_new_training_checkpoints(
     monkeypatch.setattr(evaluation, "_member_prediction_disagreement", fake_disagreement)
 
     row = evaluation.evaluate_group(
-        2, "diol", torch.device("cpu"), data_root=data_root,
+        2, arm, torch.device("cpu"), data_root=data_root,
         training_root=training_root, batch_size=4,
     )
     assert len(observed) == 5
+    assert row["arm"] == arm
     assert row["labels"] == 6144
     assert row["test_sha256"] == hashlib.sha256(test_path.read_bytes()).hexdigest()
     assert set(row["test_metrics"]) == set(evaluation.METRIC_KEYS)
@@ -166,7 +169,7 @@ def test_evaluation_rejects_stale_checkpoint_data(tmp_path: Path) -> None:
                                   training_root=tmp_path / "training")
 
 
-def test_evaluation_report_groups_eight_fresh_ensembles(
+def test_evaluation_report_groups_twelve_fresh_ensembles(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     def fake_group(scale, arm, device, *, data_root, training_root, batch_size):
@@ -189,7 +192,8 @@ def test_evaluation_report_groups_eight_fresh_ensembles(
     assert json.loads(output.read_text(encoding="utf-8")) == result
     assert result["test_sha256"] == "a" * 64
     assert set(result["groups"]) == {"1", "2", "4", "8"}
-    assert all(set(group) == {"diol", "output"} for group in result["groups"].values())
+    assert all(set(group) == {"diol", "diol_dt", "output"} for group in result["groups"].values())
+    assert sum(len(group) for group in result["groups"].values()) == 12
 
 
 def test_evaluation_refuses_different_group_test_sets(

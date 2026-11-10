@@ -1,6 +1,6 @@
 {
-  "schema_version": 2,
-  "name": "naca0012-local-triples-24576",
+  "schema_version": 3,
+  "name": "naca0012-m3-three-neighbors-t2p5e-3",
   "seed": 20260920,
   "su2": {
     "version": "8.5.0",
@@ -47,8 +47,17 @@
     "projection_width": 128
   },
   "data": {
-    "local_pair_triples": {"train": 24576, "validation": 512},
+    "local_pair_triples": {"train": 8192, "validation": 512},
     "centered_triples": {"test": 64}
+  },
+  "training_neighbors_without_base": {
+    "enabled": true,
+    "time": 0.0025,
+    "count": 3,
+    "third_direction_seed": 20261101,
+    "fno_seed": 20261102,
+    "fno_points": 24576,
+    "fno_candidate_pool": 32768
   },
   "local_pair_triple_transport": {
     "time": 0.00125,
@@ -71,7 +80,7 @@
   },
   "large_generation": {
     "shard_triples": 1024,
-    "candidate_pool_size": 32768,
+    "candidate_pool_size": 16384,
     "minimum_free_disk_gib": 25,
     "training_enabled": false,
     "optimization_enabled": false,
@@ -79,7 +88,7 @@
     "quality_policy": "Reject a whole triple when an endpoint fails geometry, mesh, or flow checks; keep attempted candidate indices and rejection reasons"
   },
   "training": {
-    "methods": ["diol", "output"],
+    "methods": ["diol", "diol_dt", "output"],
     "epochs": 500,
     "batch_size_pairs": 16,
     "base_lr": 0.001,

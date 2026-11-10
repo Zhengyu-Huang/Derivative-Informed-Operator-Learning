@@ -22,11 +22,11 @@ from .data_utility import (
     atomic_write_json, authenticate_subsets, normalize_scale, normalize_scales,
     read_json, scale_label,
 )
-from .train_utility import run_job, validate_training_config
+from .train_utility import run_job, validate_training_config, validate_training_dataset
 
 ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_CONFIG = Path(__file__).with_name("configs") / "training_nrd_subsets.json"
-DEFAULT_DATA = ROOT / "data/NRD/data"
+DEFAULT_DATA = ROOT / "data/NRD/data/m3_t2p5e-3"
 DEFAULT_OUTPUT = DEFAULT_DATA / "training"
 
 
@@ -41,9 +41,10 @@ def plan_jobs(config, *, scales=None, arms=None, seeds=None):
     return [(scale, arm, seed) for scale in scales for arm in arms for seed in seeds]
 
 
-def run_training(config, data_dir=DEFAULT_DATA, output_root=DEFAULT_OUTPUT, *, device="cuda",
+def run_training(config, data_dir=DEFAULT_DATA, output_root=None, *, device="cuda",
                  scales=None, arms=None, seeds=None, max_new_epochs=None, subsets_dir=None):
     config = validate_training_config(config)
+    output_root = Path(output_root) if output_root is not None else Path(data_dir) / "training"
     jobs = plan_jobs(config, scales=scales, arms=arms, seeds=seeds)
     if max_new_epochs is not None and (isinstance(max_new_epochs, bool)
             or not isinstance(max_new_epochs, int) or max_new_epochs < 0):
@@ -56,6 +57,7 @@ def run_training(config, data_dir=DEFAULT_DATA, output_root=DEFAULT_OUTPUT, *, d
     plan, physical, fingerprint = authenticate_subsets(
         subsets_root, data_dir=data_dir, scales=scales, base_diol_triples=config["base_diol_triples"],
         validation_triples=config["validation_triples"], test_triples=config["test_triples"])
+    validate_training_dataset(config, physical)
     subset_source = {"directory": str(subsets_root), "plan_hash": plan["plan_hash"]}
     status_name = (f"training_status_x{scale_label(scales[0])}.json"
                    if scales in ((0.25,), (0.5,)) else "training_status.json")
@@ -89,7 +91,7 @@ def main(argv=None):
     parser.add_argument("--data-dir", type=Path, default=DEFAULT_DATA)
     parser.add_argument("--subsets-dir", type=Path,
                         help="Materialized subset root (default: DATA_DIR/subsets); generation is explicit")
-    parser.add_argument("--output-root", type=Path, default=DEFAULT_OUTPUT)
+    parser.add_argument("--output-root", type=Path, help="Default: DATA_DIR/training")
     parser.add_argument("--all", action="store_true",
                         help="Run all omitted selectors serially: four scales, two arms, five seeds (40 models)")
     parser.add_argument("--scale", type=float, help="Select a configured data scale; default scope: 0.25, 0.5, 1, 2")
@@ -99,6 +101,7 @@ def main(argv=None):
     parser.add_argument("--max-new-epochs", type=int)
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args(argv)
+    args.output_root = args.output_root or args.data_dir / "training"
     if args.scale is not None:
         try:
             args.scale = normalize_scale(args.scale)

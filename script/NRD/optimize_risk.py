@@ -481,6 +481,18 @@ def solve_map(objective, *, master_seed, starts=1, maxiter=300, gtol=1e-6):
                           "failure_policy": "abort_without_selecting_a_candidate"}}
 
 
+def reference_config_path(data_dir, explicit=None):
+    """Keep inverse generation tied to this cohort's saved physical settings."""
+    if explicit is not None:
+        return Path(explicit)
+    root = Path(data_dir)
+    for name in ("config.input.json", "triples_config.input.json"):
+        saved = root / name
+        if saved.is_file():
+            return saved
+    return Path(__file__).with_name("configs") / "nrd_triples.json"
+
+
 def load_inverse_data(data_dir):
     """Authenticate the inverse archive and its mathematical protocol before solving."""
     root = Path(data_dir)
@@ -781,7 +793,7 @@ def read_completed_result(root, config, settings, data, initial_points, solver, 
 # Eight-start PDE reference
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
-DEFAULT_DATA_DIR = PROJECT_ROOT / "data" / "NRD" / "data"
+DEFAULT_DATA_DIR = PROJECT_ROOT / "data/NRD/data/m3_t2p5e-3"
 OUTPUT_NAME = "optimize_risk_newton_cg_8starts"
 N_STARTS = 8
 START_STREAM = 42
@@ -1086,7 +1098,7 @@ def run_optimization(config, data_dir=DEFAULT_DATA_DIR, output_dir=None, *,
 
 # Surrogate ensemble search and frozen-candidate verification
 
-DEFAULT_DATA = PROJECT_ROOT / "data/NRD/data"
+DEFAULT_DATA = DEFAULT_DATA_DIR
 DEFAULT_OUTPUT = DEFAULT_DATA / "optimization_map_x0.25_x0.5_x1_x2_8starts"
 LEGACY_DEFAULT_OUTPUT = DEFAULT_DATA / "optimization_map_8starts"
 SEEDS = tuple(range(20260920, 20260925))
@@ -2328,7 +2340,7 @@ def run_members(data_dir=DEFAULT_DATA, output_dir=None, **kwargs):
     return {"status": "complete", "search": result, "verification": validation}
 
 
-DEFAULT_MEMBER_PREDICTIONS = DEFAULT_DATA / "member_predictions_at_ensemble_map"
+DEFAULT_MEMBER_PREDICTIONS = DEFAULT_DATA / "member_predictions_at_ensemble_map_x0.25_x0.5_x1_x2"
 
 
 def _member_prediction_inputs(result_dirs):
@@ -2591,7 +2603,8 @@ def build_parser():
     predictions.add_argument("--dry-run", action="store_true")
     predictions.add_argument("--quiet", action="store_true")
     reference = commands.add_parser("reference", help="Compute or authenticate the fixed eight-start PDE MAP baseline")
-    reference.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
+    reference.add_argument("--config", type=Path,
+                           help="Default: saved inverse/triple configuration, or nrd_triples.json for a fresh root")
     reference.add_argument("--data-dir", "--data-root", dest="data_dir", type=Path, default=DEFAULT_DATA_DIR)
     reference.add_argument("--output-root", "--output-dir", dest="output_dir", type=Path,
                            help="Default: DATA_DIR/optimize_risk_newton_cg_8starts")
@@ -2684,7 +2697,7 @@ def main(argv=None):
         else:
             result = (search_members if command == "search-members" else run_members)(**args)
     elif command == "reference":
-        config = load_config(args.pop("config"))
+        config = load_config(reference_config_path(args["data_dir"], args.pop("config")))
         if dry_run:
             settings = _settings(configure_inverse(config), args["maxiter"], args["gtol"])
             result = {"command": command, "planning_only": True, "starts": N_STARTS,

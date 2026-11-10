@@ -54,7 +54,9 @@ def cache_bundle(tmp_path):
         np.save(cache / f"{split}_fields.npy", fields)
         np.save(cache / f"{split}_states.npy", states)
     fingerprint = {"protocol_hash": "synthetic-training-test-only", "manifest_sha256": "fixture"}
-    physical = {"data": {"triple_dataset": {"test_time": .005}}}
+    physical = {"data": {"neighbors_per_center":3,"ou_time":.0025,"triple_dataset": {
+        key:value for key,value in train_utility.M3_DATASET_CONTRACT.items()
+        if key != "output_training_selection"}}}
     return cache, fingerprint, physical
 
 
@@ -623,7 +625,9 @@ def test_single_and_filtered_all_cli_keep_naca_selection_semantics(tmp_path, cap
 
 def test_default_dispatch_calls_forty_independent_jobs_in_order(tmp_path, monkeypatch):
     config = json.loads(train_fno.DEFAULT_CONFIG.read_text())
-    monkeypatch.setattr(train_fno, "authenticate_subsets", lambda *a, **k: ({"plan_hash": "f"*64}, {}, {}))
+    physical = {"data":{"neighbors_per_center":3,"ou_time":.0025,
+                        "triple_dataset":train_utility.M3_DATASET_CONTRACT}}
+    monkeypatch.setattr(train_fno, "authenticate_subsets", lambda *a, **k: ({"plan_hash": "f"*64}, physical, {}))
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
     calls = []
     def one_model(*args, **kwargs):

@@ -192,9 +192,9 @@ def test_verification_cli_runs_without_generate_and_preserves_nonzero_unknown_ex
     assert calls == [(source, target, True)] and not source.exists() and not target.exists()
 
 
-def test_verification_default_report_path_is_preserved_without_writing(monkeypatch):
+def test_verification_default_report_path_targets_new_cohort_without_writing(monkeypatch):
     from script.NRD import data_utility
     calls = []
     monkeypatch.setattr(data_utility, "verify_triples", lambda data_dir, output: calls.append((data_dir, output)) or {"status": "passed"})
     generation.main(["--verify"])
-    assert calls == [(PROJECT_ROOT / "data/NRD/data", PROJECT_ROOT / "data/NRD/checks/triples_verification.json")]
+    assert calls == [(PROJECT_ROOT / "data/NRD/data/m3_t2p5e-3", PROJECT_ROOT / "data/NRD/checks/m3_t2p5e-3/triples_verification.json")]

@@ -285,8 +285,40 @@ def _checkpoint(model, protocol, epoch, validation, state=None):
             "epoch": epoch, "validation": validation}
 
 
+M3_DATASET_CONTRACT = {
+    "training_construction": "three_OU_neighbors_without_base",
+    "train_time": .0025,
+    "validation_time": .00125,
+    "test_time": .005,
+    "output_training_selection": "first_neighbor_of_independent_triples",
+}
+
+
+def validate_training_dataset(config, physical_config):
+    """Bind the new training cohort while permitting explicit historical configs.
+
+    Historical configs omit this contract. Their existing dataset fingerprint
+    and checkpoint authentication remain unchanged; the new defaults cannot
+    adopt a center-plus-neighbors dataset or a differently timed experiment.
+    """
+    contract = config.get("training_dataset_contract")
+    if contract is None:
+        return
+    if contract != M3_DATASET_CONTRACT:
+        raise ValueError("Unsupported NRD training dataset contract")
+    data = physical_config.get("data", {})
+    triples = data.get("triple_dataset", {})
+    if (any(triples.get(key) != contract[key] for key in
+            ("training_construction", "train_time", "validation_time", "test_time"))
+            or data.get("neighbors_per_center") != 3 or data.get("ou_time") != contract["train_time"]):
+        raise ValueError("NRD training dataset contract requires three OU neighbors without a base at t=0.0025")
+
+
 def validate_training_config(config):
     config = deepcopy(config)
+    if ("training_dataset_contract" in config
+            and config["training_dataset_contract"] != M3_DATASET_CONTRACT):
+        raise ValueError("Unsupported NRD training dataset contract")
     for key in ("epochs", "base_diol_triples", "batch_triples", "batch_points", "validation_triples", "test_triples", "cpu_threads"):
         if isinstance(config[key], bool) or not isinstance(config[key], int) or config[key] <= 0:
             raise ValueError(f"{key} must be a positive integer")
@@ -401,6 +433,7 @@ def run_job(config, subsets_root, fingerprint, physical_config, output_root, *, 
     stay fixed when work is capped.
     """
     config = validate_training_config(config)
+    validate_training_dataset(config, physical_config)
     scale = normalize_scale(scale)
     if scale not in config["scales"] or arm not in config["arms"] or seed not in config["seeds"]:
         raise ValueError("Job is not part of this training protocol")

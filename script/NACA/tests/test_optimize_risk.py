@@ -21,6 +21,7 @@ from script.NACA import optimize_risk
 
 
 def test_default_output_root_is_in_data_directory() -> None:
+    assert optimize_risk.DEFAULT_DATA_ROOT == REPOSITORY_ROOT / "data/NACA/data/m3_t2p5e-3"
     assert optimize_risk.DEFAULT_OUTPUT_ROOT == (
         optimize_risk.DEFAULT_DATA_ROOT / "optimization_risk_8starts_3sigma"
     )
@@ -41,8 +42,10 @@ def test_prepare_inputs_binds_one_generated_run(tmp_path: Path) -> None:
     config = {
         "shape": {"dimension": 38,
                   "primary_training_and_optimization_bounds_chords": [-0.005, 0.005]},
-        "data": {"local_pair_triples": {"train": 24576}},
-        "large_generation": {"candidate_pool_size": 32768},
+        "data": {"local_pair_triples": {"train": 8192}},
+        "large_generation": {"candidate_pool_size": 16384},
+        "training_neighbors_without_base": {"enabled": True, "count": 3, "time": 0.0025,
+                                             "fno_points": 24576, "fno_candidate_pool": 32768},
         "optimization": {"constraints": {"CL_min": 0.327, "CMz_min": 0,
                                           "maximum_thickness_over_chord_min": 0.12}},
     }
@@ -50,33 +53,43 @@ def test_prepare_inputs_binds_one_generated_run(tmp_path: Path) -> None:
     config_path.write_text(json.dumps(config), encoding="utf-8")
     source_hashes = {"config": optimize_risk._sha256(config_path)}
     for name, filename in (("full_triples", "train.npz"),
-                           ("center_pool", "center_pool_24576.npz"),
+                           ("fno_pool", "fno_train.npz"),
                            ("validation", "validation.npz"), ("test", "test.npz")):
         path = tmp_path / filename
         path.write_bytes(name.encode())
         source_hashes[name] = optimize_risk._sha256(path)
-    protocol = {"config_sha256": source_hashes["config"],
-                "planned_training_triples": 24576,
-                "planned_endpoint_labels": 73728,
-                "candidate_pool": 32768,
+    layout = {"schema_version": 2, "training_layout": "three_neighbors_without_base",
+              "endpoint_roles": ["neighbor_1", "neighbor_2", "neighbor_3"]}
+    protocol = {**layout, "config_sha256": source_hashes["config"],
+                "planned_training_triples": 8192,
+                "planned_endpoint_labels": 24576,
+                "candidate_pool": 16384, "time": 0.0025, "base_forward_solves": 0,
+                "planned_fno_points": 24576, "planned_fno_candidate_pool": 32768,
+                "planned_total_training_endpoint_labels": 49152,
                 "source_hashes": {name: name * 8 for name in
                                   ("template", "mesh", "SU2_DEF", "SU2_CFD")}}
     protocol_path = tmp_path / "protocol.json"
     protocol_path.write_text(json.dumps(protocol), encoding="utf-8")
     manifest = {
-        "training_triples": 24576,
-        "training_successful_endpoint_labels": 73728,
-        "candidate_pool": 32768,
+        **layout, "base_forward_solves": 0, "fno_points": 24576, "fno_candidate_pool": 32768,
+        "training_triples": 8192,
+        "training_successful_endpoint_labels": 49152,
+        "candidate_pool": 16384,
         "protocol_sha256": optimize_risk._sha256(protocol_path),
         "splits": {name: {"sha256": source_hashes[key],
-                          **({"triples": 24576,
-                              "successful_endpoint_labels": 73728,
-                              "attempted_candidates": 24599} if name == "train" else {})}
+                          **({"triples": 8192,
+                              "successful_endpoint_labels": 24576,
+                              "attempted_candidates": 8195} if name == "train" else {})}
                    for name, key in (("train", "full_triples"),
                                      ("validation", "validation"), ("test", "test"))},
     }
+    manifest["splits"]["fno_train"] = {
+        "sha256": source_hashes["fno_pool"], "points": 24576, "candidate_pool": 32768,
+        "attempted_candidates": 24580, "sampling_kind": "independent_scrambled_sobol",
+        "protocol_sha256": optimize_risk._sha256(protocol_path),
+    }
     (tmp_path / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
-    plan = {"schema_version": 1, "source_sha256": source_hashes, "scales": {}}
+    plan = {**layout, "training_time": 0.0025, "source_sha256": source_hashes, "scales": {}}
     for scale in optimize_risk.SCALES:
         expected_points = 3072 * scale
         plan["scales"][str(scale)] = {
@@ -84,18 +97,20 @@ def test_prepare_inputs_binds_one_generated_run(tmp_path: Path) -> None:
             "diol_su2_labels": expected_points,
             "output_points": expected_points,
             "output_su2_labels": expected_points,
+            "shared_center_labels": 0,
             "train_sha256": {},
         }
         for arm in optimize_risk.ARMS:
-            dataset = tmp_path / "subsets" / f"x{scale}" / arm
-            dataset.mkdir(parents=True)
+            dataset_arm = "diol" if arm == "diol_dt" else arm
+            dataset = tmp_path / "subsets" / f"x{scale}" / dataset_arm
+            dataset.mkdir(parents=True, exist_ok=True)
             (dataset / "config.input.json").write_bytes(config_path.read_bytes())
             for split in ("validation", "test"):
                 (dataset / f"{split}.npz").write_bytes((tmp_path / f"{split}.npz").read_bytes())
             train = dataset / "train.npz"
-            train.write_bytes(f"x{scale}/{arm}".encode())
+            train.write_bytes(f"x{scale}/{dataset_arm}".encode())
             train_hash = optimize_risk._sha256(train)
-            plan["scales"][str(scale)]["train_sha256"][arm] = train_hash
+            plan["scales"][str(scale)]["train_sha256"][dataset_arm] = train_hash
             for seed in optimize_risk.SEEDS:
                 model = tmp_path / "training" / f"x{scale}" / arm / f"seed{seed}" / arm / "best.pt"
                 model.parent.mkdir(parents=True)
@@ -113,10 +128,21 @@ def test_prepare_inputs_binds_one_generated_run(tmp_path: Path) -> None:
 
     inputs = optimize_risk.prepare_inputs(tmp_path)
     assert inputs.geometry_fit == tmp_path / "subsets/x1/diol/train.npz"
-    assert len(inputs.checkpoints) == 8
+    assert len(inputs.checkpoints) == 12
     assert len(inputs.checkpoints[1, "diol"]) == 5
+    assert len({path for paths in inputs.checkpoints.values() for path in paths}) == 60
+    assert inputs.train_sha256[1, "diol_dt"] == inputs.train_sha256[1, "diol"]
+    assert inputs.checkpoints[1, "diol_dt"] != inputs.checkpoints[1, "diol"]
+    assert not (tmp_path / "subsets/x1/diol_dt").exists()
     assert optimize_risk._fingerprint(inputs, 1, "diol")["subset_plan_sha256"] == inputs.subset_plan_sha256
     assert optimize_risk._fingerprint(inputs, 1, "diol")["objective_normalization_scale"] == 0.02
+
+    dt_metrics_path = tmp_path / "training/x1/diol_dt/seed20260920/diol_dt/metrics.json"
+    dt_metrics = json.loads(dt_metrics_path.read_text(encoding="utf-8"))
+    dt_metrics_path.write_text(json.dumps({**dt_metrics, "method": "diol"}), encoding="utf-8")
+    with pytest.raises(ValueError, match="diol_dt.*does not match its training data"):
+        optimize_risk.prepare_inputs(tmp_path)
+    dt_metrics_path.write_text(json.dumps(dt_metrics), encoding="utf-8")
 
     stale = tmp_path / "training/x1/diol/seed20260920/diol/metrics.json"
     metrics = json.loads(stale.read_text(encoding="utf-8"))
@@ -129,14 +155,21 @@ def test_prepare_inputs_binds_one_generated_run(tmp_path: Path) -> None:
 
     manifest["candidate_pool"] = 65536
     (tmp_path / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
-    with pytest.raises(ValueError, match="24576-triple/32768-candidate"):
+    with pytest.raises(ValueError, match="8192-triple/16384-candidate"):
         optimize_risk.prepare_inputs(tmp_path)
-    manifest["candidate_pool"] = 32768
-    manifest["splits"]["train"]["attempted_candidates"] = 32769
+    manifest["candidate_pool"] = 16384
+    manifest["splits"]["train"]["attempted_candidates"] = 16385
     (tmp_path / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
-    with pytest.raises(ValueError, match="24576-triple/32768-candidate"):
+    with pytest.raises(ValueError, match="8192-triple/16384-candidate"):
         optimize_risk.prepare_inputs(tmp_path)
-    manifest["splits"]["train"]["attempted_candidates"] = 24599
+    manifest["splits"]["train"]["attempted_candidates"] = 8195
+    (tmp_path / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+    manifest["splits"]["fno_train"]["sampling_kind"] = "selected_old_centers"
+    (tmp_path / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    with pytest.raises(ValueError, match="independent FNO pool"):
+        optimize_risk.prepare_inputs(tmp_path)
+    manifest["splits"]["fno_train"]["sampling_kind"] = "independent_scrambled_sobol"
     (tmp_path / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
 
     plan["scales"]["8"]["output_points"] = 24575
@@ -443,7 +476,7 @@ def test_global_freeze_detects_one_changed_search(tmp_path: Path,
                              "physical_design_variables": [0.0] * 38}],
             })
     frozen = optimize_risk._expected_freeze(tmp_path, inputs)
-    assert sum(len(groups) for groups in frozen["searches"].values()) == 8
+    assert sum(len(groups) for groups in frozen["searches"].values()) == 12
     optimize_risk._write_json_atomic(tmp_path / "frozen_searches.json", frozen)
     assert optimize_risk._load_frozen(tmp_path, inputs) == frozen
 
@@ -463,7 +496,7 @@ def test_verify_requires_complete_freeze_before_su2(tmp_path: Path,
     calls: list[object] = []
     monkeypatch.setattr(data_utility, "SU2EndpointRunner",
                         lambda *args, **kwargs: calls.append((args, kwargs)))
-    with pytest.raises(FileNotFoundError, match="freeze all eight"):
+    with pytest.raises(FileNotFoundError, match="freeze all twelve"):
         optimize_risk.verify(tmp_path, _dummy_inputs(tmp_path))
     assert calls == []
 
@@ -589,7 +622,7 @@ def test_cli_dry_run_does_not_load_models_or_write_outputs(tmp_path: Path,
     assert optimize_risk.main(["search", "--data-root", str(tmp_path),
                                "--output-root", str(output), "--dry-run"]) == 0
     summary = json.loads(capsys.readouterr().out)
-    assert summary["groups"] == 8
+    assert summary["groups"] == 12
     assert summary["run_manifest_sha256"] == "manifest"
     assert summary["starts_per_group"] == 8
     assert summary["objective"] == "mean(CD)+3*sample_std(CD)"

@@ -26,7 +26,8 @@ if __package__ in (None, ""):
 from .data_utility import (
     DEFAULT_CONFIG, GaussianFEMPrior, _exclusive_lock, atomic_write_json, atomic_write_npz,
     canonical_hash, file_sha256, inclusion_truth, load_config, load_npz,
-    make_solver, observation_matrix, ou_triple, sensor_coordinates, standard_normal, validate_config,
+    make_solver, observation_matrix, ou_triple, ou_neighbors, uses_neighbor_only_training,
+    sensor_coordinates, standard_normal, validate_config,
 )
 
 STAGES = ("centers", "train", "validation", "test", "inverse")
@@ -59,6 +60,8 @@ def counts(config):
 
 
 def generation_plan(config, stages=STAGES):
+    if uses_neighbor_only_training(config) and tuple(stages) != ("inverse",):
+        raise ValueError("Neighbor-only training requires --triples; non-triple generation is the legacy base-plus-two protocol")
     number = counts(config)
     if not stages or any(stage not in STAGES for stage in stages) or len(set(stages)) != len(stages):
         raise ValueError("Choose unique generation stages from " + ", ".join(STAGES))
@@ -104,10 +107,28 @@ def run_generation(config, output_dir, *, stages=STAGES, max_new_shards=None,
             or not isinstance(max_new_shards, int) or max_new_shards < 0):
         raise ValueError("max_new_shards must be a nonnegative integer")
     root = Path(output_dir)
-    if root.exists() and not (root / "protocol.json").exists():
-        if any(path.name != ".generation.lock" for path in root.iterdir()):
-            raise ValueError("Nonempty output directory has no NRD protocol; refusing legacy or foreign data")
+    if (root.exists() and not (root / "protocol.json").exists()
+            and not (tuple(stages) == ("inverse",) and (root / "triples_protocol.json").exists())
+            and any(path.name != ".generation.lock" for path in root.iterdir())):
+        raise ValueError("Nonempty output directory has no NRD protocol; refusing legacy or foreign data")
     with _exclusive_lock(root):
+        # Adding inverse observations is the sole permitted legacy operation
+        # inside a complete triple cohort. Authenticate its exact scientific
+        # config and every committed shard before constructing a solver.
+        inverse_cohort = tuple(stages) == ("inverse",) and (root / "triples_protocol.json").exists()
+        triple_source = None
+        if inverse_cohort:
+            cohort = authenticate_completed_triples(root, config=config)
+            triple_source = {"protocol_hash": cohort["protocol_hash"],
+                             "manifest_sha256": file_sha256(root / "triples_manifest.json")}
+        if not (root / "protocol.json").exists():
+            if inverse_cohort:
+                reserved = ("config.input.json", "manifest.json", "inverse.npz", "inverse.json",
+                            "solver_attempts.jsonl", "errors.jsonl")
+                if any((root / name).exists() for name in reserved):
+                    raise ValueError("Unowned inverse artifacts exist without an inverse generation protocol")
+            elif any(path.name != ".generation.lock" for path in root.iterdir()):
+                raise ValueError("Nonempty output directory has no NRD protocol; refusing legacy or foreign data")
         solver = solver_factory(config)
         source_dir = Path(__file__).parent
         protocol = {"schema_version": 1, "config": config, "streams": STREAMS,
@@ -116,6 +137,11 @@ def run_generation(config, output_dir, *, stages=STAGES, max_new_shards=None,
                                  "scipy": scipy.__version__},
                     "code_sha256": {name: file_sha256(source_dir / name) for name in
                                     ("generate_data.py", "data_utility.py", "fem_solver.py")}}
+        if triple_source is not None:
+            protocol["inverse_triple_source"] = triple_source
+        inverse_only = tuple(stages) == ("inverse",) and (inverse_cohort or uses_neighbor_only_training(config))
+        if inverse_only:
+            protocol["generation_scope"] = "inverse_observations_only"
         protocol_hash = canonical_hash(protocol)
         protocol_path = root / "protocol.json"
         if protocol_path.exists():
@@ -126,7 +152,7 @@ def run_generation(config, output_dir, *, stages=STAGES, max_new_shards=None,
             if config_path.exists() and _read_json(config_path) != config:
                 raise ValueError("Saved input configuration disagrees with protocol")
         else:
-            if any(path.name != ".generation.lock" for path in root.iterdir()):
+            if not inverse_cohort and any(path.name != ".generation.lock" for path in root.iterdir()):
                 raise ValueError("Nonempty output directory has no NRD protocol")
             atomic_write_json(protocol_path, {"protocol_hash": protocol_hash, "protocol": protocol})
         # A crash after protocol creation but before this write is recoverable.
@@ -134,6 +160,10 @@ def run_generation(config, output_dir, *, stages=STAGES, max_new_shards=None,
             atomic_write_json(root / "config.input.json", config)
         prior = GaussianFEMPrior(solver, config)
         n_samples, shard_size = counts(config), config["data"]["shard_size"]
+        if inverse_only:
+            # Triple train/validation paths overlap legacy shard names; their
+            # commits belong exclusively to triples_manifest.json.
+            n_samples = {stage: int(stage == "inverse") for stage in STAGES}
         seed, ou_time = config["seed"], config["data"]["ou_time"]
         new_shards = new_solves = 0
         center_cache = {}
@@ -271,6 +301,29 @@ _TRIPLE_QUALITY_POLICY = "require_all_three_converged_residual_and_finite"
 _TRIPLE_WORKER = None
 
 
+def triple_streams(config):
+    streams = copy.deepcopy(_TRIPLE_STREAMS)
+    if uses_neighbor_only_training(config):
+        streams["train"].append(13)
+    return streams
+
+
+def triple_member_order(config, split):
+    if split == "test":
+        return ["center", "minus", "plus"]
+    if split == "train" and uses_neighbor_only_training(config):
+        return ["OU_neighbor_1", "OU_neighbor_2", "OU_neighbor_3"]
+    return ["center", "OU_neighbor_1", "OU_neighbor_2"]
+
+
+def triple_sampling_kind(config, split):
+    if split == "test":
+        return "centered_symmetric"
+    if split == "train" and uses_neighbor_only_training(config):
+        return "stationary_OU_three_neighbors_without_base"
+    return "stationary_OU_two_neighbors"
+
+
 def _triple_integer(value, name, minimum=0):
     if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
         raise ValueError(f"{name} must be an integer >= {minimum}")
@@ -301,11 +354,15 @@ def plan_triples(config):
         splits[split] = {"triples": count, "time": float(t),
                          "shards": (count + shard_size - 1) // shard_size,
                          "minimum_forward_solves": 3 * count}
+        if uses_neighbor_only_training(config):
+            splits[split].update(member_order=triple_member_order(config, split),
+                                 sampling_kind=triple_sampling_kind(config, split),
+                                 base_has_label=split != "train")
     return {"mode": "plan", "splits": splits, "shard_size": shard_size,
             "total_triples": sum(s["triples"] for s in splits.values()),
             "minimum_forward_solves": sum(s["minimum_forward_solves"] for s in splits.values()),
             "nodes_per_axis": config["pde"]["cells_per_axis"] + 1,
-            "streams": copy.deepcopy(_TRIPLE_STREAMS), "output_dir": config["output_dir"],
+            "streams": triple_streams(config), "output_dir": config["output_dir"],
             "quality_policy": _TRIPLE_QUALITY_POLICY,
             "max_attempts_per_slot": data["max_attempts_per_slot"]}
 
@@ -414,15 +471,20 @@ def _triple_initialize_worker(config, root, protocol_hash):
                "solver": solver, "prior": GaussianFEMPrior(solver, config), "load_norm": load_norm}
 
 
-def _triple_sample_candidate(prior, config, split, candidate_id):
+def _triple_sample_candidate(prior, config, split, candidate_id, *, with_base=False):
     data = config["data"]["triple_dataset"]
     t = float(data[f"{split}_time"])
+    if split == "train" and uses_neighbor_only_training(config):
+        fields, innovations, base = ou_neighbors(prior, config["seed"], triple_streams(config)[split], candidate_id, t)
+        return (fields, innovations, base) if with_base else (fields, innovations)
     if split != "test":
-        return ou_triple(prior, config["seed"], _TRIPLE_STREAMS[split], candidate_id, t)
+        fields, innovations = ou_triple(prior, config["seed"], _TRIPLE_STREAMS[split], candidate_id, t)
+        return (fields, innovations, fields[0]) if with_base else (fields, innovations)
     center = prior.sample(config["seed"], _TRIPLE_STREAMS[split][0], candidate_id)
     direction = prior.sample(config["seed"], _TRIPLE_STREAMS[split][1], candidate_id)
     beta = np.sqrt(-np.expm1(-2 * t))
-    return np.stack((center, center - beta * direction / 2, center + beta * direction / 2)), direction[None]
+    fields = np.stack((center, center - beta * direction / 2, center + beta * direction / 2))
+    return (fields, direction[None], center) if with_base else (fields, direction[None])
 
 
 def _triple_generate_shard(task):
@@ -439,6 +501,7 @@ def _triple_generate_shard(task):
     count = config["data"]["triple_dataset"][f"{split}_triples"]
     max_attempts = config["data"]["triple_dataset"]["max_attempts_per_slot"]
     fields, states, innovations, candidate_ids, qualities = [], [], [], [], []
+    bases = []
     run_id = uuid.uuid4().hex
     started = time.perf_counter()
     # A leading newline protects subsequent entries after an incomplete crash
@@ -457,7 +520,7 @@ def _triple_generate_shard(task):
                     continue
                 candidate_id = slot + retry * count
                 key = {"id": slot, "retry": retry, "candidate_id": candidate_id}
-                candidate, noise = _triple_sample_candidate(prior, config, split, candidate_id)
+                candidate, noise, base = _triple_sample_candidate(prior, config, split, candidate_id, with_base=True)
                 candidate_states, candidate_quality = [], []
                 for point in range(3):
                     evaluation_id = f"{run_id}:{slot}:{retry}:{point}"
@@ -486,6 +549,7 @@ def _triple_generate_shard(task):
                     candidate_quality.append(quality)
                 else:
                     fields.append(candidate)
+                    bases.append(base)
                     states.append(np.stack(candidate_states))
                     innovations.append(noise)
                     candidate_ids.append(candidate_id)
@@ -501,14 +565,16 @@ def _triple_generate_shard(task):
               "innovations": np.asarray(innovations, dtype=np.float64),
               "ids": np.arange(start, stop, dtype=np.int64),
               "candidate_ids": np.asarray(candidate_ids, dtype=np.int64)}
+    if split == "train" and uses_neighbor_only_training(config):
+        arrays["base_log_diffusivity"] = np.asarray(bases, dtype=np.float64)
     atomic_write_npz(data_path, **arrays)
     t = float(config["data"]["triple_dataset"][f"{split}_time"])
     record = {"protocol_hash": protocol_hash, "split": split, "start": start, "stop": stop,
               "file": data_path.relative_to(root).as_posix(), "sha256": file_sha256(data_path),
-              "sampling_kind": "centered_symmetric" if split == "test" else "stationary_OU_two_neighbors",
+              "sampling_kind": triple_sampling_kind(config, split),
               "time": t, "beta": float(np.sqrt(-np.expm1(-2*t))), "rho": float(np.exp(-t)),
               "rho_applied": split != "test",
-              "member_order": ["center", "minus", "plus"] if split == "test" else ["center", "OU_neighbor_1", "OU_neighbor_2"],
+              "member_order": triple_member_order(config, split),
               "arrays": {key: {"shape": list(value.shape), "dtype": str(value.dtype)} for key, value in arrays.items()},
               "attempts_file": ledger_path.relative_to(root).as_posix(),
               "attempts_sha256": file_sha256(ledger_path),
@@ -559,6 +625,15 @@ def _triple_protocol(config):
                 "test_formula": "[a, a-beta*z/2, a+beta*z/2]; no OU drift of the center",
                 "beta": "sqrt(-expm1(-2*t))", "array_order": "C, axes [sample,point,x,y]",
                 "quality_gate": "all three finite states with exact zero boundary, converged=True, 0<=absolute_residual<=max(atol,rtol*norm(load[interior]))"}
+    if uses_neighbor_only_training(config):
+        protocol.pop("train_validation_order")
+        protocol.pop("train_validation_formula")
+        protocol.update(schema_version=2, training_construction=config["data"]["triple_dataset"]["training_construction"],
+            split_member_order={split: triple_member_order(config, split) for split in _TRIPLE_SPLITS},
+            train_formula="[exp(-t)*base+beta*z1, exp(-t)*base+beta*z2, exp(-t)*base+beta*z3]",
+            validation_formula="[a, exp(-t)*a+beta*z1, exp(-t)*a+beta*z2]",
+            training_base="base_log_diffusivity metadata only; no state label or PDE solve",
+            fno_selection="first endpoint of first 3N accepted independent groups; shared with DIOL first N groups")
     return protocol
 
 
@@ -698,6 +773,8 @@ def run_triples(config, output_dir, *, workers=1, max_new_shards=None):
             atomic_write_json(config_path, config)
         expected_commits = {_triple_paths(root, *task)[1] for task in tasks}
         for split in _TRIPLE_SPLITS:
+            # Pre-create shared split parents before any Windows worker races.
+            (root / split).mkdir(parents=True, exist_ok=True)
             for path in (root / split).glob("*.json"):
                 if path not in expected_commits:
                     raise ValueError(f"Unexpected shard commit: {path}")
@@ -787,8 +864,8 @@ def main(argv=None):
     mode.add_argument("--triples", action="store_true", help="Generate quality-controlled training/validation/centered-test triples")
     mode.add_argument("--subsets", action="store_true", help="Materialize nested equal-label training subsets from saved triples; zero PDE solves")
     mode.add_argument("--verify", action="store_true", help="Independently verify saved triples and write an audit report; zero PDE solves")
-    parser.add_argument("--data-dir", type=Path, help="Source triple dataset for --subsets or --verify (default: data/NRD/data)")
-    parser.add_argument("--output", type=Path, help="Report path for --verify (default: data/NRD/checks/triples_verification.json)")
+    parser.add_argument("--data-dir", type=Path, help="Source triple dataset for --subsets or --verify (default: data/NRD/data/m3_t2p5e-3)")
+    parser.add_argument("--output", type=Path, help="Report path for --verify (default: data/NRD/checks/m3_t2p5e-3/triples_verification.json)")
     parser.add_argument("--scales", nargs="+", type=float, help="Scales for --subsets (default: 0.25 0.5 1 2)")
     parser.add_argument("--workers", type=int, help="Parallel shard workers for --triples (default: 4)")
     action = parser.add_mutually_exclusive_group()
@@ -822,7 +899,7 @@ def main(argv=None):
                 or args.workers is not None or args.max_new_shards is not None):
             parser.error("--subsets uses saved source configuration; --config/--smoke/--stages/--workers/--max-new-shards do not apply")
         from .data_utility import build_subsets, plan_subsets
-        data_dir = args.data_dir or Path(__file__).resolve().parents[2] / "data/NRD/data"
+        data_dir = args.data_dir or Path(__file__).resolve().parents[2] / "data/NRD/data/m3_t2p5e-3"
         scales = args.scales if args.scales is not None else (0.25, 0.5, 1, 2)
         operation = build_subsets if args.generate else plan_subsets
         result = operation(data_dir, args.output_dir, scales=scales)

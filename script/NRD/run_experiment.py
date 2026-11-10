@@ -21,7 +21,7 @@ from .data_utility import (SUPPORTED_SCALES, _exclusive_lock, atomic_write_json,
                            canonical_hash, file_sha256, normalize_scales, read_json)
 
 ROOT = Path(__file__).resolve().parents[2]
-DEFAULT_DATA = ROOT / "data/NRD/data"
+DEFAULT_DATA = ROOT / "data/NRD/data/m3_t2p5e-3"
 DEFAULT_CONFIG = Path(__file__).with_name("configs") / "training_nrd_subsets.json"
 SCALES = (.25, .5, 1, 2)
 LEGACY_FULL_SCALES = (1, 2, 4, 8)
@@ -42,14 +42,21 @@ def cohort_paths(data_dir, scales):
     return {"experiment": root / f"experiment{suffix}",
             "evaluation": root / f"ensemble_metrics{suffix}.json",
             "optimization": root / f"optimization_map{suffix}_8starts",
-            "figures": root.parent / "figures" if not suffix else root.parent / "figures" / cohort}
+            "member_predictions": root / f"member_predictions_at_ensemble_map{suffix}",
+            "figures": _figure_root(root) if not suffix else _figure_root(root) / cohort}
+
+
+def _figure_root(data_dir):
+    root = Path(data_dir).resolve()
+    # Retain explicit historical paths while isolating the new cohort's plots.
+    return root / "figures" if root.name == "m3_t2p5e-3" else root.parent / "figures"
 
 
 def comparison_paths(data_dir, scales, compare_with_scales):
     combined = selected_scales((*scales, *compare_with_scales))
     paths = cohort_paths(data_dir, combined)
     return {"comparison_evaluation": paths["evaluation"],
-            "comparison_figures": Path(data_dir).resolve().parent / "figures" /
+            "comparison_figures": _figure_root(data_dir) /
                                    "_vs_".join(f"x{s}" for s in combined)}
 
 
@@ -60,6 +67,8 @@ def stage_commands(data_dir, config, device, map_device, scales=SCALES, compare_
     paths = cohort_paths(root, scales)
     map_settings = read_json(config)["map"]
     training, optimization = root / "training", paths["optimization"]
+    reference = root / "optimize_risk_newton_cg_8starts"
+    predictions = paths["member_predictions"]
     figures = paths["figures"]
     python = [sys.executable, "-u", "-m"]
     subsets = Path(subsets_dir).resolve() if subsets_dir is not None else root / "subsets"
@@ -80,12 +89,16 @@ def stage_commands(data_dir, config, device, map_device, scales=SCALES, compare_
             "--training-dir", str(training), "--output-root", str(optimization), "--device", map_device,
             "--maxiter", str(map_settings["maxiter"]), "--gtol", str(map_settings["gtol"])] + scale_arguments),
         ("true_PDE_verification", python + ["script.NRD.optimize_risk", "verify", "--output-root", str(optimization)]),
+        ("member_predictions", python + ["script.NRD.optimize_risk", "predict-members",
+            "--results-dirs", str(optimization), "--output-root", str(predictions), "--device", device]),
         ("comparison_figures", python + ["script.NRD.plot_results", "--comparison", "--data-dir", str(root),
             "--output-dir", str(figures), "--surrogate-results-dir", str(optimization),
+            "--results-dir", str(reference),
             "--ensemble-metrics", str(paths["evaluation"])] + scale_arguments),
         ("inversion_figure", python + ["script.NRD.plot_results", "--inversion", "--scale", str(max(scales)),
-            "--results-dir", str(root / "optimize_risk_newton_cg_8starts"), "--output-dir", str(figures),
-            "--surrogate-results-dir", str(optimization)]),
+            "--results-dir", str(reference), "--output-dir", str(figures),
+            "--member-predictions-dir", str(predictions),
+            "--surrogate-results-dir", str(optimization)] + scale_arguments),
     ]
     if compare_with_scales:
         compared = selected_scales(compare_with_scales)
@@ -100,6 +113,7 @@ def stage_commands(data_dir, config, device, map_device, scales=SCALES, compare_
             ("comparison_with_completed_scales", python + ["script.NRD.plot_results", "--comparison",
                 "--data-dir", str(root), "--output-dir", str(paths["comparison_figures"]),
                 "--ensemble-metrics", str(paths["comparison_evaluation"]),
+                "--results-dir", str(reference),
                 "--surrogate-results-dir", str(optimization)] +
                 [argument for scale in compared for argument in
                  ("--additional-surrogate-results-dir", str(cohort_paths(root, [scale])["optimization"]))]

@@ -6,8 +6,10 @@ The default plots read those records offline and never run a model or SU2.
 airfoils and runs SU2 in a separate cache to obtain genuine volume pressure.
 ``--test_error`` summarizes five individual networks' locked-test errors;
 it reads only saved Cp, CD, and Cp-JVP metrics without model inference.
-``--optimization`` shows the frozen x8 FNO/DIOL-FNO and small-box direct-SU2
-designs, obtaining their genuine volume pressure in a separate SU2 cache.
+``--optimization`` compares the direct-SU2 small-box best with x8 DIOL-DT,
+with genuine cached SU2 volume pressure in 2x2 panels.
+``--optimization-data`` finds the lowest true feasible drag among all FNO
+and DIOL-DT training labels, using saved SU2 results without new solves.
 """
 
 from __future__ import annotations
@@ -21,6 +23,7 @@ import math
 from pathlib import Path
 import tempfile
 from typing import Any
+from matplotlib.text import Text
 
 # Keep Matplotlib's font cache in a writable location on managed compute
 # nodes.  Honor MPLCONFIGDIR when a caller has configured one explicitly.
@@ -39,21 +42,23 @@ import numpy as np
 from .data_utility import SU2EndpointRunner
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
-RUN_ROOT = PROJECT_ROOT / "data" / "NACA" / "data"
+RUN_ROOT = PROJECT_ROOT / "data" / "NACA" / "data" / "m3_t2p5e-3"
 DEFAULT_EVALUATION = RUN_ROOT / "ensemble_metrics.json"
 DEFAULT_OPTIMIZATION_ROOT = RUN_ROOT / "optimization_risk_8starts_3sigma"
+DEFAULT_SELECTION_ROOT = RUN_ROOT / "selection_all_candidates_su2"
 DEFAULT_REFERENCE_ROOT = RUN_ROOT / "reference_su2_8starts"
-DEFAULT_OUTPUT = RUN_ROOT.parent / "figures"
+DEFAULT_OUTPUT = RUN_ROOT / "figures"
 DEFAULT_TEST = RUN_ROOT / "test.npz"
 DEFAULT_SU2_CONFIG = RUN_ROOT / "config.input.json"
 DEFAULT_TRAINING_ROOT = RUN_ROOT / "training"
 VISUALIZATION_SEED = 20261009
 SCALES = (1, 2, 4, 8)
-METHODS = ("diol", "output")
+METHODS = ("diol", "diol_dt", "output")
 SEEDS = tuple(range(20260920, 20260925))
 STYLE = {
-    "diol": {"label": "DIOL", "color": "#1765a5", "marker": "o"},
-    "output": {"label": "Output-only", "color": "#d27c1e", "marker": "s"},
+    "diol": {"label": "DIOL-chord", "color": "#1f77b4", "marker": "o"},
+    "diol_dt": {"label": "DIOL-DT", "color": "#9467bd", "marker": "^"},
+    "output": {"label": "FNO", "color": "#d62728", "marker": "s"},
 }
 ACCURACY_COLUMNS = (
     "scale", "training", "labels", "cp_l1_percent", "cp_l2_percent",
@@ -190,10 +195,10 @@ def _test_error_rows(
 def _plot_test_error(rows: list[dict[str, Any]], output: Path) -> None:
     """Log-log panels for Cp L1/CD and JVP L1, with member-error SD bars."""
     indexed = {(int(row["scale"]), row["training"], row["metric"]): row for row in rows}
-    figure, axes = plt.subplots(1, 2, figsize=(16, 5.5), constrained_layout=True)
+    figure, axes = plt.subplots(1, 2, figsize=(9, 3.5), constrained_layout=True)
     try:
         for arm, model_label, color in (("output", "FNO", "#d62728"),
-                                         ("diol", "DIOL-FNO", "#1f77b4")):
+                                         ("diol_dt", "DIOL-FNO", "#1f77b4")):
             for name, metric_label, linestyle in (("cp_l1", "Cp", "-"),
                                                    ("cd", "Cd", "--"),
                                                    ("jvp_l1", None, "-")):
@@ -228,9 +233,9 @@ def _plot_test_error(rows: list[dict[str, Any]], output: Path) -> None:
                             [f"{3072 * scale:,}" for scale in SCALES])
             axis.grid(alpha=0.25)
             axis.margins(y=0.12)
-        axes[0].legend(frameon=False, fontsize=10, ncol=2,
+        axes[0].legend(frameon=True, ncol=2,
                        loc="upper right")
-        axes[1].legend(frameon=False, fontsize=10, ncol=2,
+        axes[1].legend(frameon=True, ncol=2,
                        loc="upper right")
         figure.savefig(output, dpi=250, facecolor="white", bbox_inches="tight")
     finally:
@@ -392,51 +397,41 @@ def _write_csv(path: Path, columns: tuple[str, ...], rows: list[dict[str, Any]])
         writer.writerows(rows)
 
 
-def _optimization_metrics_rows(
-    optimization_root: Path, authenticated_rows: list[dict[str, Any]],
-) -> list[dict[str, Any]]:
-    """Export frozen selected-ensemble predictions beside valid post-hoc SU2 data."""
-    by_group = _lookup(authenticated_rows)
+def _optimization_metrics_rows(report: dict[str, Any]) -> list[dict[str, Any]]:
+    """Export predictions and SU2 values at the true-feasible selected endpoint."""
     rows = []
     for scale in SCALES:
-        for arm in ("output", "diol"):
-            verified = by_group[(scale, arm)]
-            selected_index = verified["selected_start_index"]
-            surrogate = None
-            if selected_index is not None:
-                search = _read_json(optimization_root / f"x{scale}" / arm / "search.json")
-                selected = search["records"][selected_index]
-                if selected["start_index"] != selected_index:
-                    raise ValueError(f"Selected record index differs: x{scale} {arm}")
-                surrogate = selected["surrogate"]
+        for arm in ("output", "diol", "diol_dt"):
+            group = report["groups"][str(scale)][arm]
+            selected = group["selected_candidate"]
+            surrogate = {} if selected is None else selected["surrogate"]
+            su2 = {} if selected is None else selected["su2"]
+            if selected is not None:
                 values = [float(surrogate[key]) for key in (
                     "mean_drag", "std_drag", "mean_lift", "std_lift",
                     "mean_moment_z", "std_moment_z",
                 )]
                 if (not all(math.isfinite(value) for value in values)
-                        or any(value < 0 for value in (values[1], values[3], values[5]))
-                        or not math.isclose(values[0], verified["surrogate_mean_drag"])
-                        or not math.isclose(values[1], verified["surrogate_std_drag"])):
+                        or any(value < 0 for value in values[1::2])):
                     raise ValueError(f"Invalid selected ensemble prediction: x{scale} {arm}")
-            valid_su2 = (verified["verification_status"] == "verified"
-                         and verified["su2_quality_pass"] is True)
             rows.append({
                 "scale": scale, "training": arm,
-                "selected_start_index": selected_index,
-                "verification_status": verified["verification_status"],
-                "predicted_cd": None if surrogate is None else surrogate["mean_drag"],
-                "predicted_cd_sample_std": None if surrogate is None else surrogate["std_drag"],
-                "predicted_cl": None if surrogate is None else surrogate["mean_lift"],
-                "predicted_cl_sample_std": None if surrogate is None else surrogate["std_lift"],
-                "predicted_cmz": None if surrogate is None else surrogate["mean_moment_z"],
-                "predicted_cmz_sample_std": None if surrogate is None else surrogate["std_moment_z"],
-                "su2_cd": verified["su2_drag"] if valid_su2 else None,
-                "su2_cl": verified["su2_lift"] if valid_su2 else None,
-                "su2_cmz": verified["su2_moment_z"] if valid_su2 else None,
-                "su2_maximum_thickness": verified["su2_maximum_thickness"] if valid_su2 else None,
-                "su2_quality_pass": verified["su2_quality_pass"],
-                "su2_feasible": verified["su2_feasible"] if valid_su2 else None,
-                "su2_strict_feasible": verified["su2_strict_feasible"] if valid_su2 else None,
+                "selected_start_index": group["selected_start_index"],
+                "verification_status": ("no_feasible_candidate" if selected is None
+                                        else selected["verification_status"]),
+                "predicted_cd": surrogate.get("mean_drag"),
+                "predicted_cd_sample_std": surrogate.get("std_drag"),
+                "predicted_cl": surrogate.get("mean_lift"),
+                "predicted_cl_sample_std": surrogate.get("std_lift"),
+                "predicted_cmz": surrogate.get("mean_moment_z"),
+                "predicted_cmz_sample_std": surrogate.get("std_moment_z"),
+                "su2_cd": su2.get("drag"), "su2_cl": su2.get("lift"),
+                "su2_cmz": su2.get("moment_z"),
+                "su2_maximum_thickness": su2.get("maximum_thickness"),
+                "su2_quality_pass": su2.get("quality_pass"),
+                "su2_feasible": su2.get("feasible"),
+                "su2_strict_feasible": (None if selected is None
+                                        else all(v >= 0 for v in su2["margins"].values())),
             })
     return rows
 
@@ -447,7 +442,7 @@ def _lookup(rows: list[dict[str, Any]]) -> dict[tuple[int, str], dict[str, Any]]
 
 def _line_panel(axis: Any, rows: dict[tuple[int, str], dict[str, Any]],
                 metric: str, title: str) -> None:
-    """Show both training arms over the four matched SU2-label budgets."""
+    """Show all three arms over the four matched SU2-label budgets."""
     for arm in METHODS:
         style = STYLE[arm]
         values = [rows[(scale, arm)][metric] for scale in SCALES]
@@ -478,14 +473,15 @@ def _plot_accuracy_single(rows: dict[tuple[int, str], dict[str, Any]],
     plt.close(figure)
 
 
-def _plot_risk(rows: dict[tuple[int, str], dict[str, Any]], output: Path) -> None:
-    """Plot only values observed for each frozen risk-selected candidate."""
+def _plot_risk(rows: dict[tuple[int, str], dict[str, Any]], output: Path,
+               *, true_selection: bool = False) -> None:
+    """Plot SU2 values and surrogate predictions at the same selected design."""
     risk_multiplier = float(rows[(SCALES[0], METHODS[0])].get("risk_multiplier", 2.0))
     figure, axes = plt.subplots(1, 2, figsize=(11.4, 4.5), constrained_layout=True)
     centers = np.arange(len(SCALES), dtype=float)
-    bar_width = 0.34
+    bar_width = 0.24
     su2_count = surrogate_count = 0
-    for arm, offset in (("diol", -bar_width / 2), ("output", bar_width / 2)):
+    for arm, offset in (("diol", -bar_width), ("diol_dt", 0), ("output", bar_width)):
         style = STYLE[arm]
         selected = [rows[(scale, arm)] for scale in SCALES]
         positions = centers + offset
@@ -521,9 +517,11 @@ def _plot_risk(rows: dict[tuple[int, str], dict[str, Any]], output: Path) -> Non
                 capsize=4, markersize=6, label=style["label"],
             )
 
-    axes[0].set_title("SU2 drag of risk-selected designs")
+    axes[0].set_title("SU2 drag of true-feasible selections" if true_selection
+                      else "SU2 drag of risk-selected designs")
     axes[0].set_ylabel(r"$10^3 C_D$")
-    axes[0].text(0.02, 0.98, "Hatch = strictly SU2 infeasible; missing = not verified",
+    missing = "no feasible candidate" if true_selection else "not verified"
+    axes[0].text(0.02, 0.98, f"Hatch = strictly SU2 infeasible; missing = {missing}",
                  transform=axes[0].transAxes,
                  va="top", ha="left", fontsize=9)
     if not su2_count:
@@ -755,19 +753,26 @@ def visualization_sample(
             axis.plot(x, geometry[0], color="black", linewidth=0.8, zorder=4)
             axis.plot(x, geometry[1], color="black", linewidth=0.8, zorder=4)
             axis.set(title=f"({chr(99 + order)}) Pressure: {sample['label']}",
-                     xlabel="$x/c$", ylabel="$y/c$", xlim=x_limits, ylim=y_limits)
+                     xlabel="$x$", ylabel="$y$", xlim=x_limits, ylim=y_limits)
             axis.set_aspect("equal", adjustable="box")
-        axes[0, 0].set(title="(a) Two airfoils", xlabel="$x/c$", ylabel="$y/c$",
+        axes[0, 0].set(title="(a) Two airfoils", xlabel="$x$", ylabel="$y$",
                        xlim=(-0.05, 1.05), ylim=(-0.25, 0.25))
         axes[0, 0].set_aspect("equal", adjustable="box")
-        axes[0, 0].legend(frameon=False, loc="upper right")
-        axes[0, 1].set(title="(b) Surface $C_p$", xlabel="$x/c$", ylabel="$C_p$")
+        axes[0, 0].legend(frameon=True, loc="upper right", fontsize=18, ncol=2)
+        axes[0, 1].set(title="(b) Surface $C_p$", xlabel="$x$", ylabel="$C_p$")
         axes[0, 1].set_box_aspect(0.5)
         axes[0, 1].invert_yaxis()
-        axes[0, 1].legend(title="Solid: upper; dashed: lower", frameon=False,
-                          loc="lower right", fontsize=9, title_fontsize=8)
-        figure.colorbar(pressure_artist, ax=axes[1, :], label=None,
+        axes[0, 1].legend(title="Solid: upper;   dashed: lower", frameon=True,
+                          loc="lower right", fontsize=18, title_fontsize=18, ncol=2)
+        cbar = figure.colorbar(pressure_artist, ax=axes[1, :], label=None,
                         fraction=0.035, pad=0.02)
+
+        for ax in [*axes.flat, cbar.ax]:
+            ax.tick_params(axis="both", which="both", labelsize=15)
+        figure.canvas.draw()
+        for text in figure.findobj(match=Text):
+            text.set_fontsize(15)
+
         figure.savefig(outputs["png"], dpi=250)
         figure.savefig(outputs["svg"])
     finally:
@@ -836,61 +841,242 @@ def _optimization_saved_case(
     }
 
 
-def _optimization_cases(
-    evaluation_path: Path, optimization_root: Path, reference_root: Path,
-) -> tuple[list[dict[str, Any]], dict[str, Any], dict[str, str], list[dict[str, Any]]]:
-    """Authenticate the x8 risk choices and the saved small-box SU2 choice."""
-    risk_rows = _risk_rows(optimization_root, evaluation_path)
-    cases = []
-    for arm, label in (("output", "FNO"), ("diol", "DIOL-FNO")):
-        record_path = optimization_root / "x8" / arm / "verification.json"
-        verification = _read_json(record_path)
-        selected = verification["selected_by_fno"]
-        result = verification["result"]
-        if (selected is None or result["verification_status"] != "verified"
-                or result["start_index"] != selected["start_index"]):
-            raise ValueError(f"x8 {label} lacks its frozen, verified design")
-        cases.append(_optimization_saved_case(
-            label, selected["physical_design_variables"], result["su2"],
-            optimization_root, result["raw_path"], record_path,
-            selected["start_index"],
-        ))
-        cases[-1]["assets_sha256"] = verification["verification_assets_sha256"]
+def load_report(selection_root: Path) -> dict[str, Any]:
+    """Read and authenticate all 96 SU2 endpoints and their feasible winners."""
+    from . import optimize_risk as core
+    from .verify_all_candidates import _child, _digest, _su2_values, select_candidate
 
+    root = Path(selection_root).resolve()
+    report = core._read_json(root / "selection_report.json")
+    if (report.get("status") != "complete" or report.get("candidate_count") != 96
+            or report.get("group_count") != 12
+            or report.get("plan_sha256") != core._sha256(root / "plan.json")):
+        raise ValueError("Plotting requires a complete authenticated 96-endpoint report")
+    for scale in core.SCALES:
+        for arm in core.ARMS:
+            group = report["groups"][str(scale)][arm]
+            if group["sample_size"] != 3072 * scale or len(group["candidates"]) != 8:
+                raise ValueError("Report sample sizes or endpoint counts differ")
+            if len(group["candidate_files"]) != 8:
+                raise ValueError("Report lacks candidate file hashes")
+            for row, binding in zip(group["candidates"], group["candidate_files"], strict=True):
+                path = _child(root, binding["file"])
+                if core._sha256(path) != binding["sha256"] or core._read_json(path) != row:
+                    raise ValueError("Report candidate differs from its committed result")
+                content = {key: value for key, value in row.items() if key != "result_sha256"}
+                if row.get("result_sha256") != _digest(content):
+                    raise ValueError("Candidate result SHA changed")
+                if row["verification_status"] == "verified":
+                    if row["su2"] != _su2_values(row["su2"], row["su2"]["maximum_thickness"]):
+                        raise ValueError("Candidate feasibility differs from true coefficient margins")
+            selected = select_candidate(group["candidates"])
+            if (group["selected_candidate"] != selected
+                    or group["selected_start_index"] != (None if selected is None else selected["start_index"])
+                    or group["selection_status"] != ("no_feasible_candidate" if selected is None else "selected")):
+                raise ValueError("Report selection is not the true minimum feasible drag")
+    return report
+
+
+def _optimization_cases(
+    evaluation_path: Path, optimization_root: Path, selection_root: Path,
+    config_path: Path, test_path: Path,
+) -> tuple[list[dict[str, Any]], dict[str, Any], dict[str, str], dict[str, Any]]:
+    """Authenticate all true-SU2 selections and bind their x8 surface evidence."""
+    report = load_report(selection_root)
+    plan_path = selection_root / "plan.json"
+    plan = _read_json(plan_path)
+    plan_hash = _sha256(plan_path)
+    freeze_path = optimization_root / "frozen_searches.json"
+    frozen = _read_json(freeze_path)
+    manifest_path = config_path.parent / "manifest.json"
+    manifest = _read_json(manifest_path)
+    if (manifest.get("training_layout") != "three_neighbors_without_base"
+            or manifest.get("base_forward_solves") != 0):
+        raise ValueError("Optimization plotting requires the no-base training experiment")
+    if (plan["global_freeze_sha256"] != _sha256(freeze_path)
+            or plan["searches"] != frozen["searches"]
+            or plan["manifest_sha256"] != _sha256(manifest_path)
+            or frozen["run_manifest_sha256"] != plan["manifest_sha256"]
+            or frozen["strategy"] != "mean_std" or frozen["risk_multiplier"] != 3
+            or plan["physical_bound"] != .0025
+            or plan["physical_margin_tolerance"] != 1e-4):
+        raise ValueError("Selection plan differs from the frozen no-base small-box searches")
+    evaluation = _read_json(evaluation_path)
+    config_hash, test_hash = _sha256(config_path), _sha256(test_path)
+    if (evaluation["test_sha256"] != test_hash
+            or manifest["splits"]["test"]["sha256"] != test_hash):
+        raise ValueError("Optimization evaluation and baseline use different test archives")
+    cases = []
+    for scale in SCALES:
+        for arm in ("output", "diol", "diol_dt"):
+            group = report["groups"][str(scale)][arm]
+            binding = frozen["searches"][str(scale)][arm]
+            search_path = optimization_root / f"x{scale}" / arm / "search.json"
+            search_hash = _sha256(search_path)
+            if (search_hash != binding["search_sha256"]
+                    or group["source_search_sha256"] != search_hash):
+                raise ValueError(f"Selected group differs from frozen search: x{scale} {arm}")
+            search = _read_json(search_path)
+            fingerprint = search["fingerprint"]
+            evaluated = evaluation["groups"][str(scale)][arm]
+            if (fingerprint["config_sha256"] != config_hash
+                    or fingerprint["heldout_sha256"]["test"] != test_hash
+                    or fingerprint["run_manifest_sha256"] != plan["manifest_sha256"]
+                    or fingerprint["checkpoint_sha256"] != evaluated["member_checkpoint_sha256"]
+                    or evaluated["test_sha256"] != test_hash
+                    or fingerprint["physical_bounds"] != [-.0025, .0025]
+                    or fingerprint["risk_multiplier"] != 3
+                    or search["su2_calls_during_search"] != 0
+                    or len(search["records"]) != 8):
+                raise ValueError(f"Selected group belongs to different experiment inputs: x{scale} {arm}")
+            for index, (candidate, record) in enumerate(zip(
+                group["candidates"], search["records"], strict=True
+            )):
+                expected = {
+                    "scale": scale, "arm": arm, "start_index": index,
+                    "plan_sha256": plan_hash, "source_search_sha256": search_hash,
+                    "physical_design_variables": record["physical_design_variables"],
+                }
+                if (candidate["fingerprint"] != expected or record["start_index"] != index
+                        or candidate["start_index"] != index
+                        or any(candidate[key] != record[key] for key in (
+                            "physical_design_variables", "surrogate", "optimizer"
+                        ))):
+                    raise ValueError(f"Candidate differs from frozen endpoint: x{scale} {arm} #{index}")
+            selected = group["selected_candidate"]
+            if scale != 8 or selected is None:
+                continue
+            # Check every saved raw-file hash before reusing the selected surface.
+            raw = _artifact_child(selection_root, selected["raw_path"])
+            evidence = selected["evidence"]
+            required = [raw / name for name in ("candidate_input.json", "summary.json", "endpoint.npz")]
+            if (not all(path.relative_to(selection_root.resolve()).as_posix() in evidence
+                        for path in required)
+                    or any(_sha256(_artifact_child(selection_root, relative)) != digest
+                           for relative, digest in evidence.items())
+                    or _read_json(raw / "candidate_input.json") != selected["fingerprint"]):
+                raise ValueError(f"Selected raw SU2 evidence changed: x8 {arm}")
+            record_path = _artifact_child(selection_root, next(
+                item["file"] for item in group["candidate_files"]
+                if item["file"].endswith(f"/start_{selected['start_index']:02d}/result.json")
+            ))
+            case = _optimization_saved_case(
+                STYLE[arm]["label"], selected["physical_design_variables"], selected["su2"],
+                selection_root, selected["raw_path"], record_path, selected["start_index"],
+            )
+            case["assets_sha256"] = plan["assets_sha256"]
+            cases.append(case)
+    return cases, plan, {
+        "risk_freeze_sha256": _sha256(freeze_path),
+        "selection_plan_sha256": plan_hash,
+        "selection_report_sha256": _sha256(selection_root / "selection_report.json"),
+        "evaluation_sha256": _sha256(evaluation_path),
+        "manifest_sha256": _sha256(manifest_path),
+    }, report
+
+
+def _optimization_reference_case(
+    reference_root: Path, config_path: Path,
+) -> tuple[dict[str, Any], dict[str, str]]:
+    """Read the true feasible small-box winner from eight direct SU2 searches."""
+    from .optimize_risk import _physical_margins, _is_feasible, _select_reference_record
+
+    reference_root, config_path = Path(reference_root).resolve(), Path(config_path)
     plan_path = reference_root / "reference_plan.json"
     report_path = reference_root / "reference_report.json"
     best_path = reference_root / "box_0.0025" / "best_design.json"
     plan, report, best = map(_read_json, (plan_path, report_path, best_path))
     plan_hash = _sha256(plan_path)
-    reported_box = report["boxes"]["box_0.0025"]
-    if (report["plan_sha256"] != plan_hash or best["plan_sha256"] != plan_hash
-            or reported_box["best_design_sha256"] != _sha256(best_path)
-            or reported_box["best"] != best or best.get("no_feasible_design") is not False):
-        raise ValueError("Small-box SU2 best design differs from its frozen report")
-    index = best["start_index"]
-    result_path = reference_root / "box_0.0025" / f"start_{index:02d}" / "result.json"
-    result = _read_json(result_path)
-    reported_result = next(
-        (row for row in reported_box["results"] if row["start_index"] == index), None
+    config_source = reference_root / "source_config.input.json"
+    if not config_source.is_file():
+        config_source = reference_root.parent / "config.input.json"
+    if _sha256(config_source) != plan["source"]["config_sha256"]:
+        raise ValueError("SU2 reference source config differs from its frozen plan")
+
+    def physical_config(config: dict[str, Any]) -> dict[str, Any]:
+        # Dataset/architecture settings do not define a direct aerodynamic search.
+        su2 = {key: value for key, value in config["su2"].items()
+               if key not in {"template", "mesh", "binary_dir", "threads",
+                              "cleanup_successful_endpoint_meshes"}}
+        su2["dataset_only_overrides"] = {
+            key: value for key, value in su2.get("dataset_only_overrides", {}).items()
+            if key != "OUTPUT_FILES"
+        }
+        return {"su2": su2, "shape": config["shape"],
+                "optimization": {key: value for key, value in config["optimization"].items()
+                                 if key != "su2_python"}}
+
+    config = _read_json(config_path)
+    if physical_config(_read_json(config_source)) != physical_config(config):
+        raise ValueError("SU2 reference and current experiment use different physical settings")
+    box = report["boxes"]["box_0.0025"]
+    if (plan["kind"] != "direct_su2_reference_not_fno_risk_optimization"
+            or plan["objective"] != "minimize deterministic SU2 CD"
+            or [-.0025, .0025] not in plan["physical_bounds"]
+            or plan["constraints"] != config["optimization"]["constraints"]
+            or plan["feasibility_tolerance"] != 1e-4
+            or report["plan_sha256"] != plan_hash or best["plan_sha256"] != plan_hash
+            or box["bounds"] != [-.0025, .0025]
+            or best["physical_bounds"] != [-.0025, .0025]
+            or box["best_design_sha256"] != _sha256(best_path)
+            or box["best"] != best or best["no_feasible_design"] is not False
+            or len(box["results"]) != 8):
+        raise ValueError("SU2 reference is not the authenticated feasible small-box result")
+    starts = np.asarray(plan["shared_physical_starts"], dtype=float)
+    if starts.shape != (8, 38) or not np.all(np.isfinite(starts)):
+        raise ValueError("SU2 reference must contain eight finite 38-D starting points")
+    rows = []
+    for index, binding in enumerate(sorted(box["results"], key=lambda row: row["start_index"])):
+        directory = reference_root / "box_0.0025" / f"start_{index:02d}"
+        result_path, optimizer_path = directory / "result.json", directory / "optimizer.json"
+        result, optimized = map(_read_json, (result_path, optimizer_path))
+        design = np.asarray(result["physical_design_variables"], dtype=float)
+        if (binding["start_index"] != index
+                or binding["result_sha256"] != _sha256(result_path)
+                or result["optimizer_sha256"] != _sha256(optimizer_path)
+                or result["plan_sha256"] != plan_hash or optimized["plan_sha256"] != plan_hash
+                or result["start_index"] != index
+                or result["physical_bound"] != .0025 or optimized["physical_bound"] != .0025
+                or result["physical_design_variables"] != optimized["physical_design_variables"]
+                or result["optimizer"] != optimized["optimizer"]
+                or not np.array_equal(np.asarray(result["initial_physical_design_variables"]), starts[index])
+                or result["initial_physical_design_variables"] != optimized["initial_physical_design_variables"]
+                or design.shape != (38,) or not np.all(np.isfinite(design))
+                or np.max(np.abs(design)) > .0025 + 1e-12):
+            raise ValueError(f"SU2 reference start {index} differs from its small-box records")
+        values = result["su2"]
+        if result["verification_status"] == "verified" and values.get("quality_pass") is True:
+            limits = config["optimization"]["constraints"]
+            numbers = [values[key] for key in ("drag", "lift", "moment_z", "maximum_thickness", "residual_log10")]
+            margins = _physical_margins(
+                lift=values["lift"], moment_z=values["moment_z"], maximum_thickness=values["maximum_thickness"],
+                lift_min=limits["CL_min"], moment_min=limits["CMz_min"],
+                maximum_thickness_min=limits["maximum_thickness_over_chord_min"],
+            )
+            if (not all(math.isfinite(float(value)) for value in numbers)
+                    or values["residual_log10"] > config["su2"]["dataset_acceptance_residual_log10"]
+                    or values["feasible"] != _is_feasible(margins)):
+                raise ValueError(f"SU2 reference start {index} has inconsistent physical feasibility")
+        rows.append(result)
+    selected_index = _select_reference_record(rows)
+    if selected_index is None or selected_index != best["start_index"]:
+        raise ValueError("SU2 reference winner is not the minimum true feasible drag among eight starts")
+    selected = rows[selected_index]
+    selected_path = reference_root / "box_0.0025" / f"start_{selected_index:02d}" / "result.json"
+    if (best["result_sha256"] != _sha256(selected_path)
+            or best["physical_design_variables"] != selected["physical_design_variables"]
+            or best["su2"] != selected["su2"]):
+        raise ValueError("SU2 best design differs from its independently verified result")
+    case = _optimization_saved_case(
+        "SU2", selected["physical_design_variables"], selected["su2"], reference_root,
+        selected["raw_path"], selected_path, selected_index,
     )
-    if (reported_result is None or reported_result["result_sha256"] != _sha256(result_path)
-            or best["result_sha256"] != _sha256(result_path)
-            or result["plan_sha256"] != plan_hash
-            or result["verification_status"] != "verified"
-            or result["start_index"] != index
-            or result["physical_design_variables"] != best["physical_design_variables"]
-            or result["su2"] != best["su2"]):
-        raise ValueError("Small-box SU2 best design differs from its verified result")
-    direct = _optimization_saved_case(
-        "SU2", best["physical_design_variables"], best["su2"], reference_root,
-        result["raw_path"], best_path, index,
-    )
-    direct["assets_sha256"] = plan["source"]["assets_sha256"]
-    return [direct, *cases], plan, {
-        "risk_freeze_sha256": _sha256(optimization_root / "frozen_searches.json"),
-        "reference_plan_sha256": plan_hash,
-        "reference_report_sha256": _sha256(report_path),
-    }, risk_rows
+    case["assets_sha256"] = plan["source"]["assets_sha256"]
+    case["optimizer"] = selected["optimizer"]
+    return case, {"reference_plan_sha256": plan_hash,
+                  "reference_report_sha256": _sha256(report_path),
+                  "reference_best_design_sha256": _sha256(best_path),
+                  "reference_config_sha256": _sha256(config_source)}
 
 
 def _optimization_replay_difference(
@@ -978,26 +1164,24 @@ def _optimization_volume_case(
 def optimization(
     evaluation_path: Path = DEFAULT_EVALUATION,
     optimization_root: Path = DEFAULT_OPTIMIZATION_ROOT,
-    reference_root: Path = DEFAULT_REFERENCE_ROOT,
+    selection_root: Path = DEFAULT_SELECTION_ROOT,
     config_path: Path = DEFAULT_SU2_CONFIG,
     output_dir: Path = DEFAULT_OUTPUT,
     test_path: Path | None = None,
+    reference_root: Path = DEFAULT_REFERENCE_ROOT,
 ) -> dict[str, Path]:
-    """Plot NACA0012, three frozen designs, and their genuine SU2 pressure."""
-    evaluation_path, optimization_root, reference_root, config_path, output_dir = map(
-        Path, (evaluation_path, optimization_root, reference_root, config_path, output_dir)
+    """Compare the direct-SU2 small-box best and x8 DIOL-DT in 2x2 panels."""
+    evaluation_path, optimization_root, selection_root, config_path, output_dir = map(
+        Path, (evaluation_path, optimization_root, selection_root, config_path, output_dir)
     )
     test_path = Path(test_path) if test_path is not None else config_path.with_name("test.npz")
-    cases, plan, source_hashes, authenticated_rows = _optimization_cases(
-        evaluation_path, optimization_root, reference_root
+    cases, plan, source_hashes, report = _optimization_cases(
+        evaluation_path, optimization_root, selection_root, config_path, test_path
     )
-    metrics_rows = _optimization_metrics_rows(optimization_root, authenticated_rows)
+    direct_case, reference_hashes = _optimization_reference_case(reference_root, config_path)
+    metrics_rows = _optimization_metrics_rows(report)
     config_hash = _sha256(config_path)
-    if plan["source"]["config_sha256"] != config_hash:
-        raise ValueError("SU2 reference and visualization use different NACA configs")
     baseline_hash = _sha256(test_path)
-    if plan["source"]["heldout_sha256"]["test"] != baseline_hash:
-        raise ValueError("NACA0012 baseline archive differs from the frozen SU2 reference")
     with np.load(test_path, allow_pickle=False) as test_data:
         baseline = np.asarray(test_data["baseline_geometry"], dtype=np.float64)
     if baseline.shape != (3, 256) or not np.all(np.isfinite(baseline)):
@@ -1013,7 +1197,7 @@ def optimization(
         "SU2_DEF": _sha256(runner.su2_def), "SU2_CFD": _sha256(runner.su2_cfd),
     }
     if any(any(case["assets_sha256"].get(key) != digest
-                   for key, digest in assets.items()) for case in cases):
+                   for key, digest in assets.items()) for case in [direct_case, *cases]):
         raise ValueError("Selected designs and volume replay use different SU2 assets")
     provenance = {
         **source_hashes, "source_config_sha256": config_hash,
@@ -1024,9 +1208,20 @@ def optimization(
         "records": [case["source_record_sha256"] for case in cases],
     }, sort_keys=True).encode("utf-8")).hexdigest()[:16]
     cache_root = optimization_root.parent / "optimization_visualization" / cache_key
+    # DIOL-DT keeps its existing authenticated cache; the direct reference has its own provenance.
+    reference_provenance = {**provenance, **reference_hashes}
+    reference_key = hashlib.sha256(json.dumps({
+        **reference_provenance, "records": [direct_case["source_record_sha256"]],
+    }, sort_keys=True).encode("utf-8")).hexdigest()[:16]
+    reference_cache = optimization_root.parent / "optimization_visualization" / reference_key
+    displayed_methods = ("su2", "diol_dt")
+    display_style = {"su2": {"label": "SU2", "color": "C1"},
+                     "diol_dt": {"label": "DIOL-FNO", "color": "C0"}}
+    cases = [direct_case, *[case for case in cases if case["label"] == STYLE["diol_dt"]["label"]]]
     for case in cases:
         volume, differences = _optimization_volume_case(
-            runner, case, cache_root, provenance
+            runner, case, reference_cache if case["label"] == "SU2" else cache_root,
+            reference_provenance if case["label"] == "SU2" else provenance,
         )
         case["volume_path"] = volume
         case["volume_sha256"] = _sha256(volume)
@@ -1044,8 +1239,8 @@ def optimization(
         if not np.any(visible):
             raise ValueError(f"SU2 pressure misses the airfoil viewport: {case['label']}")
         visible_pressure.append(case["flow_pressure"][visible])
-    minimum = min(float(np.min(values)) for values in visible_pressure)
-    maximum = max(float(np.max(values)) for values in visible_pressure)
+    minimum = min((float(np.min(values)) for values in visible_pressure), default=0.)
+    maximum = max((float(np.max(values)) for values in visible_pressure), default=1.)
     if minimum == maximum:
         maximum = minimum + np.finfo(float).eps
 
@@ -1054,28 +1249,45 @@ def optimization(
     outputs = {"png": stem.with_suffix(".png"),
                "svg": stem.with_suffix(".svg"),
                "metadata": stem.with_suffix(".json"),
-               "csv": stem.with_name("NACA_optimization_metrics.csv")}
-    figure, axes = plt.subplots(2, 2, figsize=(12.8, 7.8), constrained_layout=True)
+               "csv": stem.with_name("NACA_optimization_metrics.csv"),
+               "displayed_csv": stem.with_name("NACA_optimization_displayed_metrics.csv")}
+    figure, axes = plt.subplots(2, 2, figsize=(12.8, 7.4), constrained_layout=True)
     try:
         baseline_x = baseline[2]
-        axes[0, 0].plot(baseline_x, baseline[0], color="0.6", linewidth=1.7,
+        axes[0, 0].plot(baseline_x, baseline[0], linestyle="--", color="0.6", linewidth=1.7,
                         label="NACA0012")
-        axes[0, 0].plot(baseline_x, baseline[1], color="0.6", linewidth=1.7)
-        for case, color in zip(cases, ("black", "#d62728", "#1f77b4")):
+        axes[0, 0].plot(baseline_x, baseline[1], linestyle="--", color="0.6", linewidth=1.7)
+        for case in cases:
+            style = display_style["su2" if case["label"] == "SU2" else "diol_dt"]
+            color, label = style["color"], style["label"]
             geometry = case["geometry"]
             x = geometry[2]
-            axes[0, 0].plot(x, geometry[0], color=color, linewidth=1.6,
-                            linestyle="--", label=case["label"])
-            axes[0, 0].plot(x, geometry[1], color=color, linewidth=1.6,
-                            linestyle="--")
-        axes[0, 0].set(title="(a) Optimized airfoils", xlabel="$x/c$", ylabel="$y/c$",
-                       xlim=(-0.05, 1.05), ylim=(-0.2, 0.2))
+            axes[0, 0].plot(x, geometry[0], linestyle="--", color=color, linewidth=1.7, label=label)
+            axes[0, 0].plot(x, geometry[1], linestyle="--", color=color, linewidth=1.7)
+            axes[0, 1].plot(x, case["cp"][0], color=color, linewidth=1.5, label=label)
+            axes[0, 1].plot(x, case["cp"][1], color=color, linewidth=1.5, linestyle="--")
+        axes[0, 0].set(title="(a) Optimized airfoils", xlabel="$x$", ylabel="$y$",
+                       xlim=(-0.05, 1.05), ylim=(-0.25, 0.25))
         axes[0, 0].set_aspect("equal", adjustable="box")
-        axes[0, 0].legend(frameon=False, loc="upper right", ncol=2)
-        for case, axis, title in zip(
-            cases, (axes[0, 1], axes[1, 0], axes[1, 1]),
-            ("(b) SU2 pressure", "(c) FNO pressure", "(d) DIOL-FNO pressure"),
-        ):
+        axes[0, 0].legend(frameon=True, loc="upper right", fontsize=15, ncol=2)
+        axes[0, 1].set(title="(b) Surface $C_p$", xlabel="$x$", ylabel="$C_p$")
+        axes[0, 1].set_box_aspect(0.5)
+        axes[0, 1].invert_yaxis()
+        if cases:
+            axes[0, 1].legend(title="Solid: upper;   dashed: lower", frameon=True,
+                              loc="lower right", fontsize=15, title_fontsize=15, ncol=2)
+        pressure_axes = list(axes[1, :])
+        pressure_artist = None
+        by_label = {case["label"]: case for case in cases}
+        for index, (arm, axis) in enumerate(zip(displayed_methods, pressure_axes)):
+            label = display_style[arm]["label"]
+            title = f"({chr(99 + index)}) Pressure: {label}"
+            case = by_label.get("SU2" if arm == "su2" else STYLE[arm]["label"])
+            if case is None:
+                axis.set_title(title)
+                axis.text(.5, .5, "No feasible candidate", ha="center", va="center", transform=axis.transAxes)
+                axis.set_axis_off()
+                continue
             xy = case["flow_points"]
             grid = mtri.Triangulation(xy[:, 0], xy[:, 1], case["flow_triangles"])
             pressure_artist = axis.tripcolor(
@@ -1087,18 +1299,39 @@ def optimization(
             axis.fill_between(x, geometry[1], geometry[0], color="white", zorder=3)
             axis.plot(x, geometry[0], color="black", linewidth=0.8, zorder=4)
             axis.plot(x, geometry[1], color="black", linewidth=0.8, zorder=4)
-            axis.set(title=title, xlabel="$x/c$", ylabel="$y/c$",
+            axis.set(title=title, xlabel="$x$", ylabel="$y$",
                      xlim=x_limits, ylim=y_limits)
             axis.set_aspect("equal", adjustable="box")
-        figure.colorbar(pressure_artist, ax=[axes[0, 1], axes[1, 0], axes[1, 1]],
-                        label=r"Pressure ($p/p_\infty$)", fraction=0.025, pad=0.02)
-        figure.savefig(outputs["png"], dpi=250, facecolor="white")
-        figure.savefig(outputs["svg"], facecolor="white")
+        if pressure_artist is not None:
+            figure.colorbar(pressure_artist, ax=pressure_axes, label=None,
+                            fraction=0.035, pad=0.02)
+        for axis in figure.axes:
+            axis.tick_params(axis="both", which="both", labelsize=15)
+        figure.canvas.draw()
+        for text in figure.findobj(match=Text):
+            text.set_fontsize(15)
+        figure.savefig(outputs["png"], dpi=250)
+        figure.savefig(outputs["svg"])
     finally:
         plt.close(figure)
     _write_csv(outputs["csv"], OPTIMIZATION_METRICS_COLUMNS, metrics_rows)
+    displayed_rows = [{
+        "method": case["label"], "scale": "" if case["label"] == "SU2" else 8,
+        "sample_size": "" if case["label"] == "SU2" else 24576,
+        "selected_start_index": case["start_index"], "physical_bound": .0025,
+        **{key: case["su2"][key] for key in ("drag", "lift", "moment_z", "maximum_thickness", "feasible")},
+        "source_record": str(case["source_record"]),
+    } for case in cases]
+    _write_csv(outputs["displayed_csv"], tuple(displayed_rows[0]), displayed_rows)
     metadata = {
-        "schema_version": 1, "layout": "2x2", "source_sha256": source_hashes,
+        "schema_version": 1, "layout": "2x2", "source_sha256": {**source_hashes, **reference_hashes},
+        "displayed_methods": list(displayed_methods),
+        "display_labels": {arm: display_style[arm]["label"] for arm in displayed_methods},
+        "selection_rule": plan["selection"],
+        "direct_reference": {"root": str(Path(reference_root).resolve()), "physical_bound": .0025,
+                             "selection": "minimum true feasible CD among eight direct SU2 starts",
+                             "optimizer": direct_case["optimizer"], "training_samples": None},
+        "selected_groups": {arm: report["groups"]["8"][arm]["selection_status"] for arm in METHODS},
         "config_sha256": config_hash, "assets_sha256": assets,
         "baseline": {"label": "NACA0012", "source": str(test_path),
                      "source_sha256": baseline_hash},
@@ -1122,12 +1355,221 @@ def optimization(
     return outputs
 
 
+def _optimization_training_pool(root: Path, manifest: dict[str, Any], method: str) -> dict[str, Any]:
+    """Load scalar labels and designs, excluding bases and held-out samples."""
+    independent = method == "output"
+    split = manifest["splits"]["fno_train" if independent else "train"]
+    archive = root / ("fno_train.npz" if independent else "train.npz")
+    archive_hash = _sha256(archive)
+    if archive_hash != split["sha256"]:
+        raise ValueError(f"Training archive differs from manifest: {archive}")
+    with np.load(archive, allow_pickle=False) as saved:
+        candidates = np.asarray(saved["candidate_indices"])
+        count = int(split["points" if independent else "triples"])
+        if (candidates.shape != (count,) or not np.issubdtype(candidates.dtype, np.integer)
+                or np.any(candidates < 0) or np.any(np.diff(candidates) <= 0)):
+            raise ValueError(f"Invalid accepted training candidate indices: {archive}")
+        if independent:
+            arrays = {key: np.asarray(saved[field], dtype=np.float64) for key, field in (
+                ("amplitude", "amplitude"), ("drag", "drag"), ("lift", "lift"),
+                ("residual", "residual_log10"))}
+            endpoints = np.full(count, "point")
+            row_indices = np.arange(count)
+            raw_roots = [root / "raw" / "fno_train"] * count
+        else:
+            if str(saved["training_layout"].item()) != "three_neighbors_without_base":
+                raise ValueError("Training-data optimization requires three neighbors without base")
+            suffixes = ("center", "minus", "plus")
+            arrays = {key: np.stack([saved[f"{key}_{suffix}"] for suffix in suffixes], axis=1)
+                      .reshape((-1, 38) if key == "amplitude" else (-1,))
+                      for key in ("amplitude", "drag", "lift", "residual", "moment")}
+            endpoints = np.tile(suffixes, count)
+            row_indices = np.repeat(np.arange(count), 3)
+            candidates = np.repeat(candidates, 3)
+            raw_roots = []
+            for shard in manifest["shards"]:
+                shard_root = _artifact_child(root, shard["file"]).parent / "raw" / "train"
+                raw_roots.extend([shard_root] * (3 * int(shard["triples"])))
+            if len(raw_roots) != count * 3:
+                raise ValueError("Training shard row counts differ from the merged archive")
+            count *= 3
+    if (arrays["amplitude"].shape != (count, 38)
+            or any(values.shape != (count,) for key, values in arrays.items() if key != "amplitude")
+            or any(not np.isfinite(values).all() for values in arrays.values())):
+        raise ValueError(f"Invalid finite training labels or 38-dimensional designs: {archive}")
+    return {**arrays, "pool": "FNO" if independent else "DIOL-DT", "method": method,
+            "candidate_indices": candidates, "row_indices": row_indices,
+            "endpoints": endpoints, "raw_roots": raw_roots,
+            "archive": str(archive), "archive_sha256": archive_hash}
+
+
+def _optimization_training_minimum(
+    pool: dict[str, Any], constraints: dict[str, float], residual_limit: float,
+    design_bound: float | None,
+) -> dict[str, Any]:
+    """Check candidates in true-CD order; the first feasible one is the minimum."""
+    from .optimize_risk import _su2_surface_maximum_thickness
+    from .verify_all_candidates import TOLERANCE
+
+    count = len(pool["drag"])
+    maximum_amplitudes = np.max(np.abs(pool["amplitude"]), axis=1)
+    considered = (np.ones(count, dtype=bool) if design_bound is None
+                  else maximum_amplitudes <= design_bound + 1e-12)
+    if np.any(pool["residual"] > residual_limit):
+        raise ValueError(f"{pool['pool']} archive contains labels failing the SU2 residual limit")
+    result = {
+        "pool": pool["pool"], "sample_count": count,
+        "considered_count": int(considered.sum()), "selection_status": "no_feasible_candidate",
+        "source_method": None, "row_index": None, "candidate_index": None, "endpoint": None,
+        "drag": None, "lift": None, "moment_z": None, "maximum_thickness": None,
+        "strict_feasible": None, "maximum_absolute_amplitude": None,
+        "within_optimization_box": None, "source_summary": None, "source_surface": None,
+        "checked_candidates": 0, "physical_design_variables": None, "source_sha256": {},
+    }
+    eligible = np.flatnonzero(considered & (pool["lift"] >= constraints["CL_min"] - TOLERANCE))
+    # Stable ordering also fixes ties by accepted row and neighbor order.
+    ordered = eligible[np.argsort(pool["drag"][eligible], kind="stable")]
+    for index in ordered:
+        candidate = int(pool["candidate_indices"][index])
+        endpoint = str(pool["endpoints"][index])
+        raw = pool["raw_roots"][index]
+        raw = (raw / f"point_{candidate:05d}" if pool["method"] == "output"
+               else raw / f"triple_{candidate:05d}" / endpoint)
+        summary_path = raw / "summary.json"
+        summary = _read_json(summary_path)
+        result["checked_candidates"] += 1
+        if (summary.get("success") is not True
+                or not np.array_equal(np.asarray(summary.get("amplitudes", [])), pool["amplitude"][index])
+                or any(not math.isclose(float(summary[key]), float(pool[field][index]),
+                                        rel_tol=1e-10, abs_tol=1e-12)
+                       for key, field in (("drag", "drag"), ("lift", "lift"), ("residual_log10", "residual")))):
+            raise ValueError(f"Raw SU2 summary differs from training label: {summary_path}")
+        moment = float(summary["moment_z"])
+        if not math.isfinite(moment):
+            raise ValueError(f"Nonfinite training moment: {summary_path}")
+        if "moment" in pool and not math.isclose(moment, float(pool["moment"][index]),
+                                                 rel_tol=1e-10, abs_tol=1e-12):
+            raise ValueError(f"Raw SU2 moment differs from training label: {summary_path}")
+        if moment < constraints["CMz_min"] - TOLERANCE:
+            continue
+        # The archive/summary thickness uses only 256 interpolation points.
+        # Use the same 8192-point SU2 surface rule as optimization verification.
+        thickness = _su2_surface_maximum_thickness(raw)
+        if not math.isfinite(thickness):
+            raise ValueError(f"Nonfinite training surface thickness: {raw}")
+        margins = {
+            "lift": float(pool["lift"][index]) - constraints["CL_min"],
+            "moment_z": moment - constraints["CMz_min"],
+            "maximum_thickness": thickness - constraints["maximum_thickness_over_chord_min"],
+        }
+        if min(margins.values()) < -TOLERANCE:
+            continue
+        surface_path = raw / "surface_flow.csv"
+        result.update({
+            "selection_status": "selected", "source_method": pool["pool"],
+            "row_index": int(pool["row_indices"][index]), "candidate_index": candidate,
+            "endpoint": endpoint, "drag": float(pool["drag"][index]),
+            "lift": float(pool["lift"][index]), "moment_z": moment,
+            "maximum_thickness": thickness, "strict_feasible": min(margins.values()) >= 0,
+            "maximum_absolute_amplitude": float(maximum_amplitudes[index]),
+            "within_optimization_box": bool(maximum_amplitudes[index] <= .0025 + 1e-12),
+            "source_summary": str(summary_path), "source_surface": str(surface_path),
+            "physical_design_variables": pool["amplitude"][index].tolist(),
+            "source_sha256": {str(path): _sha256(path) for path in (summary_path, surface_path)},
+        })
+        break
+    return result
+
+
+def optimization_data(
+    data_root: Path = RUN_ROOT, output_dir: Path = DEFAULT_OUTPUT,
+    design_bound: float | None = None,
+) -> dict[str, Path]:
+    """Export the true minimum feasible training CD for each pool and their union."""
+    from .verify_all_candidates import TOLERANCE
+
+    root, output_dir = Path(data_root).resolve(), Path(output_dir)
+    if design_bound is not None and (not math.isfinite(design_bound) or design_bound <= 0):
+        raise ValueError("Design bound must be finite and positive")
+    manifest_path, config_path = root / "manifest.json", root / "config.input.json"
+    manifest, config = _read_json(manifest_path), _read_json(config_path)
+    if (manifest.get("training_layout") != "three_neighbors_without_base"
+            or manifest.get("base_forward_solves") != 0):
+        raise ValueError("Training-data optimization requires the no-base experiment")
+    constraints = {key: float(config["optimization"]["constraints"][key]) for key in
+                   ("CL_min", "CMz_min", "maximum_thickness_over_chord_min")}
+    residual_limit = float(config["su2"]["dataset_acceptance_residual_log10"])
+    if not all(math.isfinite(value) for value in (*constraints.values(), residual_limit)):
+        raise ValueError("Training constraints and residual limit must be finite")
+    rows, hashes = [], {str(path): _sha256(path) for path in (manifest_path, config_path)}
+    for method in ("output", "diol_dt"):
+        pool = _optimization_training_pool(root, manifest, method)
+        hashes[pool["archive"]] = pool["archive_sha256"]
+        rows.append(_optimization_training_minimum(pool, constraints, residual_limit, design_bound))
+    selected = [row for row in rows if row["selection_status"] == "selected"]
+    combined = dict(min(selected, key=lambda row: row["drag"]) if selected else rows[0])
+    combined.update(pool="All", sample_count=sum(row["sample_count"] for row in rows),
+                    considered_count=sum(row["considered_count"] for row in rows),
+                    checked_candidates=sum(row["checked_candidates"] for row in rows))
+    rows.append(combined)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    outputs = {"csv": output_dir / "NACA_optimization_data.csv",
+               "metadata": output_dir / "NACA_optimization_data.json"}
+    columns = tuple(key for key in rows[0] if key not in ("physical_design_variables", "source_sha256"))
+    _write_csv(outputs["csv"], columns, [{key: row[key] for key in columns} for row in rows])
+    outputs["metadata"].write_text(json.dumps({
+        "schema_version": 1, "data_root": str(root), "source_sha256": hashes,
+        "constraints": constraints, "physical_margin_tolerance": TOLERANCE,
+        "design_bound": design_bound, "design_bound_tolerance": 1e-12,
+        "scope": "all accepted FNO points and all three DIOL-DT neighbors; no base or held-out labels",
+        "selection": "minimum true SU2 drag among physically feasible training samples",
+        "thickness": "SU2 surface_flow.csv, 8192 interpolation points per branch, as in optimization verification",
+        "checked_candidates": "CD-ordered raw checks stop at the first feasible candidate; not a feasible-sample count",
+        "small_optimization_box": .0025, "su2_calls": 0, "results": rows,
+    }, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+    for row in rows:
+        if row["selection_status"] == "selected":
+            print(f"{row['pool']}: CD={row['drag']:.10g}, CL={row['lift']:.10g}, "
+                  f"CMz={row['moment_z']:.10g}, tmax/c={row['maximum_thickness']:.10g} "
+                  f"(source={row['source_method']}, candidate={row['candidate_index']}, {row['endpoint']})")
+        else:
+            print(f"{row['pool']}: no feasible training sample ({row['considered_count']}/{row['sample_count']} considered)")
+    return outputs
+
+
 def render_plots(evaluation_path: Path = DEFAULT_EVALUATION,
                  optimization_root: Path = DEFAULT_OPTIMIZATION_ROOT,
-                 output_dir: Path = DEFAULT_OUTPUT) -> dict[str, Path]:
+                 output_dir: Path = DEFAULT_OUTPUT,
+                 selection_root: Path | None = None) -> dict[str, Path]:
     """Validate inputs, then write five PNGs and two ordered CSV tables."""
     accuracy_rows = _accuracy_rows(evaluation_path)
-    risk_rows = _risk_rows(optimization_root, evaluation_path)
+    cohort = Path(optimization_root).parent
+    selection_root = Path(selection_root) if selection_root is not None else cohort / "selection_all_candidates_su2"
+    true_selection = (selection_root / "selection_report.json").is_file()
+    if true_selection:
+        _, _, _, report = _optimization_cases(
+            Path(evaluation_path), Path(optimization_root), selection_root,
+            cohort / "config.input.json", cohort / "test.npz",
+        )
+        risk_rows = []
+        for row in _optimization_metrics_rows(report):
+            mean, spread = row["predicted_cd"], row["predicted_cd_sample_std"]
+            risk_rows.append({
+                "scale": row["scale"], "training": row["training"], "risk_multiplier": 3,
+                "verification_status": row["verification_status"],
+                "selected_start_index": row["selected_start_index"],
+                "surrogate_mean_drag": mean, "surrogate_std_drag": spread,
+                "surrogate_risk_drag": None if mean is None else mean + 3 * spread,
+                "su2_drag": row["su2_cd"], "su2_lift": row["su2_cl"],
+                "su2_moment_z": row["su2_cmz"],
+                **{key: row[key] for key in ("su2_maximum_thickness", "su2_feasible",
+                                            "su2_strict_feasible", "su2_quality_pass")},
+            })
+    elif Path(optimization_root).resolve() == DEFAULT_OPTIMIZATION_ROOT.resolve():
+        raise ValueError("Current experiment requires selection_all_candidates_su2/selection_report.json")
+    else:
+        # Explicit historical directories retain their original single-endpoint semantics.
+        risk_rows = _risk_rows(optimization_root, evaluation_path)
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
     accuracy = _lookup(accuracy_rows)
@@ -1151,7 +1593,7 @@ def render_plots(evaluation_path: Path = DEFAULT_EVALUATION,
                           outputs["drag_plot"])
     _plot_accuracy_single(accuracy, "lift_percent", "Lift, mean sample relative error",
                           outputs["lift_plot"])
-    _plot_risk(risk, outputs["risk_plot"])
+    _plot_risk(risk, outputs["risk_plot"], true_selection=true_selection)
     return outputs
 
 
@@ -1165,7 +1607,13 @@ def main() -> None:
                       action="store_true",
                       help="Plot mean and sample SD of five individual-network test errors in two panels; write variance to CSV")
     mode.add_argument("--optimization", action="store_true",
-                      help="Plot frozen x8 FNO/DIOL-FNO and small-box direct-SU2 airfoils with real SU2 volume pressure")
+                      help="Compare the direct-SU2 small-box best with x8 DIOL-DT, Cp and pressure in 2x2 panels")
+    mode.add_argument("--optimization-data", "--optimization_data", action="store_true",
+                      help="Find minimum true feasible CD in all FNO and DIOL-DT training labels without new SU2 solves")
+    parser.add_argument("--data-root", type=Path, default=RUN_ROOT,
+                        help="Cohort containing train.npz and fno_train.npz for --optimization-data")
+    parser.add_argument("--design-bound", type=float, default=None,
+                        help="Optional absolute bound on all 38 parameters for --optimization-data; default uses all training designs")
     parser.add_argument("--test-npz", type=Path, default=DEFAULT_TEST,
                         help="Held-out test archive used by --visualization_sample and for --test_error hash verification")
     parser.add_argument("--su2-config", type=Path, default=DEFAULT_SU2_CONFIG,
@@ -1173,8 +1621,10 @@ def main() -> None:
     parser.add_argument("--evaluation", type=Path, default=DEFAULT_EVALUATION)
     parser.add_argument("--training-root", type=Path, default=DEFAULT_TRAINING_ROOT)
     parser.add_argument("--optimization-root", type=Path, default=DEFAULT_OPTIMIZATION_ROOT)
+    parser.add_argument("--selection-root", type=Path, default=DEFAULT_SELECTION_ROOT,
+                        help="Verified all-endpoint selection report used by --optimization")
     parser.add_argument("--reference-root", type=Path, default=DEFAULT_REFERENCE_ROOT,
-                        help="Saved direct-SU2 eight-start reference used by --optimization")
+                        help="Direct-SU2 eight-start reference containing the box_0.0025 best design")
     parser.add_argument("--output-dir", type=Path, default=DEFAULT_OUTPUT)
     args = parser.parse_args()
     try:
@@ -1185,10 +1635,13 @@ def main() -> None:
                                  args.output_dir)
         elif args.optimization:
             outputs = optimization(args.evaluation, args.optimization_root,
-                                   args.reference_root, args.su2_config, args.output_dir,
-                                   args.test_npz)
+                                   args.selection_root, args.su2_config, args.output_dir,
+                                   args.test_npz, args.reference_root)
+        elif args.optimization_data:
+            outputs = optimization_data(args.data_root, args.output_dir, args.design_bound)
         else:
-            outputs = render_plots(args.evaluation, args.optimization_root, args.output_dir)
+            outputs = render_plots(args.evaluation, args.optimization_root, args.output_dir,
+                                   args.selection_root)
     except (FileNotFoundError, KeyError, ValueError, RuntimeError) as error:
         parser.exit(2, f"Cannot plot NACA run: {error}\n")
     for name, path in outputs.items():

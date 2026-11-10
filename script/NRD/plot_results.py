@@ -37,10 +37,11 @@ from .data_utility import (
 )
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
-DEFAULT_OUTPUT = PROJECT_ROOT / "data" / "NRD" / "figures"
-DEFAULT_RESULTS = PROJECT_ROOT / "data" / "NRD" / "data" / "optimize_risk_newton_cg_8starts"
-DEFAULT_DATA = PROJECT_ROOT / "data" / "NRD" / "data"
-DEFAULT_SURROGATE = DEFAULT_DATA / "optimization_map_8starts"
+DEFAULT_DATA = PROJECT_ROOT / "data/NRD/data/m3_t2p5e-3"
+DEFAULT_OUTPUT = DEFAULT_DATA / "figures"
+DEFAULT_RESULTS = DEFAULT_DATA / "optimize_risk_newton_cg_8starts"
+DEFAULT_SURROGATE = DEFAULT_DATA / "optimization_map_x0.25_x0.5_x1_x2_8starts"
+DEFAULT_MEMBER_PREDICTIONS = DEFAULT_DATA / "member_predictions_at_ensemble_map_x0.25_x0.5_x1_x2"
 COMPARISON_SCALES = (.25, .5, 1, 2)
 ACCURACY_COLUMNS = ("scale", "training", "labels", "state_l2_percent", "jvp_l2_percent",
                     "state_prediction_std_percent", "jvp_prediction_std_percent")
@@ -786,6 +787,13 @@ def ensemble_inversion(results_dir=DEFAULT_RESULTS, output_dir=DEFAULT_OUTPUT, *
                else reference.parent / f"optimization_map_x{scale_label(scale)}_8starts")
     predictions = (Path(member_predictions_dir).resolve() if member_predictions_dir is not None
                    else reference.parent / "member_predictions_at_ensemble_map")
+    if reference.parent.name == "m3_t2p5e-3":
+        from .run_experiment import cohort_paths
+        paths = cohort_paths(reference.parent, scales)
+        if member_predictions_dir is None:
+            predictions = paths["member_predictions"]
+        if surrogate_results_dir is None:
+            primary = paths["optimization"]
     prediction_protocol, prediction_report = read_member_predictions(predictions)
     specification = prediction_protocol["specification"]
     expected = {f"x{scale_label(value)}/{arm}" for value in scales for arm in ("output", "diol")}
@@ -1440,7 +1448,7 @@ def member_predictions(predictions_dir=None, output_dir=None, *, scales=COMPARIS
     if isinstance(dpi, bool) or not isinstance(dpi, int) or dpi <= 0:
         raise ValueError("dpi must be a positive integer")
     scales = normalize_scales(scales)
-    root = Path(predictions_dir or DEFAULT_DATA / "member_predictions_at_ensemble_map").resolve()
+    root = Path(predictions_dir or DEFAULT_MEMBER_PREDICTIONS).resolve()
     protocol, report = read_member_predictions(root)
     if report.get("status") != "complete":
         raise ValueError("Member prediction plots require a complete authenticated export")
@@ -1646,6 +1654,9 @@ def test_errors(data_dir=DEFAULT_DATA, output_dir=DEFAULT_OUTPUT, *, ensemble_me
     scales = normalize_scales(scales)
     root, output = Path(data_dir).resolve(), Path(output_dir).resolve()
     source = Path(ensemble_metrics_path).resolve() if ensemble_metrics_path else root / "ensemble_metrics.json"
+    if ensemble_metrics_path is None and root.name == "m3_t2p5e-3":
+        from .run_experiment import cohort_paths
+        source = cohort_paths(root, scales)["evaluation"]
     if not source.is_file():
         raise FileNotFoundError(f"Missing ensemble evaluation: {source}")
     evaluation = _read_json(source)
@@ -1743,6 +1754,10 @@ def comparison(data_dir=DEFAULT_DATA, output_dir=DEFAULT_OUTPUT, *, training_roo
     training_root = Path(training_root).resolve() if training_root else root / "training"
     ensemble_name = "ensemble_metrics.json" if full_cohort else f"ensemble_metrics_{cohort}.json"
     map_name = "optimization_map_8starts" if full_cohort else f"optimization_map_{cohort}_8starts"
+    if root.name == "m3_t2p5e-3":
+        from .run_experiment import cohort_paths
+        paths = cohort_paths(root, scales)
+        ensemble_name, map_name = paths["evaluation"].name, paths["optimization"].name
     ensemble_path = Path(ensemble_metrics_path).resolve() if ensemble_metrics_path else root / ensemble_name
     surrogate_root = Path(surrogate_results_dir).resolve() if surrogate_results_dir else root / map_name
     missing, files, sources = [], {}, []
@@ -1867,7 +1882,6 @@ def main(argv=None):
     parser.add_argument("--memberwise-results-dir", type=Path,
                         help="Frozen mean-of-member-MAP root for --memberwise-comparison or --inversion")
     parser.add_argument("--member-predictions-dir", type=Path,
-                        default=DEFAULT_DATA / "member_predictions_at_ensemble_map",
                         help="Authenticated same-input prediction export for --member-predictions or --inversion")
     parser.add_argument("--additional-surrogate-results-dir", type=Path, action="append", default=[],
                         help="Additional independently frozen MAP cohort for --comparison; repeatable")

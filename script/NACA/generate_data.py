@@ -1,4 +1,4 @@
-"""Generate fresh NACA train, validation, and centered-test triples.
+"""Generate NACA neighbor-only training, independent FNO and held-out data.
 
 One global Sobol sequence is sliced into shards; engines are never reseeded
 per shard. Completed shards are immutable and hashed. Only the incomplete
@@ -28,7 +28,7 @@ from scipy.stats import qmc
 
 from .data_utility import (
     EDGES, SUFFIXES, SU2EndpointRunner, _empty_records, _generate_split,
-    _local_pair_samples,
+    _local_pair_samples, _three_neighbor_samples,
     _sha256, _shape_basis, load_config,
 )
 
@@ -36,6 +36,7 @@ ROOT = Path(__file__).resolve().parents[2]
 SINGLE_FIELDS = {
     "baseline_geometry", "rho", "beta", "half_step", "uniform_bound_chords",
     "sampling_kind", "rejection_count",
+    "training_layout", "endpoint_roles", "training_time",
 }
 
 
@@ -57,11 +58,23 @@ def read_json(path: Path) -> dict[str, Any]:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
+def replace_with_retry(source: Path, destination: Path) -> None:
+    """Allow brief Windows reader/antivirus locks without losing atomic writes."""
+    for attempt in range(10):
+        try:
+            source.replace(destination)
+            return
+        except PermissionError:
+            if attempt == 9:
+                raise
+            time.sleep(.05 * (attempt + 1))
+
+
 def write_json(path: Path, value: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     partial = path.with_suffix(path.suffix + ".partial")
     partial.write_text(json.dumps(value, indent=2) + "\n", encoding="utf-8")
-    partial.replace(path)
+    replace_with_retry(partial, path)
 
 
 def require_free_disk(directory: Path, minimum_gib: float) -> None:
@@ -557,7 +570,7 @@ def assemble_shards(output: Path, shards: list[dict[str, Any]],
     with np.load(output / shards[0]["file"], allow_pickle=False) as first:
         keys = list(first.files)
         descriptions = {key: (first[key].shape, first[key].dtype) for key in keys}
-        singles = {key: first[key] for key in SINGLE_FIELDS}
+        singles = {key: first[key] for key in SINGLE_FIELDS if key in first}
     singles["rejection_count"] = np.asarray(sum(item["rejected_candidates"] for item in shards), dtype=np.int64)
     for field_index, key in enumerate(keys):
         update("assemble", "running", field=key, field_index=field_index,
@@ -618,6 +631,85 @@ def check_heldout_overlap(samples: dict[str, np.ndarray], output: Path) -> None:
                     raise ValueError(f"Training candidate {index}/{suffix} overlaps {split}")
 
 
+def independent_fno_samples(*, count: int, dimension: int, bound: float,
+                            seed: int) -> np.ndarray:
+    """Freeze one independent, scrambled Sobol point pool in the physical box."""
+    exponent = math.ceil(math.log2(max(count, 1)))
+    uniform = qmc.Sobol(d=dimension, scramble=True, seed=seed).random_base2(exponent)[:count]
+    epsilon = np.finfo(np.float64).eps
+    return bound * (2.0 * np.clip(uniform, epsilon, 1.0 - epsilon) - 1.0)
+
+
+def generate_independent_fno(*, samples: np.ndarray, target: int, runner: SU2EndpointRunner,
+                             output: Path, protocol_hash: str, seed: int, bound: float,
+                             update: Callable[..., None]) -> dict[str, Any]:
+    """Quality-filter fixed point candidates, reusing immutable endpoint caches."""
+    path = output / "fno_train.npz"
+    metadata_path = output / "fno_train.metadata.json"
+    if metadata_path.exists():
+        metadata = read_json(metadata_path)
+        if (metadata["protocol_sha256"] != protocol_hash or metadata["points"] != target
+                or not path.is_file() or metadata["sha256"] != _sha256(path)):
+            raise ValueError("Completed independent FNO archive failed resume validation")
+        return metadata
+    records = {name: [] for name in ("geometry", "pressure", "amplitude", "lift", "drag",
+                                     "residual_log10", "candidate_indices")}
+    rejectable = ("Self-intersecting canonical airfoil", "Invalid mesh cell area",
+                  "Mesh deformation did not converge", "Flow residual")
+    rejected = 0
+    for index, amplitude in enumerate(samples):
+        if len(records["candidate_indices"]) == target:
+            break
+        directory = output / "raw" / "fno_train" / f"point_{index:05d}"
+        rejection_path = directory / "rejection.json"
+        try:
+            if rejection_path.exists():
+                previous = read_json(rejection_path)
+                if np.array_equal(np.asarray(previous.get("amplitude", [])), amplitude):
+                    raise RuntimeError(previous["reason"])
+            result = runner.run(amplitude, directory)
+        except RuntimeError as error:
+            if not any(reason in str(error) for reason in rejectable):
+                raise
+            rejected += 1
+            write_json(rejection_path, {"candidate_index": index,
+                                       "amplitude": amplitude.tolist(), "reason": str(error)})
+            continue
+        if (result.geometry.shape != (3, 256) or result.pressure.shape != (2, 256)
+                or not np.isfinite(result.geometry).all() or not np.isfinite(result.pressure).all()
+                or not np.isfinite([result.lift, result.drag, result.residual_log10]).all()
+                or result.residual_log10 > runner.residual_limit
+                or np.min(result.geometry[0] - result.geometry[1]) <= 0):
+            raise ValueError("Independent FNO endpoint failed finite/shape/flow quality checks")
+        for key, value in (("geometry", result.geometry), ("pressure", result.pressure),
+                           ("amplitude", amplitude), ("lift", result.lift), ("drag", result.drag),
+                           ("residual_log10", result.residual_log10), ("candidate_indices", index)):
+            records[key].append(value)
+        accepted = len(records["candidate_indices"])
+        if accepted % 32 == 0 or accepted == target:
+            update("fno_generate", "running", completed_fno_points=accepted,
+                   rejected_fno_candidates=rejected, last_fno_candidate=index)
+    accepted = len(records["candidate_indices"])
+    if accepted != target:
+        raise RuntimeError(f"Independent FNO fixed candidate pool exhausted: accepted {accepted}/{target}")
+    arrays = {key: np.asarray(value) for key, value in records.items()}
+    arrays.update(sampling_kind=np.asarray("independent_scrambled_sobol"),
+                  endpoint_role=np.asarray("independent_fno"), uniform_bound_chords=np.asarray(bound),
+                  seed=np.asarray(seed, dtype=np.int64), rejection_count=np.asarray(rejected, dtype=np.int64))
+    temporary = path.with_suffix(".npz.partial")
+    with temporary.open("wb") as stream:
+        np.savez_compressed(stream, **arrays)
+    replace_with_retry(temporary, path)
+    metadata = {"file": path.name, "sha256": _sha256(path), "protocol_sha256": protocol_hash,
+                "points": target, "successful_endpoint_labels": target,
+                "attempted_candidates": int(arrays["candidate_indices"][-1]) + 1,
+                "rejected_candidates": rejected, "candidate_pool": len(samples), "seed": seed,
+                "sampling_kind": "independent_scrambled_sobol",
+                "maximum_residual_log10": float(arrays["residual_log10"].max())}
+    write_json(metadata_path, metadata)
+    return metadata
+
+
 def generate(args: argparse.Namespace) -> dict[str, Any] | None:
     output = args.output_dir.resolve()
     config = load_config(args.config.resolve())
@@ -637,6 +729,12 @@ def generate(args: argparse.Namespace) -> dict[str, Any] | None:
         settings["shard_triples"] = args.shard_triples
     target = int(config["data"]["local_pair_triples"]["train"])
     chunk_size = int(settings["shard_triples"])
+    neighbor_config = config.get("training_neighbors_without_base", {})
+    neighbor_only = bool(neighbor_config.get("enabled", False))
+    if neighbor_only and (neighbor_config.get("count") != 3
+                          or not math.isclose(float(neighbor_config["time"]), .0025,
+                                              rel_tol=0, abs_tol=1e-15)):
+        raise ValueError("Neighbor-only training requires M=3 and t=0.0025")
     if target <= 0:
         raise ValueError("Training triple count must be positive")
     if chunk_size <= 0 or chunk_size > target:
@@ -679,6 +777,9 @@ def generate(args: argparse.Namespace) -> dict[str, Any] | None:
             raise ValueError("rho != exp(-t)")
         if not math.isclose(beta, math.sqrt(-math.expm1(-2*t)), rel_tol=1e-12, abs_tol=1e-12):
             raise ValueError("beta != sqrt(1-exp(-2*t))")
+        if neighbor_only:
+            t = float(neighbor_config["time"])
+            rho, beta = math.exp(-t), math.sqrt(-math.expm1(-2*t))
         workers = int(transport["parallel_endpoint_workers"])
         if not 1 <= workers <= 3:
             raise ValueError("Endpoint workers must be in [1, 3]")
@@ -687,6 +788,8 @@ def generate(args: argparse.Namespace) -> dict[str, Any] | None:
         if pool_size < target:
             raise ValueError("Candidate pool is smaller than the target")
         reuse_from = getattr(args, "reuse_training_shards_from", None)
+        if neighbor_only and reuse_from is not None:
+            raise ValueError("Neighbor-only training requires fresh generation; legacy base+2 shards cannot be imported")
         imported_source: dict[str, Any] | None = None
         samples: dict[str, np.ndarray] | None = None
         if reuse_from is not None:
@@ -713,11 +816,31 @@ def generate(args: argparse.Namespace) -> dict[str, Any] | None:
         # of accepted rows. Quality rejection must never silently extend it.
         update("sample_plan", "running")
         if samples is None:
-            samples = _local_pair_samples(
+            sample_function = _three_neighbor_samples if neighbor_only else _local_pair_samples
+            samples = sample_function(
                 count=pool_size, dimension=runner.dimension, bound=bound, rho=rho, beta=beta,
                 seed=seed, secondary_seed=seed + int(transport["secondary_direction_seed_offset"]),
+                **({"third_seed": int(neighbor_config["third_direction_seed"])} if neighbor_only else {}),
             )
         check_heldout_overlap(samples, output)
+        fno_samples = None
+        if neighbor_only:
+            fno_count = int(neighbor_config["fno_points"])
+            fno_cap = int(neighbor_config["fno_candidate_pool"])
+            if fno_count < 1 or fno_cap < fno_count:
+                raise ValueError("Independent FNO candidate pool must cover its positive target count")
+            fno_samples = independent_fno_samples(count=fno_cap, dimension=runner.dimension,
+                                                 bound=bound, seed=int(neighbor_config["fno_seed"]))
+            # Check every planned FNO point against held-outs and DIOL training
+            # candidates before any training solve; no accidental label sharing.
+            forbidden = {row.tobytes() for suffix in SUFFIXES
+                         for row in samples[f"amplitude_{suffix}"]}
+            for split in ("validation", "test"):
+                with np.load(output / f"{split}.npz", allow_pickle=False) as held:
+                    forbidden.update(row.tobytes() for suffix in SUFFIXES
+                                     for row in held[f"amplitude_{suffix}"])
+            if any(row.tobytes() in forbidden for row in fno_samples):
+                raise ValueError("Independent FNO candidate overlaps DIOL or held-out data")
         import_provenance = ({key: value for key, value in imported_source.items()
                               if key != "source_shards"} if imported_source is not None else None)
         protocol = {
@@ -732,6 +855,15 @@ def generate(args: argparse.Namespace) -> dict[str, Any] | None:
             "source_hashes": source_hashes,
             "sobol_balance_note": settings["sobol_balance_note"],
         }
+        if neighbor_only:
+            protocol.update(schema_version=2, training_layout="three_neighbors_without_base",
+                            endpoint_roles=["neighbor_1", "neighbor_2", "neighbor_3"],
+                            base_forward_solves=0,
+                            third_seed=int(neighbor_config["third_direction_seed"]),
+                            fno_seed=int(neighbor_config["fno_seed"]),
+                            planned_fno_points=fno_count, planned_fno_candidate_pool=fno_cap,
+                            planned_total_training_endpoint_labels=3*target + fno_count,
+                            fno_candidate_plan_sha256=plan_digest({"amplitude": fno_samples}))
         if import_provenance is not None:
             protocol["training_import"] = import_provenance
         protocol_path = output / "protocol.json"
@@ -834,6 +966,12 @@ def generate(args: argparse.Namespace) -> dict[str, Any] | None:
         del samples
         require_free_disk(output, float(settings["minimum_free_disk_gib"]))
         path = assemble_shards(output, shards, update)
+        fno_summary = None
+        if neighbor_only:
+            fno_summary = generate_independent_fno(
+                samples=fno_samples, target=fno_count, runner=runner, output=output,
+                protocol_hash=protocol_hash, seed=int(neighbor_config["fno_seed"]),
+                bound=bound, update=update)
         train_summary = {
             "triples": completed, "successful_endpoint_labels": 3*completed,
             "secants": 3*completed, "independent_center_directions": 2*completed,
@@ -872,6 +1010,22 @@ def generate(args: argparse.Namespace) -> dict[str, Any] | None:
             "generation_wall_seconds_including_downtime": time.time() - started,
             "training_enabled": False, "optimization_enabled": False,
         }
+        if neighbor_only:
+            manifest.update(schema_version=2,
+                            definition="three OU neighbors; latent base metadata only; independent FNO points",
+                            training_layout="three_neighbors_without_base", base_forward_solves=0,
+                            endpoint_roles=["neighbor_1", "neighbor_2", "neighbor_3"],
+                            fno_points=fno_count, fno_candidate_pool=fno_cap,
+                            training_successful_endpoint_labels=3*completed + fno_count,
+                            independent_direction_count_per_triple=2,
+                            independent_ou_innovations_per_group=3,
+                            pair_effective_ou_time=2*t,
+                            accepted_centers_preserve_complete_sobol_prefix=False,
+                            accepted_base_candidates_preserve_complete_sobol_prefix=rejected == 0)
+            train_summary.pop("independent_center_directions")
+            train_summary["independent_secant_directions"] = 2*completed
+            train_summary["independent_ou_innovations"] = 3*completed
+            manifest["splits"]["fno_train"] = fno_summary
         if import_provenance is not None:
             manifest["training_import"] = import_provenance
             manifest["new_training_solver_calls"] = 0
@@ -890,14 +1044,15 @@ def generate(args: argparse.Namespace) -> dict[str, Any] | None:
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--config", type=Path, default=ROOT / "data" / "NACA" / "config.input.json")
-    parser.add_argument("--output-dir", type=Path, default=ROOT / "data" / "NACA" / "data")
+    parser.add_argument("--output-dir", type=Path,
+                        default=ROOT / "data" / "NACA" / "data" / "m3_t2p5e-3")
     parser.add_argument("--su2-template", type=Path, help="Path to the official SU2 NACA configuration")
     parser.add_argument("--su2-mesh", type=Path, help="Path to the official NACA mesh")
     parser.add_argument("--su2-bin-dir", type=Path, help="Directory containing SU2_CFD and SU2_DEF")
     parser.add_argument("--minimum-free-disk-gib", type=float,
                         help="Override the configured free-disk safety floor")
     parser.add_argument("--training-triples", type=int,
-                        help="Override 24576 accepted triples; use a separate output directory")
+                        help="Override the accepted neighbor-group count; use a separate output directory")
     parser.add_argument("--shard-triples", type=int)
     parser.add_argument("--max-new-shards", type=int, help="Stop cleanly after this many newly committed shards (restart test)")
     parser.add_argument("--reuse-training-shards-from", type=Path,

@@ -32,11 +32,12 @@ from .train_utility import (
 
 ROOT = Path(__file__).resolve().parents[2]
 DATA = ROOT / "data" / "NACA"
-DEFAULT_DATA_ROOT = DATA / "data" / "subsets"
-DEFAULT_TRAINING_ROOT = DATA / "data" / "training"
-DEFAULT_OUTPUT = DATA / "data" / "ensemble_metrics.json"
+RUN_ROOT = DATA / "data" / "m3_t2p5e-3"
+DEFAULT_DATA_ROOT = RUN_ROOT / "subsets"
+DEFAULT_TRAINING_ROOT = RUN_ROOT / "training"
+DEFAULT_OUTPUT = RUN_ROOT / "ensemble_metrics.json"
 SCALES = (1, 2, 4, 8)
-ARMS = ("diol", "output")
+ARMS = ("diol", "diol_dt", "output")
 SEEDS = tuple(range(20260920, 20260925))
 METRIC_KEYS = (
     "cp_surface_sample_relative_l1_mean",
@@ -158,10 +159,11 @@ def evaluate_group(scale: int, arm: str, device: torch.device, *,
                    data_root: Path = DEFAULT_DATA_ROOT,
                    training_root: Path = DEFAULT_TRAINING_ROOT,
                    batch_size: int = 16) -> dict[str, object]:
-    """Use the test metric definitions shared with both training methods."""
+    """Use the same held-out metric definitions for all three training methods."""
     if scale not in SCALES or arm not in ARMS:
         raise ValueError(f"Unknown group x{scale} {arm}")
-    dataset_dir = data_root / f"x{scale}" / arm
+    dataset_arm = "diol" if arm == "diol_dt" else arm
+    dataset_dir = data_root / f"x{scale}" / dataset_arm
     test_path = dataset_dir / "test.npz"
     expected_data_hashes = {
         split: _sha256(dataset_dir / f"{split}.npz")

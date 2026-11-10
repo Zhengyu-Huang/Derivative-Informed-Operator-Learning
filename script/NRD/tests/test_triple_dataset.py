@@ -57,7 +57,10 @@ def test_default_cli_dry_run_has_requested_counts_without_creating_data(tmp_path
     assert plan["splits"]["train"]["triples"] == 24576
     assert plan["splits"]["validation"]["triples"] == 512
     assert plan["splits"]["test"]["triples"] == 64
-    assert plan["splits"]["train"]["time"] == plan["splits"]["validation"]["time"] == 0.00125
+    assert plan["splits"]["train"]["time"] == 0.0025
+    assert plan["splits"]["validation"]["time"] == 0.00125
+    assert plan["splits"]["train"]["base_has_label"] is False
+    assert plan["streams"]["train"] == [10, 11, 12, 13]
     assert plan["splits"]["test"]["time"] == 0.005
     assert plan["total_triples"] == 25152
     assert plan["minimum_forward_solves"] == 75456
@@ -87,7 +90,7 @@ def assert_triple_science(root, config):
         fields, states, noise = arrays["log_diffusivity"], arrays["state"], arrays["innovations"]
         assert fields.shape == states.shape == (count, 3, 4, 4)
         assert fields.dtype == states.dtype == noise.dtype == np.float64
-        assert noise.shape == (count, 1 if split == "test" else 2, 4, 4)
+        assert noise.shape == (count, {"train": 3, "validation": 2, "test": 1}[split], 4, 4)
         assert all(np.isfinite(value).all() for value in arrays.values())
         np.testing.assert_array_equal(arrays["ids"], np.arange(count))
         assert arrays["ids"].dtype == arrays["candidate_ids"].dtype == np.int64
@@ -95,7 +98,14 @@ def assert_triple_science(root, config):
         assert np.all(states[:, :, :, (0, -1)] == 0)
         time = settings[f"{split}_time"]
         beta, rho = np.sqrt(-np.expm1(-2*time)), np.exp(-time)
-        if split == "test":
+        base = arrays["base_log_diffusivity"] if split == "train" else fields[:, 0]
+        if split == "train":
+            np.testing.assert_array_equal(fields, rho*base[:, None] + beta*noise)
+            assert "base_state" not in arrays
+            assert not np.array_equal(fields[:, 0], base)
+            assert not np.array_equal(noise[:, 2], noise[:, 0])
+            assert not np.array_equal(noise[:, 2], noise[:, 1])
+        elif split == "test":
             np.testing.assert_allclose(fields[:, 1], fields[:, 0] - 0.5*beta*noise[:, 0], atol=1e-14)
             np.testing.assert_allclose(fields[:, 2], fields[:, 0] + 0.5*beta*noise[:, 0], atol=1e-14)
             np.testing.assert_allclose((fields[:, 1] + fields[:, 2])/2, fields[:, 0], atol=1e-14)
@@ -108,11 +118,11 @@ def assert_triple_science(root, config):
         # candidate IDs, rather than accidentally sampling iid nodal values.
         for index, candidate in enumerate(arrays["candidate_ids"]):
             np.testing.assert_array_equal(
-                fields[index, 0], prior.sample(config["seed"], triple_dataset._TRIPLE_STREAMS[split][0], int(candidate)),
+                base[index], prior.sample(config["seed"], triple_dataset.triple_streams(config)[split][0], int(candidate)),
             )
             for branch in range(noise.shape[1]):
                 np.testing.assert_array_equal(
-                    noise[index, branch], prior.sample(config["seed"], triple_dataset._TRIPLE_STREAMS[split][branch+1], int(candidate)),
+                    noise[index, branch], prior.sample(config["seed"], triple_dataset.triple_streams(config)[split][branch+1], int(candidate)),
                 )
         for path in (root / split).glob("*.json"):
             commit = read_json(path)
@@ -276,6 +286,122 @@ def test_generation_public_api_lives_in_the_single_generation_module():
     assert triple_dataset.run_triples.__module__ == "script.NRD.generate_data"
     assert triple_dataset.plan_triples.__module__ == "script.NRD.generate_data"
     assert not (PROJECT_ROOT / "script/NRD/triple_dataset.py").exists()
+
+
+def test_training_never_solves_base_and_heldout_preserves_legacy_samples(tmp_path, tiny_config, monkeypatch):
+    prior = GaussianFEMPrior(make_solver(tiny_config), tiny_config)
+    original = triple_dataset._triple_solve_and_check
+    seen = []
+    def record(solver, field, load_norm):
+        seen.append(field.copy())
+        return original(solver, field, load_norm)
+    monkeypatch.setattr(triple_dataset, "_triple_solve_and_check", record)
+    triple_dataset.run_triples(tiny_config, tmp_path / "new", workers=1)
+    train = split_arrays(tmp_path / "new", "train")
+    assert len(seen) == 12  # six training labels, three validation, three test
+    for field in seen[:6]:
+        assert not any(np.array_equal(field, base) for base in train["base_log_diffusivity"])
+    legacy = deepcopy(tiny_config)
+    legacy["data"]["triple_dataset"].pop("training_construction")
+    legacy["data"].update(neighbors_per_center=2, ou_time=.00125)
+    legacy["data"]["triple_dataset"]["train_time"] = .00125
+    for split in ("validation", "test"):
+        old_fields, old_noise = triple_dataset._triple_sample_candidate(prior, legacy, split, 0)
+        new_fields, new_noise = triple_dataset._triple_sample_candidate(prior, tiny_config, split, 0)
+        np.testing.assert_array_equal(old_fields, new_fields)
+        np.testing.assert_array_equal(old_noise, new_noise)
+
+
+def test_legacy_completed_cohort_is_readable_but_new_configuration_cannot_resume_it(tmp_path, tiny_config, monkeypatch):
+    from script.NRD.data_utility import verify_triples
+    legacy = deepcopy(tiny_config)
+    legacy["data"]["triple_dataset"].pop("training_construction")
+    legacy["data"].update(neighbors_per_center=2, ou_time=.00125)
+    legacy["data"]["triple_dataset"]["train_time"] = .00125
+    root = tmp_path / "legacy"
+    triple_dataset.run_triples(legacy, root, workers=1)
+    assert read_json(root / "triples_protocol.json")["protocol"]["schema_version"] == 1
+    before = {p: file_sha256(p) for p in root.rglob("*") if p.is_file()}
+    monkeypatch.setattr(triple_dataset, "_triple_solve_and_check", lambda *a: pytest.fail("Unexpected PDE solve"))
+    with pytest.raises(ValueError, match="scientific protocol"):
+        triple_dataset.run_triples(tiny_config, root)
+    assert triple_dataset.authenticate_completed_triples(root)["status"] == "complete"
+    assert verify_triples(root, tmp_path / "legacy_audit.json", progress=False)["status"] == "passed"
+    assert before == {p: file_sha256(p) for p in root.rglob("*") if p.is_file()}
+
+
+def test_neighbor_only_configuration_keeps_inverse_only_legacy_api(tmp_path, tiny_config):
+    assert triple_dataset.generation_plan(tiny_config, stages=("inverse",))["total_forward_solves"] == 1
+    result = triple_dataset.run_generation(tiny_config, tmp_path / "inverse", stages=("inverse",))
+    assert result["new_forward_solves"] == 1
+    for stages in (("train",), ("centers",), ("validation",), ("test",)):
+        with pytest.raises(ValueError, match="requires --triples"):
+            triple_dataset.generation_plan(tiny_config, stages=stages)
+
+
+def test_inverse_only_can_follow_complete_same_config_triples_without_changing_labels(tmp_path, tiny_config):
+    # Force identical legacy/triple shard paths so accidental cross-protocol
+    # inventory cannot hide behind differing shard sizes in the fixture.
+    tiny_config = deepcopy(tiny_config)
+    tiny_config["data"].update(center_pool_size=2, centers_with_neighbors=2,
+                               validation_triples=1, test_centers=1, shard_size=1,
+                               training_forward_labels=6)
+    root = tmp_path / "cohort"
+    triple_dataset.run_triples(tiny_config, root, workers=1)
+    before = {p: (file_sha256(p), p.stat().st_mtime_ns) for p in root.rglob("*") if p.is_file()}
+    result = triple_dataset.run_generation(tiny_config, root, stages=("inverse",))
+    assert result["new_forward_solves"] == 1
+    assert result["status"] == "complete"
+    assert result["samples_expected"] == {"centers": 0, "train": 0, "validation": 0, "test": 0, "inverse": 1}
+    assert (root / "inverse.npz").is_file()
+    assert before == {p: (file_sha256(p), p.stat().st_mtime_ns) for p in before}
+    protocol = read_json(root / "protocol.json")["protocol"]
+    assert protocol["inverse_triple_source"]["protocol_hash"] == read_json(root / "triples_protocol.json")["protocol_hash"]
+    resumed = triple_dataset.run_generation(tiny_config, root, stages=("inverse",))
+    assert resumed["new_forward_solves"] == 0
+    assert triple_dataset.authenticate_completed_triples(root)["status"] == "complete"
+
+
+@pytest.mark.parametrize("damage", ["foreign", "mismatched_config", "partial", "unowned_inverse"])
+def test_inverse_cohort_permission_does_not_allow_foreign_or_unowned_outputs(tmp_path, tiny_config, damage):
+    root = tmp_path / "cohort"
+    if damage == "foreign":
+        root.mkdir()
+        (root / "foreign.txt").write_text("preserve")
+    else:
+        triple_dataset.run_triples(tiny_config, root, workers=1,
+                                   max_new_shards=1 if damage == "partial" else None)
+    config = deepcopy(tiny_config)
+    if damage == "mismatched_config":
+        config["seed"] += 1
+    if damage == "unowned_inverse":
+        (root / "inverse.npz").write_bytes(b"unowned inverse result")
+    before = {p: file_sha256(p) for p in root.rglob("*") if p.is_file()}
+    def forbidden(_config):
+        pytest.fail("Foreign cohort was allowed to construct the generation solver")
+    with pytest.raises(ValueError):
+        triple_dataset.run_generation(config, root, stages=("inverse",), solver_factory=forbidden)
+    assert not (root / "protocol.json").exists()
+    assert before == {p: file_sha256(p) for p in root.rglob("*") if p.is_file()}
+
+
+def test_three_neighbor_subsets_select_first_neighbor_never_base(tmp_path, tiny_config):
+    from script.NRD.data_utility import build_subsets, load_subset_arrays, read_json
+    config = deepcopy(tiny_config)
+    config["data"]["triple_dataset"].update(train_triples=6, shard_size=2)
+    root = tmp_path / "new"
+    triple_dataset.run_triples(config, root, workers=1)
+    result = build_subsets(root, scales=[1, 2], base_diol_triples=1, validation_triples=1, test_triples=1)
+    arrays = split_arrays(root, "train")
+    for scale in (1, 2):
+        dfield, dstate = load_subset_arrays(root / "subsets", scale, "diol", "train")
+        ofield, ostate = load_subset_arrays(root / "subsets", scale, "output", "train")
+        np.testing.assert_array_equal(dfield, arrays["log_diffusivity"][:scale].astype(np.float32))
+        np.testing.assert_array_equal(ofield, arrays["log_diffusivity"][:3*scale, 0].astype(np.float32))
+        np.testing.assert_array_equal(ostate[:scale], dstate[:, 0])
+        assert not np.array_equal(ofield, arrays["base_log_diffusivity"][:3*scale].astype(np.float32))
+    assert result["specification"]["point_order"]["train"] == ["neighbor_1", "neighbor_2", "neighbor_3"]
+    assert read_json(root / "subsets/x1/output/config.json")["training_selection"].startswith("first neighbor")
 
 
 def test_complete_historical_dataset_reused_read_only_after_source_move(tmp_path, tiny_config, monkeypatch):

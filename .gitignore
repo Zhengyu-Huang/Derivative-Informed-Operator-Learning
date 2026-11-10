@@ -6,5 +6,6 @@ __pycache__/
 .ruff_cache/
 tmp/
 data/NACA/data/
+data/NACA/checks/
 data/NRD/
 data/Comparison/

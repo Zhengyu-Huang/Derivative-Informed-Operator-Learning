@@ -28,6 +28,15 @@ from scipy.sparse.linalg import splu
 
 DEFAULT_CONFIG = Path(__file__).with_name("configs") / "paper_nrd.json"
 PROBLEM = "nonlinear_reaction_diffusion"
+NEIGHBOR_ONLY_CONSTRUCTION = "three_OU_neighbors_without_base"
+
+
+def uses_neighbor_only_training(config):
+    """Missing marker denotes the historical base-plus-two cohort."""
+    construction = config["data"].get("triple_dataset", {}).get("training_construction")
+    if construction not in (None, NEIGHBOR_ONLY_CONSTRUCTION):
+        raise ValueError("Unsupported triple_dataset.training_construction")
+    return construction == NEIGHBOR_ONLY_CONSTRUCTION
 
 
 SUPPORTED_SCALES = (0.25, 0.5, 1, 2, 4, 8)
@@ -176,9 +185,12 @@ def validate_config(config):
             raise ValueError(f"Invalid nonnegative integer data.{key} (shard_size must be positive)")
     if config["data"]["centers_with_neighbors"] > config["data"]["center_pool_size"]:
         raise ValueError("OU triples must use centers in the training center pool")
-    if config["data"]["neighbors_per_center"] != 2 or config["data"]["training_state_noise"] != 0:
-        raise ValueError("This data generator uses exactly two neighbors and noise-free training states")
-    if config["data"]["training_forward_labels"] != config["data"]["center_pool_size"] + 2*config["data"]["centers_with_neighbors"]:
+    neighbors = 3 if uses_neighbor_only_training(config) else 2
+    if config["data"]["neighbors_per_center"] != neighbors or config["data"]["training_state_noise"] != 0:
+        raise ValueError(f"This data protocol requires {neighbors} neighbors and noise-free training states")
+    training_budget = (3 * config["data"]["centers_with_neighbors"] if uses_neighbor_only_training(config)
+                       else config["data"]["center_pool_size"] + 2*config["data"]["centers_with_neighbors"])
+    if config["data"]["training_forward_labels"] != training_budget:
         raise ValueError("training_forward_labels does not match the actual generation budget")
     points = sensor_coordinates(config)
     if points.shape != (config["observation"]["count"], 2):
@@ -316,6 +328,16 @@ def ou_triple(prior, master_seed, streams, sample_id, time):
     innovations = np.stack([prior.sample(master_seed, stream, sample_id) for stream in streams[1:]])
     rho, beta = np.exp(-time), np.sqrt(-np.expm1(-2 * time))
     return np.concatenate([center[None], rho * center[None] + beta * innovations]), innovations
+
+
+def ou_neighbors(prior, master_seed, streams, sample_id, time):
+    """Three conditionally independent OU neighbors; base is metadata only."""
+    if len(streams) != 4 or len(set(streams)) != 4 or not np.isfinite(time) or time <= 0:
+        raise ValueError("Neighbor-only sampling requires four distinct streams and positive time")
+    base = prior.sample(master_seed, streams[0], sample_id)
+    innovations = np.stack([prior.sample(master_seed, stream, sample_id) for stream in streams[1:]])
+    rho, beta = np.exp(-time), np.sqrt(-np.expm1(-2 * time))
+    return rho * base[None] + beta * innovations, innovations, base
 
 
 def observation_matrix(nodes, coordinates):
@@ -631,7 +653,7 @@ def _source_subset_specification(data_dir, scales, base, validation, test):
         used_shards.append({key: record[key] for key in ("split", "start", "stop", "file", "arrays")})
     if cursors != available:
         raise ValueError("Source shard inventory does not cover declared counts")
-    return {"source_root": str(root), "source_fingerprint": fingerprint,
+    spec = {"source_root": str(root), "source_fingerprint": fingerprint,
             "physical_config": config, "source_files": source_files, "used_shards": used_shards,
             "source_counts": available, "scales": list(scales), "counts": counts,
             "base_diol_triples": base, "validation_triples": validation, "test_triples": test,
@@ -642,6 +664,11 @@ def _source_subset_specification(data_dir, scales, base, validation, test):
                             "validation": ["center", "neighbor_1", "neighbor_2"],
                             "test": ["center", "minus", "plus"]},
             "control": "equal forward-label count, with shared center labels and nested prefixes"}
+    if uses_neighbor_only_training(config):
+        spec["point_order"]["train"] = ["neighbor_1", "neighbor_2", "neighbor_3"]
+        spec["control"] = "equal forward-label count; FNO uses first neighbor of first 3N accepted groups; DIOL uses all neighbors of first N groups"
+        spec["base_role"] = "sampling metadata only; never included in subset fields or states"
+    return spec
 
 
 def _subset_inventory(specification):
@@ -724,10 +751,12 @@ def _subset_config(spec, label, arm):
             "physical_config": spec["physical_config"],
             "training_samples": count["diol_triples"] if arm == "diol" else count["output_centers"],
             "training_forward_labels": count["forward_labels_per_arm"],
-            "shared_training_centers": count["diol_triples"],
+            ("shared_training_first_endpoints" if uses_neighbor_only_training(spec["physical_config"])
+             else "shared_training_centers"): count["diol_triples"],
             "validation_triples": spec["validation_triples"], "test_triples": spec["test_triples"],
             "dtype": "float32", "training_selection": "first accepted triples" if arm == "diol"
-                                                        else "centers of first accepted triples",
+                                                        else ("first neighbor of first accepted groups" if uses_neighbor_only_training(spec["physical_config"])
+                                                              else "centers of first accepted triples"),
             "point_order": spec["point_order"], "files": {s: s + ".npz" for s in SUBSET_SPLITS}}
 
 
@@ -972,8 +1001,8 @@ def load_subset_arrays(subsets_root, scale, arm, split):
 
 # Independent saved-triple verification (no PDE solves).
 _VERIFY_PROJECT_ROOT = Path(__file__).resolve().parents[2]
-DEFAULT_VERIFY_DATA = _VERIFY_PROJECT_ROOT / "data/NRD/data"
-DEFAULT_VERIFY_OUTPUT = _VERIFY_PROJECT_ROOT / "data/NRD/checks/triples_verification.json"
+DEFAULT_VERIFY_DATA = _VERIFY_PROJECT_ROOT / "data/NRD/data/m3_t2p5e-3"
+DEFAULT_VERIFY_OUTPUT = _VERIFY_PROJECT_ROOT / "data/NRD/checks/m3_t2p5e-3/triples_verification.json"
 _VERIFY_SPLITS = ("train", "validation", "test")
 _VERIFY_STREAMS = {"train": [10, 11, 12], "validation": [20, 21, 22], "test": [30, 31]}
 _VERIFY_AUDIT_KEYS = (
@@ -1109,7 +1138,7 @@ def _verify_triple_dataset(root, report, progress):
     protocol_hash = canonical_hash(protocol)
     _verify_require(saved.get("protocol_hash") == protocol_hash == manifest.get("protocol_hash"),
              "Protocol fingerprint mismatch")
-    _verify_require(protocol.get("kind") == "quality_filtered_NRD_triples" and protocol.get("schema_version") == 1,
+    _verify_require(protocol.get("kind") == "quality_filtered_NRD_triples" and protocol.get("schema_version") in (1, 2),
              "Unsupported triple protocol")
     _verify_require(manifest.get("status") == "complete", "Dataset is not complete; verification requires a frozen complete manifest")
     config = protocol["config"]
@@ -1124,7 +1153,11 @@ def _verify_triple_dataset(root, report, progress):
     _verify_require(authenticate_completed_triples(root, config=config) == manifest,
              "Complete dataset changed during authentication")
     plan = protocol["plan"]
-    _verify_require(manifest["plan"] == plan and plan.get("streams") == _VERIFY_STREAMS, "Plan or random streams differ")
+    streams = {split: list(values) for split, values in _VERIFY_STREAMS.items()}
+    no_base = uses_neighbor_only_training(config)
+    if no_base:
+        streams["train"].append(13)
+    _verify_require(manifest["plan"] == plan and plan.get("streams") == streams, "Plan or random streams differ")
     data = config["data"]["triple_dataset"]
     counts = {split: _verify_integer(data[f"{split}_triples"], f"{split} count") for split in _VERIFY_SPLITS}
     shard_size = _verify_integer(data["shard_size"], "shard_size", 1)
@@ -1192,18 +1225,25 @@ def _verify_triple_dataset(root, report, progress):
         t = float(data[f"{split}_time"])
         beta, rho = float(np.sqrt(-np.expm1(-2 * t))), float(np.exp(-t))
         order = ["center", "minus", "plus"] if split == "test" else ["center", "OU_neighbor_1", "OU_neighbor_2"]
+        neighbors_only = no_base and split == "train"
+        if neighbors_only:
+            order = ["OU_neighbor_1", "OU_neighbor_2", "OU_neighbor_3"]
         _verify_require(record["time"] == t and record["beta"] == beta and record["rho"] == rho
                  and record["rho_applied"] is (split != "test") and record["member_order"] == order,
                  f"Incorrect sampling metadata: {commit_path}")
         expected_kind = "centered_symmetric" if split == "test" else "stationary_OU_two_neighbors"
+        if neighbors_only:
+            expected_kind = "stationary_OU_three_neighbors_without_base"
         _verify_require(record["sampling_kind"] == expected_kind, f"Incorrect sampling kind: {commit_path}")
         batch, n = stop - start, solver.n
         shapes = {"log_diffusivity": (batch, 3, n, n), "state": (batch, 3, n, n),
-                  "innovations": (batch, 1 if split == "test" else 2, n, n),
+                  "innovations": (batch, 3 if neighbors_only else (1 if split == "test" else 2), n, n),
                   "ids": (batch,), "candidate_ids": (batch,)}
+        if neighbors_only:
+            shapes["base_log_diffusivity"] = (batch, n, n)
         with np.load(data_path, allow_pickle=False) as archive:
-            _verify_require(set(archive.files) == _VERIFY_ARRAY_KEYS, f"Unexpected NPZ arrays: {data_path}")
-            arrays = {key: archive[key] for key in _VERIFY_ARRAY_KEYS}
+            _verify_require(set(archive.files) == set(shapes), f"Unexpected NPZ arrays: {data_path}")
+            arrays = {key: archive[key] for key in shapes}
         for key, array in arrays.items():
             expected_dtype = np.dtype("int64" if key in {"ids", "candidate_ids"} else "float64")
             _verify_require(array.shape == shapes[key] and array.dtype == expected_dtype
@@ -1222,17 +1262,20 @@ def _verify_triple_dataset(root, report, progress):
                  f"Saved candidate has no successful ledger record: {data_path}")
         fields, states, innovations = arrays["log_diffusivity"], arrays["state"], arrays["innovations"]
         _verify_require(np.all(states.reshape(batch, 3, -1)[:, :, solver.boundary] == 0), f"Nonzero state boundary: {data_path}")
-        if split == "test":
+        base_fields = arrays["base_log_diffusivity"] if neighbors_only else fields[:, 0]
+        if neighbors_only:
+            expected_fields = rho * base_fields[:, None] + beta * innovations
+        elif split == "test":
             expected_fields = np.stack((fields[:, 0] - beta * innovations[:, 0] / 2,
                                         fields[:, 0] + beta * innovations[:, 0] / 2), axis=1)
         else:
             expected_fields = rho * fields[:, :1] + beta * innovations
-        construction_difference = _verify_array_close(fields[:, 1:], expected_fields, f"Triple construction in {data_path}")
+        construction_difference = _verify_array_close(fields if neighbors_only else fields[:, 1:], expected_fields, f"Triple construction in {data_path}")
         report["max_ou_construction_difference"] = max(report["max_ou_construction_difference"], construction_difference)
         first_candidate = int(candidates[0])
-        expected_center = prior.sample(config["seed"], _VERIFY_STREAMS[split][0], first_candidate)
-        expected_noise = np.stack([prior.sample(config["seed"], stream, first_candidate) for stream in _VERIFY_STREAMS[split][1:]])
-        reproduction_difference = max(_verify_array_close(fields[0, 0], expected_center, f"Center RNG in {data_path}"),
+        expected_center = prior.sample(config["seed"], streams[split][0], first_candidate)
+        expected_noise = np.stack([prior.sample(config["seed"], stream, first_candidate) for stream in streams[split][1:]])
+        reproduction_difference = max(_verify_array_close(base_fields[0], expected_center, f"Base RNG in {data_path}"),
             _verify_array_close(innovations[0], expected_noise, f"Innovation RNG in {data_path}"))
         report["max_prior_reproduction_difference"] = max(report["max_prior_reproduction_difference"], reproduction_difference)
         qualities = record["quality"]

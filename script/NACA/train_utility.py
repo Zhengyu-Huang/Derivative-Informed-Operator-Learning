@@ -31,13 +31,13 @@ from torch.utils.data import DataLoader, Dataset
 from src.fno1d import FNO1d, PhysicalFNO1d, channel_statistics
 
 
-Method = Literal["output", "diol"]
+Method = Literal["output", "diol", "diol_dt"]
 ModelKind = Literal["fno"]
 
-# The three accepted SU2 endpoint labels of each local OU neighborhood.
+# Serialized endpoint slots. For training they are neighbor 1/2/3; only the
+# unchanged validation/test splits use a physical center in the first slot.
 SUFFIXES = ("center", "minus", "plus")
-# DIOL uses all undirected secant edges: the two center-neighbor edges and
-# the neighbor-neighbor edge.  No SU2 derivative label is needed for these.
+# DIOL uses all three undirected neighbor-neighbor secants during training.
 ALL_EDGES = (("center", "minus"), ("center", "plus"), ("minus", "plus"))
 EDGE_MODES = {
     "one": ALL_EDGES[:1],
@@ -674,11 +674,11 @@ def _metrics(
 # Training triples expose the same three pressure endpoints but contain OU
 # secants, not the held-out central-difference derivative target.
 class LocalPairTripleDataset(Dataset[dict[str, Tensor]]):
-    """Three nearby pressure fields with two independent OU branches.
+    """Three nearby pressure fields in stable serialized endpoint slots.
 
-    The center and two OU neighbors provide three accepted SU2 pressure labels
-    and three undirected secant edges.  Arrays are loaded once into CPU memory;
-    the DataLoader moves only the current minibatch to the selected device.
+    Training uses three OU neighbors without the generating base; validation
+    retains its center and two neighbors. Only pressure endpoint arrays enter
+    minibatches, so any stored latent/amplitude base is provenance, not input.
     """
 
     fields = tuple(
@@ -688,7 +688,7 @@ class LocalPairTripleDataset(Dataset[dict[str, Tensor]]):
         + [f"drag_{suffix}" for suffix in SUFFIXES]
     )
 
-    def __init__(self, path: Path) -> None:
+    def __init__(self, path: Path, *, dt_transport: dict | None = None) -> None:
         with np.load(path) as loaded:
             missing = set(self.fields) - set(loaded.files)
             if missing:
@@ -699,6 +699,11 @@ class LocalPairTripleDataset(Dataset[dict[str, Tensor]]):
             }
             self.beta = float(loaded["beta"])
             self.rho = float(loaded["rho"])
+        if dt_transport is not None:
+            from .transport import prepare_dt_edges
+
+            self.data.update({name: torch.from_numpy(np.ascontiguousarray(values)).to(torch.float32)
+                              for name, values in prepare_dt_edges(path, dt_transport).items()})
         lengths = {value.shape[0] for value in self.data.values()}
         if len(lengths) != 1:
             raise ValueError(f"Inconsistent local-triple lengths in {path}")
@@ -708,6 +713,32 @@ class LocalPairTripleDataset(Dataset[dict[str, Tensor]]):
 
     def __getitem__(self, index: int) -> dict[str, Tensor]:
         return {name: value[index] for name, value in self.data.items()}
+
+
+def validate_training_layout(path: Path, config: dict[str, Any], arm: str) -> None:
+    """Reject old base-containing data before starting the selected M=3 run."""
+    settings = config.get("training_neighbors_without_base", {})
+    if (settings.get("enabled") is not True or settings.get("count") != 3
+            or settings.get("time") != 0.0025):
+        raise ValueError("Training requires M=3 neighbors without base at t=0.0025; regenerate data")
+    with np.load(path, allow_pickle=False) as archive:
+        if arm in ("diol", "diol_dt"):
+            required = {"training_layout", "endpoint_roles", "training_time", "rho", "beta"}
+            if not required.issubset(archive.files):
+                raise ValueError("DIOL training archive lacks no-base metadata; regenerate data")
+            if (str(archive["training_layout"].item()) != "three_neighbors_without_base"
+                    or archive["endpoint_roles"].tolist() != ["neighbor_1", "neighbor_2", "neighbor_3"]
+                    or not math.isclose(float(archive["training_time"]), 0.0025, rel_tol=1e-12)
+                    or not math.isclose(float(archive["rho"]), math.exp(-0.0025), rel_tol=1e-12)
+                    or not math.isclose(float(archive["beta"]), math.sqrt(-math.expm1(-0.005)), rel_tol=1e-12)):
+                raise ValueError("DIOL training archive does not match M=3 neighbors without base at t=0.0025")
+        elif arm == "output":
+            if (not {"sampling_kind", "endpoint_role"}.issubset(archive.files)
+                    or str(archive["sampling_kind"].item()) != "independent_scrambled_sobol"
+                    or str(archive["endpoint_role"].item()) != "independent_fno"):
+                raise ValueError("FNO training requires the independent Sobol pool; regenerate data")
+        else:
+            raise ValueError(f"Unknown training arm: {arm}")
 
 
 def _pairwise_midpoints(
@@ -799,7 +830,15 @@ def _batch_losses(
     if method == "output":
         derivative_loss = output_loss.new_zeros(())
     else:
-        midpoint, geometry_delta, pressure_delta = _pairwise_midpoints(batch, edges)
+        if method == "diol_dt":
+            midpoint, geometry_delta, pressure_delta = (
+                torch.cat([batch[f"dt_{kind}_{left}_{right}"] for left, right in edges], dim=0)
+                for kind in ("location", "direction", "target")
+            )
+        elif method == "diol":
+            midpoint, geometry_delta, pressure_delta = _pairwise_midpoints(batch, edges)
+        else:
+            raise ValueError(f"Unsupported derivative method: {method}")
         # Differentiate the learned operator, not the SU2 solver.  torch.func
         # keeps the derivative path differentiable for optimizer updates.
         _, tangent = jvp(model, (midpoint,), (geometry_delta,))
@@ -894,7 +933,7 @@ def _save_checkpoint(
                 name: value.detach().cpu() for name, value in model.state_dict().items()
             },
             "experiment_config": config,
-            "training_data_kind": "local_pair_triple",
+            "training_data_kind": "three_neighbors_without_base",
             "local_secant_edge_mode": edge_mode,
     }
     if atomic:
@@ -997,7 +1036,7 @@ centered_metrics = _metrics
 
 # Local-triple derivative-informed FNO training.
 def _train_diol_method(
-    method: Literal["diol"],
+    method: Literal["diol", "diol_dt"],
     config: dict[str, Any],
     train: LocalPairTripleDataset,
     validation: LocalPairTripleDataset,
@@ -1008,7 +1047,7 @@ def _train_diol_method(
     input_hashes: dict[str, str] | None = None,
     restartable_fno: bool = False,
 ) -> dict[str, Any]:
-    if method != "diol":
+    if method not in ("diol", "diol_dt"):
         raise ValueError("The DIOL trainer supports only the three-point method")
     training_config = config["training"]
     seed = int(config["seed"])
@@ -1201,7 +1240,7 @@ def _train_diol_method(
         "method": method,
         "model_kind": model_kind,
         "seed": seed,
-        "training_data_kind": "local_pair_triple",
+        "training_data_kind": "three_neighbors_without_base",
         "local_secant_edge_mode": edge_mode,
         "secants_per_triple": len(edges),
         "best_epoch": best_epoch,
@@ -1277,9 +1316,11 @@ def train_diol_fno(args: argparse.Namespace) -> dict[str, Any]:
     with args.config.open(encoding="utf-8") as stream:
         config = json.load(stream)
     requested_methods = getattr(args, "methods", None)
-    if requested_methods is not None and tuple(requested_methods) != ("diol",):
-        raise ValueError("DIOL FNO accepts only --methods diol")
-    config["training"]["methods"] = ["diol"]
+    method = "diol" if requested_methods is None else requested_methods[0] if len(requested_methods) == 1 else None
+    if method not in ("diol", "diol_dt"):
+        raise ValueError("Choose exactly one DIOL method: diol (chord) or diol_dt")
+    validate_training_layout(args.dataset_dir / "train.npz", config, method)
+    config["training"]["methods"] = [method]
     if args.epochs is not None:
         config["training"]["epochs"] = int(args.epochs)
     if args.seed is not None:
@@ -1298,6 +1339,15 @@ def train_diol_fno(args: argparse.Namespace) -> dict[str, Any]:
     restartable_fno = bool(getattr(args, "restartable_fno", False))
     if restartable_fno and model_kind != "fno":
         raise ValueError("--restartable-fno requires --model-kind fno")
+    transport = None
+    config["training"]["derivative_geometry"] = {"method": "central_chord", "direction_scale": 1.0}
+    if method == "diol_dt":
+        from .transport import fit_geometry_transport
+
+        transport, record = fit_geometry_transport(args.dataset_dir / "train.npz")
+        record.update(method="central_dt", direction_scale=0.5,
+                      implementation_sha256=_sha256(Path(__file__).with_name("transport.py")))
+        config["training"]["derivative_geometry"] = record
     resolved_path = args.output_dir / "config.resolved.json"
     input_hashes = None
     if restartable_fno:
@@ -1313,8 +1363,8 @@ def train_diol_fno(args: argparse.Namespace) -> dict[str, Any]:
             split: _sha256(args.dataset_dir / f"{split}.npz")
             for split in ("train", "validation", "test")
         }
-    train = LocalPairTripleDataset(args.dataset_dir / "train.npz")
-    validation = LocalPairTripleDataset(args.dataset_dir / "validation.npz")
+    train = LocalPairTripleDataset(args.dataset_dir / "train.npz", dt_transport=transport)
+    validation = LocalPairTripleDataset(args.dataset_dir / "validation.npz", dt_transport=transport)
     test = CenteredTripleDataset(args.dataset_dir / "test.npz")
     resolved_device = (
         "cuda" if torch.cuda.is_available() else "cpu"
@@ -1335,8 +1385,8 @@ def train_diol_fno(args: argparse.Namespace) -> dict[str, Any]:
         "edge_mode": str(config["training"]["local_secant_edges"]),
         "model_kind": str(config["training"].get("model_kind", "fno")),
         "methods": {
-            "diol": _train_diol_method(
-                "diol",
+            method: _train_diol_method(
+                method,
                 config,
                 train,
                 validation,
@@ -1756,6 +1806,7 @@ def train_output_fno(args: argparse.Namespace) -> dict[str, Any]:
         raise ValueError(f"Supported point counts are {SUPPORTED_TRAIN_POINTS}")
     with args.config.open(encoding="utf-8") as stream:
         config = json.load(stream)
+    validate_training_layout(args.train_npz, config, "output")
     config["training"]["methods"] = ["output"]
     config["training"]["model_kind"] = "fno"
     config["training"]["epochs"] = int(args.epochs)

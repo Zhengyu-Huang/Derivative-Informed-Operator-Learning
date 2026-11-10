@@ -1,15 +1,15 @@
 """Run the risk-only NACA0012 FNO design search on a fresh local experiment.
 
-Run ``search`` to optimize all eight (scale, training arm) ensembles using
+Run ``search`` to optimize all twelve (scale, training arm) ensembles using
 their newly trained five-member checkpoints. Each completed SLSQP start is saved,
 so an interrupted search resumes at the next start. Only after every group's
-search is complete are all eight candidate selections and search hashes frozen.
+search is complete are all twelve candidate selections and search hashes frozen.
 ``verify`` can then run SU2 once for each selected candidate; its results never
 change the surrogate selection. Neither command reads the held-out test split
 or queries nearest training samples during optimization.
 
 The search reads the generated configuration, source manifest, subset plan,
-one DIOL geometry subset, and the 40 trained model weights from one run root.
+one DIOL geometry subset, and the 60 trained model weights from one run root.
 An SU2 installation and case assets are needed only for ``verify``.
 """
 
@@ -47,13 +47,15 @@ if str(REPOSITORY_ROOT) not in sys.path:
 from script.NACA.data_utility import _read_numeric_csv, _set_option, canonicalize_surface
 from script.NACA.train_utility import _surface_quadrature_weights
 
-DEFAULT_DATA_ROOT = REPOSITORY_ROOT / "data" / "NACA" / "data"
+DEFAULT_DATA_ROOT = REPOSITORY_ROOT / "data" / "NACA" / "data" / "m3_t2p5e-3"
 DEFAULT_OUTPUT_ROOT = DEFAULT_DATA_ROOT / "optimization_risk_8starts_3sigma"
 DEFAULT_REFERENCE_ROOT = DEFAULT_DATA_ROOT / "reference_su2_8starts"
 SCALES = (1, 2, 4, 8)
-ARMS = ("diol", "output")
-SOURCE_TRAIN_TRIPLES = 24576
-SOURCE_CANDIDATE_CAP = 32768
+ARMS = ("diol", "diol_dt", "output")
+SOURCE_TRAIN_TRIPLES = 8192
+SOURCE_CANDIDATE_CAP = 16384
+SOURCE_FNO_POINTS = 24576
+SOURCE_FNO_CANDIDATE_CAP = 32768
 SEEDS = (20260920, 20260921, 20260922, 20260923, 20260924)
 TRAINING_BOUND = 0.005
 SEARCH_BOUND = 0.0025
@@ -467,7 +469,7 @@ class Inputs:
 
 
 def prepare_inputs(data_root: Path) -> Inputs:
-    """Bind one generated source, its subsets, and all 40 trained weights."""
+    """Bind one generated source, its subsets, and all 60 trained weights."""
     data_root = data_root.resolve()
     config_path = data_root / "config.input.json"
     manifest_path = data_root / "manifest.json"
@@ -494,28 +496,53 @@ def prepare_inputs(data_root: Path) -> Inputs:
     source_hashes = plan["source_sha256"]
     splits = manifest["splits"]
     train_split = splits["train"]
+    fno_split = splits.get("fno_train", {})
+    neighbors = config.get("training_neighbors_without_base", {})
+    if (neighbors.get("enabled") is not True or neighbors.get("count") != 3
+            or neighbors.get("time") != 0.0025
+            or neighbors.get("fno_points") != SOURCE_FNO_POINTS
+            or neighbors.get("fno_candidate_pool") != SOURCE_FNO_CANDIDATE_CAP
+            or any(document.get("schema_version") != 2 for document in (plan, manifest, protocol))
+            or any(document.get("training_layout") != "three_neighbors_without_base"
+                   for document in (plan, manifest, protocol))
+            or any(document.get("endpoint_roles") != ["neighbor_1", "neighbor_2", "neighbor_3"]
+                   for document in (plan, manifest, protocol))
+            or protocol.get("time") != 0.0025
+            or plan.get("training_time") != 0.0025
+            or protocol.get("base_forward_solves") != 0 or manifest.get("base_forward_solves") != 0
+            or protocol.get("planned_fno_points") != SOURCE_FNO_POINTS
+            or protocol.get("planned_fno_candidate_pool") != SOURCE_FNO_CANDIDATE_CAP
+            or protocol.get("planned_total_training_endpoint_labels") != 3 * SOURCE_TRAIN_TRIPLES + SOURCE_FNO_POINTS
+            or manifest.get("fno_points") != SOURCE_FNO_POINTS
+            or manifest.get("fno_candidate_pool") != SOURCE_FNO_CANDIDATE_CAP
+            or fno_split.get("points") != SOURCE_FNO_POINTS
+            or fno_split.get("candidate_pool") != SOURCE_FNO_CANDIDATE_CAP
+            or not SOURCE_FNO_POINTS <= int(fno_split.get("attempted_candidates", 0)) <= SOURCE_FNO_CANDIDATE_CAP
+            or fno_split.get("sampling_kind") != "independent_scrambled_sobol"
+            or source_hashes.get("fno_pool") != fno_split.get("sha256")
+            or fno_split.get("protocol_sha256") != protocol_hash):
+        raise ValueError("Source protocol must bind M=3 neighbors without base and the independent FNO pool")
     if (int(config["data"]["local_pair_triples"]["train"]) != SOURCE_TRAIN_TRIPLES
             or int(config["large_generation"]["candidate_pool_size"]) != SOURCE_CANDIDATE_CAP
             or int(manifest["training_triples"]) != SOURCE_TRAIN_TRIPLES
             or int(manifest["candidate_pool"]) != SOURCE_CANDIDATE_CAP
-            or int(manifest["training_successful_endpoint_labels"]) != 3 * SOURCE_TRAIN_TRIPLES
+            or int(manifest["training_successful_endpoint_labels"]) != 3 * SOURCE_TRAIN_TRIPLES + SOURCE_FNO_POINTS
             or int(train_split["triples"]) != SOURCE_TRAIN_TRIPLES
             or int(train_split["successful_endpoint_labels"]) != 3 * SOURCE_TRAIN_TRIPLES
             or not SOURCE_TRAIN_TRIPLES <= int(train_split["attempted_candidates"]) <= SOURCE_CANDIDATE_CAP
             or int(protocol["planned_training_triples"]) != SOURCE_TRAIN_TRIPLES
             or int(protocol["planned_endpoint_labels"]) != 3 * SOURCE_TRAIN_TRIPLES
             or int(protocol["candidate_pool"]) != SOURCE_CANDIDATE_CAP
-            or plan["schema_version"] != 1
             or manifest["protocol_sha256"] != protocol_hash
             or protocol["config_sha256"] != config_hash
             or source_hashes["config"] != config_hash
             or source_hashes["full_triples"] != splits["train"]["sha256"]
             or any(source_hashes[split] != splits[split]["sha256"]
                    for split in ("validation", "test"))):
-        raise ValueError("Source manifest, subset plan, and 24576-triple/32768-candidate run disagree")
+        raise ValueError("Source manifest, subset plan, and 8192-triple/16384-candidate run disagree")
     for label, path in (
         ("full_triples", data_root / "train.npz"),
-        ("center_pool", data_root / "center_pool_24576.npz"),
+        ("fno_pool", data_root / "fno_train.npz"),
         ("validation", data_root / "validation.npz"),
         ("test", data_root / "test.npz"),
     ):
@@ -539,10 +566,12 @@ def prepare_inputs(data_root: Path) -> Inputs:
         if (int(scale_plan["diol_triples"]) != expected_triples
                 or int(scale_plan["diol_su2_labels"]) != expected_points
                 or int(scale_plan["output_points"]) != expected_points
-                or int(scale_plan["output_su2_labels"]) != expected_points):
+                or int(scale_plan["output_su2_labels"]) != expected_points
+                or scale_plan.get("shared_center_labels") != 0):
             raise ValueError(f"x{scale} equal-label subset counts differ from the protocol")
         for arm in ARMS:
-            dataset_dir = data_root / "subsets" / f"x{scale}" / arm
+            dataset_arm = "diol" if arm == "diol_dt" else arm
+            dataset_dir = data_root / "subsets" / f"x{scale}" / dataset_arm
             train_path = dataset_dir / "train.npz"
             dataset_config = dataset_dir / "config.input.json"
             validation_path = dataset_dir / "validation.npz"
@@ -551,7 +580,7 @@ def prepare_inputs(data_root: Path) -> Inputs:
                        (train_path, dataset_config, validation_path, test_path)):
                 raise FileNotFoundError(f"Missing generated subset: {dataset_dir}")
             train_hash = _sha256(train_path)
-            if (train_hash != plan["scales"][str(scale)]["train_sha256"][arm]
+            if (train_hash != plan["scales"][str(scale)]["train_sha256"][dataset_arm]
                     or _sha256(dataset_config) != config_hash
                     or _sha256(validation_path) != source_hashes["validation"]
                     or _sha256(test_path) != source_hashes["test"]):
@@ -870,7 +899,7 @@ def _validate_import_provenance(
     if not imported:
         return None
     if settings.risk_multiplier != 2.0 or len(imported) != len(SCALES) * len(ARMS):
-        raise ValueError("Imported prefix is only valid for a complete eight-group 2σ run")
+        raise ValueError("Imported prefix is only valid for a complete twelve-group 2σ run")
     expected_keys = {
         "source_root", "source_global_freeze_sha256", "source_search_sha256",
         "source_starts", "imported_start_indices",
@@ -910,7 +939,7 @@ def _validate_import_provenance(
 
 def _expected_freeze(output_root: Path, inputs: Inputs,
                      settings: SearchSettings = DEFAULT_SETTINGS) -> dict[str, Any]:
-    """Build the eight selections without reading any SU2 outcome."""
+    """Build the twelve selections without reading any SU2 outcome."""
     searches: dict[str, Any] = {}
     imported: dict[tuple[int, str], dict[str, Any]] = {}
     for scale in SCALES:
@@ -935,7 +964,7 @@ def _expected_freeze(output_root: Path, inputs: Inputs,
         "run_manifest_sha256": inputs.manifest_sha256,
         "subset_plan_sha256": inputs.subset_plan_sha256,
         "generation_protocol_sha256": inputs.generation_protocol_sha256,
-        "selection_role": "all eight risk-objective FNO selections before any SU2 verification",
+        "selection_role": "all twelve risk-objective FNO selections before any SU2 verification",
         "strategy": "mean_std",
         "objective_normalization_scale": DRAG_SCALE,
         "searches": searches,
@@ -948,10 +977,10 @@ def _load_frozen(output_root: Path, inputs: Inputs,
                  settings: SearchSettings = DEFAULT_SETTINGS) -> dict[str, Any]:
     path = output_root / "frozen_searches.json"
     if not path.is_file():
-        raise FileNotFoundError("Run search to freeze all eight groups before verify")
+        raise FileNotFoundError("Run search to freeze all twelve groups before verify")
     frozen = _read_json(path)
     if frozen != _expected_freeze(output_root, inputs, settings):
-        raise ValueError("Frozen selections or one of the eight search hashes changed")
+        raise ValueError("Frozen selections or one of the twelve search hashes changed")
     return frozen
 
 
@@ -1122,9 +1151,9 @@ def _verify_group(output_root: Path, inputs: Inputs, frozen: dict[str, Any],
 def verify(output_root: Path, inputs: Inputs, *, template: Path | None = None,
            mesh: Path | None = None, binary_dir: Path | None = None,
            settings: SearchSettings = DEFAULT_SETTINGS) -> dict[str, Any]:
-    """Verify at most eight previously frozen candidates with direct SU2."""
+    """Verify at most twelve previously frozen candidates with direct SU2."""
     with _output_lock(output_root):
-        frozen = _load_frozen(output_root, inputs, settings)  # Validate all eight first.
+        frozen = _load_frozen(output_root, inputs, settings)  # Validate all twelve first.
         freeze_path = output_root / "frozen_searches.json"
         freeze_hash = _sha256(freeze_path)
         config = deepcopy(inputs.config)
@@ -1173,7 +1202,7 @@ def verify(output_root: Path, inputs: Inputs, *, template: Path | None = None,
         summary = {
             "global_freeze_sha256": _sha256(output_root / "frozen_searches.json"),
             "verification_assets_sha256": verification_assets_sha256,
-            "verification_scope": "at most eight frozen risk candidates",
+            "verification_scope": "at most twelve frozen risk candidates",
             "su2_used_to_select_candidate": False,
             "su2_forward_evaluations": sum(
                 groups[str(scale)][arm]["su2_forward_evaluations"]
