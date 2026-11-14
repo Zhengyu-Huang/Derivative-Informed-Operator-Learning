@@ -30,7 +30,6 @@ from .train_utility import FEML2, load_checkpoint
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_DATA = PROJECT_ROOT / "data/NRD/data/m3_t2p5e-3"
 SCALES = (0.25, 0.5, 1, 2)
-LEGACY_FULL_SCALES = (1, 2, 4, 8)
 SEEDS = (20260920, 20260921, 20260922, 20260923, 20260924)
 ARMS = ("diol", "output")
 METRIC_KEYS = ("state_sample_relative_l2_mean", "jvp_sample_relative_l2_mean")

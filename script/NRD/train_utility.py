@@ -295,15 +295,8 @@ M3_DATASET_CONTRACT = {
 
 
 def validate_training_dataset(config, physical_config):
-    """Bind the new training cohort while permitting explicit historical configs.
-
-    Historical configs omit this contract. Their existing dataset fingerprint
-    and checkpoint authentication remain unchanged; the new defaults cannot
-    adopt a center-plus-neighbors dataset or a differently timed experiment.
-    """
+    """Bind training to the three-neighbor cohort and its held-out protocol."""
     contract = config.get("training_dataset_contract")
-    if contract is None:
-        return
     if contract != M3_DATASET_CONTRACT:
         raise ValueError("Unsupported NRD training dataset contract")
     data = physical_config.get("data", {})
@@ -316,8 +309,7 @@ def validate_training_dataset(config, physical_config):
 
 def validate_training_config(config):
     config = deepcopy(config)
-    if ("training_dataset_contract" in config
-            and config["training_dataset_contract"] != M3_DATASET_CONTRACT):
+    if config.get("training_dataset_contract") != M3_DATASET_CONTRACT:
         raise ValueError("Unsupported NRD training dataset contract")
     for key in ("epochs", "base_diol_triples", "batch_triples", "batch_points", "validation_triples", "test_triples", "cpu_threads"):
         if isinstance(config[key], bool) or not isinstance(config[key], int) or config[key] <= 0:
@@ -328,7 +320,7 @@ def validate_training_config(config):
             or config["loss"]["squared_relative_error"] or config["dtype"] != "float32"):
         raise ValueError("This trainer implements three-edge DIOL with unsquared relative L2")
     if config["optimizer"]["kind"] != "Adam" or config["scheduler"]["kind"] != "OneCycleLR":
-        raise ValueError("The NACA protocol requires Adam and OneCycleLR")
+        raise ValueError("The NRD protocol requires Adam and OneCycleLR")
     config["scales"] = list(normalize_scales(config["scales"]))
     for scale in config["scales"]:
         if scaled_triple_count(config["base_diol_triples"], scale) % config["batch_triples"]:

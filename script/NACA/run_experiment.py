@@ -270,6 +270,63 @@ def completed_stage(root, stage):
     return True
 
 
+def completed_scientific_run(plan):
+    """Authenticate finished scientific outputs without rerunning or rewriting them.
+
+    Plot files may be redrawn with new fonts or layouts. The saved code hashes
+    remain the provenance of the finished run, rather than requirements on the
+    current reader. Incomplete pipelines continue to use the strict freeze.
+    """
+    root = Path(plan["root"])
+    status_path = root / "experiment_status.json"
+    if not status_path.is_file():
+        return None
+    status = read(status_path)
+    if status.get("status") != "complete":
+        return None
+    frozen = read(root / "pipeline/frozen_inputs.json")
+    saved_plan = frozen["plan"]
+    identity = lambda value: {key: item for key, item in value.items() if key != "stages"}
+    if frozen.get("schema_version") != 1 or identity(saved_plan) != identity(plan):
+        raise ValueError("Completed experiment scientific plan changed")
+    scientific = lambda value: [stage for stage in value["stages"]
+                                if not stage["name"].endswith("_plots")]
+    stages = scientific(plan)
+    if scientific(saved_plan) != stages:
+        raise ValueError("Completed experiment scientific stage command changed")
+    if any(stage["name"] not in status.get("completed_stages", []) for stage in stages):
+        raise ValueError("Complete status does not cover every scientific stage")
+    hashes = frozen["sha256"]
+    required_assets = {str(Path(path).resolve()) for path in plan["assets"].values()}
+    if not required_assets.issubset(hashes):
+        raise ValueError("Completed experiment lacks its frozen configuration or solver assets")
+    code_roots = {(ROOT / "script/NACA").resolve(), (ROOT / "src").resolve()}
+    for name, expected in hashes.items():
+        path = Path(name).resolve()
+        if (not isinstance(expected, str) or len(expected) != 64
+                or any(char not in "0123456789abcdef" for char in expected)):
+            raise ValueError("Invalid recorded experiment input hash")
+        if path.parent in code_roots and path.suffix == ".py":
+            continue  # Keep the producing implementation's identity in the original freeze.
+        if not path.is_file() or digest(path) != expected:
+            raise ValueError(f"Frozen experiment inputs changed: {path}")
+    for stage in stages:
+        if not completed_stage(root, stage):
+            raise ValueError(f"Completed scientific stage marker is missing: {stage['name']}")
+        expected = {path.relative_to(root).as_posix() for path in output_paths(root, stage["name"])}
+        marker = read(root / "pipeline/stages" / (stage["name"] + ".json"))
+        if set(marker["outputs_sha256"]) != expected:
+            raise ValueError(f"Completed scientific stage has incomplete output hashes: {stage['name']}")
+    if any(stage["name"] == "verify_all" for stage in stages):
+        from .verify_all_candidates import verify_all
+
+        verify_all(root, root / "optimization_risk_8starts_3sigma",
+                   root / "selection_all_candidates_su2")
+    return {**status, "reuse_mode": "completed_scientific_stages",
+            "authenticated_scientific_stages": [stage["name"] for stage in stages],
+            "plot_artifacts_revalidated": False}
+
+
 @contextmanager
 def pipeline_lock(root):
     path = root / "pipeline/controller.lock"
@@ -338,6 +395,11 @@ def run_stage(root, stage, publish):
 
 
 def run(plan):
+    completed = completed_scientific_run(plan)
+    if completed is not None:
+        print("Reused completed scientific stages after read-only authentication; plot files were not frozen again.",
+              flush=True)
+        return completed
     root = Path(plan["root"])
     status_path = root / "experiment_status.json"
     state = {"schema_version": 1, "status": "starting", "pid": os.getpid(), "started_at": now(),

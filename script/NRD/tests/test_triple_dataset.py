@@ -288,7 +288,7 @@ def test_generation_public_api_lives_in_the_single_generation_module():
     assert not (PROJECT_ROOT / "script/NRD/triple_dataset.py").exists()
 
 
-def test_training_never_solves_base_and_heldout_preserves_legacy_samples(tmp_path, tiny_config, monkeypatch):
+def test_training_never_solves_base_and_heldout_keeps_its_center(tmp_path, tiny_config, monkeypatch):
     prior = GaussianFEMPrior(make_solver(tiny_config), tiny_config)
     original = triple_dataset._triple_solve_and_check
     seen = []
@@ -301,42 +301,28 @@ def test_training_never_solves_base_and_heldout_preserves_legacy_samples(tmp_pat
     assert len(seen) == 12  # six training labels, three validation, three test
     for field in seen[:6]:
         assert not any(np.array_equal(field, base) for base in train["base_log_diffusivity"])
-    legacy = deepcopy(tiny_config)
-    legacy["data"]["triple_dataset"].pop("training_construction")
-    legacy["data"].update(neighbors_per_center=2, ou_time=.00125)
-    legacy["data"]["triple_dataset"]["train_time"] = .00125
-    for split in ("validation", "test"):
-        old_fields, old_noise = triple_dataset._triple_sample_candidate(prior, legacy, split, 0)
-        new_fields, new_noise = triple_dataset._triple_sample_candidate(prior, tiny_config, split, 0)
-        np.testing.assert_array_equal(old_fields, new_fields)
-        np.testing.assert_array_equal(old_noise, new_noise)
+    for split, streams in (("validation", [20, 21, 22]), ("test", [30, 31])):
+        fields, innovations = triple_dataset._triple_sample_candidate(prior, tiny_config, split, 0)
+        center = prior.sample(tiny_config["seed"], streams[0], 0)
+        np.testing.assert_array_equal(fields[0], center)
+        t = tiny_config["data"]["triple_dataset"][f"{split}_time"]
+        beta = np.sqrt(-np.expm1(-2*t))
+        expected = (np.exp(-t)*center + beta*innovations if split == "validation" else
+                    np.stack([center-beta*innovations[0]/2, center+beta*innovations[0]/2]))
+        np.testing.assert_array_equal(fields[1:], expected)
 
 
-def test_legacy_completed_cohort_is_readable_but_new_configuration_cannot_resume_it(tmp_path, tiny_config, monkeypatch):
-    from script.NRD.data_utility import verify_triples
-    legacy = deepcopy(tiny_config)
-    legacy["data"]["triple_dataset"].pop("training_construction")
-    legacy["data"].update(neighbors_per_center=2, ou_time=.00125)
-    legacy["data"]["triple_dataset"]["train_time"] = .00125
-    root = tmp_path / "legacy"
-    triple_dataset.run_triples(legacy, root, workers=1)
-    assert read_json(root / "triples_protocol.json")["protocol"]["schema_version"] == 1
-    before = {p: file_sha256(p) for p in root.rglob("*") if p.is_file()}
-    monkeypatch.setattr(triple_dataset, "_triple_solve_and_check", lambda *a: pytest.fail("Unexpected PDE solve"))
-    with pytest.raises(ValueError, match="scientific protocol"):
-        triple_dataset.run_triples(tiny_config, root)
-    assert triple_dataset.authenticate_completed_triples(root)["status"] == "complete"
-    assert verify_triples(root, tmp_path / "legacy_audit.json", progress=False)["status"] == "passed"
-    assert before == {p: file_sha256(p) for p in root.rglob("*") if p.is_file()}
-
-
-def test_neighbor_only_configuration_keeps_inverse_only_legacy_api(tmp_path, tiny_config):
-    assert triple_dataset.generation_plan(tiny_config, stages=("inverse",))["total_forward_solves"] == 1
-    result = triple_dataset.run_generation(tiny_config, tmp_path / "inverse", stages=("inverse",))
-    assert result["new_forward_solves"] == 1
-    for stages in (("train",), ("centers",), ("validation",), ("test",)):
-        with pytest.raises(ValueError, match="requires --triples"):
-            triple_dataset.generation_plan(tiny_config, stages=stages)
+@pytest.mark.parametrize("construction", [None, "center_plus_two_OU_neighbors"])
+def test_training_rejects_base_input_protocol_before_creating_data(tmp_path, tiny_config, monkeypatch, construction):
+    if construction is None:
+        tiny_config["data"]["triple_dataset"].pop("training_construction")
+    else:
+        tiny_config["data"]["triple_dataset"]["training_construction"] = construction
+    monkeypatch.setattr(triple_dataset, "_triple_solve_and_check", lambda *a: pytest.fail("Incompatible data cannot be solved"))
+    target = tmp_path / "rejected"
+    with pytest.raises(ValueError, match="three OU neighbors without a base input"):
+        triple_dataset.run_triples(tiny_config, target)
+    assert not target.exists()
 
 
 def test_inverse_only_can_follow_complete_same_config_triples_without_changing_labels(tmp_path, tiny_config):
@@ -349,7 +335,7 @@ def test_inverse_only_can_follow_complete_same_config_triples_without_changing_l
     root = tmp_path / "cohort"
     triple_dataset.run_triples(tiny_config, root, workers=1)
     before = {p: (file_sha256(p), p.stat().st_mtime_ns) for p in root.rglob("*") if p.is_file()}
-    result = triple_dataset.run_generation(tiny_config, root, stages=("inverse",))
+    result = triple_dataset.generate_inverse_observations(tiny_config, root)
     assert result["new_forward_solves"] == 1
     assert result["status"] == "complete"
     assert result["samples_expected"] == {"centers": 0, "train": 0, "validation": 0, "test": 0, "inverse": 1}
@@ -357,7 +343,7 @@ def test_inverse_only_can_follow_complete_same_config_triples_without_changing_l
     assert before == {p: (file_sha256(p), p.stat().st_mtime_ns) for p in before}
     protocol = read_json(root / "protocol.json")["protocol"]
     assert protocol["inverse_triple_source"]["protocol_hash"] == read_json(root / "triples_protocol.json")["protocol_hash"]
-    resumed = triple_dataset.run_generation(tiny_config, root, stages=("inverse",))
+    resumed = triple_dataset.generate_inverse_observations(tiny_config, root)
     assert resumed["new_forward_solves"] == 0
     assert triple_dataset.authenticate_completed_triples(root)["status"] == "complete"
 
@@ -380,7 +366,7 @@ def test_inverse_cohort_permission_does_not_allow_foreign_or_unowned_outputs(tmp
     def forbidden(_config):
         pytest.fail("Foreign cohort was allowed to construct the generation solver")
     with pytest.raises(ValueError):
-        triple_dataset.run_generation(config, root, stages=("inverse",), solver_factory=forbidden)
+        triple_dataset.generate_inverse_observations(config, root, solver_factory=forbidden)
     assert not (root / "protocol.json").exists()
     assert before == {p: file_sha256(p) for p in root.rglob("*") if p.is_file()}
 

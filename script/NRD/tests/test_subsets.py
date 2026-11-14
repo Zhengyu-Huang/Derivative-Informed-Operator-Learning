@@ -20,6 +20,7 @@ from script.NRD import data_utility as data
 def source(tmp_path):
     root = tmp_path / "source"
     config = {"pde": {"cells_per_axis": 4}, "data": {"triple_dataset": {
+        "training_construction": "three_OU_neighbors_without_base",
         "test_time": .005, "train_triples": 24, "validation_triples": 2, "test_triples": 2}}}
     protocol = {"config": config, "synthetic_test_fixture": True}
     digest = data.canonical_hash(protocol)
@@ -71,13 +72,14 @@ def test_four_scales_exact_prefixes_overlap_and_common_evaluation(source):
     assert len(plan["files"]) == 32
     _, _, fingerprint = data.authenticate_subsets(root, data_dir=source, scales=[1])
     assert fingerprint == data.authenticate_dataset(source)[2]
-    cache, _, _ = data.prepare_cache(source, source.parent / "cache")
-    cached_fields, cached_states = data.load_arrays(cache, "diol")
+    originals = [data.load_npz(path) for path in sorted((source / "train").glob("*.npz"))]
+    expected_fields, expected_states = (np.concatenate([part[key] for part in originals]).astype(np.float32)
+                                        for key in ("log_diffusivity", "state"))
     for scale, count in ((.25, 1), (.5, 2), (1, 4), (2, 8)):
         dfields, dstates = data.load_subset_arrays(root, scale, "diol", "train")
         ofields, ostates = data.load_subset_arrays(root, scale, "output", "train")
-        np.testing.assert_array_equal(dfields, cached_fields[:count])
-        np.testing.assert_array_equal(dstates, cached_states[:count])
+        np.testing.assert_array_equal(dfields, expected_fields[:count])
+        np.testing.assert_array_equal(dstates, expected_states[:count])
         np.testing.assert_array_equal(dfields[:, 0], ofields[:count])
         np.testing.assert_array_equal(dstates[:, 0], ostates[:count])
         assert ofields.shape == ostates.shape == (3*count, 5, 5)

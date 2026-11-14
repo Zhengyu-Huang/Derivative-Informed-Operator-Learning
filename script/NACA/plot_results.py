@@ -292,109 +292,6 @@ def _accuracy_rows(evaluation_path: Path) -> list[dict[str, Any]]:
     return rows
 
 
-def _risk_rows(optimization_root: Path, evaluation_path: Path) -> list[dict[str, Any]]:
-    freeze_path = optimization_root / "frozen_searches.json"
-    frozen = _read_json(freeze_path)
-    evaluation = _read_json(evaluation_path)
-    if frozen.get("strategy") != "mean_std" or frozen.get("schema_version") != 1:
-        raise ValueError("Risk search freeze has an unsupported protocol")
-    risk_multiplier = float(frozen.get("risk_multiplier", 2.0))
-    if not math.isfinite(risk_multiplier) or risk_multiplier < 0:
-        raise ValueError("Risk search freeze has an invalid standard-deviation multiplier")
-    freeze_hash = _sha256(freeze_path)
-    summary_path = optimization_root / "verification.json"
-    summary = _read_json(summary_path) if summary_path.is_file() else None
-    if summary is not None and summary["global_freeze_sha256"] != freeze_hash:
-        raise ValueError("Global verification differs from frozen searches")
-    verification_assets: dict[str, str] | None = None
-    rows: list[dict[str, Any]] = []
-    for scale in SCALES:
-        for arm in METHODS:
-            directory = optimization_root / f"x{scale}" / arm
-            frozen_group = frozen["searches"][str(scale)][arm]
-            search_path = directory / "search.json"
-            if _sha256(search_path) != frozen_group["search_sha256"]:
-                raise ValueError(f"Frozen search hash differs: x{scale} {arm}")
-            search = _read_json(search_path)
-            evaluated = evaluation["groups"][str(scale)][arm]
-            fingerprint = search["fingerprint"]
-            if (fingerprint["scale"] != scale or fingerprint["arm"] != arm
-                    or fingerprint["checkpoint_sha256"]
-                    != evaluated["member_checkpoint_sha256"]
-                    or fingerprint["heldout_sha256"]["test"]
-                    != evaluated["test_sha256"]):
-                raise ValueError(f"Evaluation and risk search use different inputs: x{scale} {arm}")
-            selected_index = search["selected_start_index"]
-            if selected_index is not None and (not isinstance(selected_index, int)
-                                               or not 0 <= selected_index < len(search["records"])):
-                raise ValueError(f"Invalid selected start: x{scale} {arm}")
-            selected = None if selected_index is None else search["records"][selected_index]
-            candidate = None if selected is None else {
-                "start_index": selected["start_index"],
-                "physical_design_variables": selected["physical_design_variables"],
-            }
-            if (search["strategy"] != "mean_std"
-                    or search["su2_calls_during_search"] != 0
-                    or candidate != frozen_group["selected_candidate"]):
-                raise ValueError(f"Frozen candidate differs from search: x{scale} {arm}")
-            verification_path = directory / "verification.json"
-            verification = _read_json(verification_path) if verification_path.is_file() else None
-            if verification is not None and (
-                verification["global_freeze_sha256"] != freeze_hash
-                or verification["frozen_search_sha256"] != frozen_group["search_sha256"]
-                or verification["selected_by_fno"] != candidate
-                or verification["su2_used_to_select_candidate"] is not False
-                or verification["result"]["start_index"] != selected_index
-            ):
-                raise ValueError(f"Verification differs from frozen candidate: x{scale} {arm}")
-            if verification is not None:
-                assets = verification["verification_assets_sha256"]
-                if verification_assets is None:
-                    verification_assets = assets
-                elif assets != verification_assets:
-                    raise ValueError("Risk groups used different SU2 verification assets")
-            if summary is not None:
-                if verification is None:
-                    raise ValueError(f"Global verification is missing x{scale} {arm}")
-                reported = summary["groups"][str(scale)][arm]
-                if (reported["verification_sha256"] != _sha256(verification_path)
-                        or reported["result"] != verification["result"]
-                        or summary["verification_assets_sha256"] != verification_assets):
-                    raise ValueError(f"Global verification differs from x{scale} {arm}")
-            result = None if verification is None else verification["result"]
-            status = "not_run" if result is None else result["verification_status"]
-            if status not in ("not_run", "verified", "quality_failed",
-                              "no_surrogate_feasible_candidate"):
-                raise ValueError(f"Unknown verification status: x{scale} {arm}")
-            if selected is None and status not in ("not_run", "no_surrogate_feasible_candidate"):
-                raise ValueError(f"Verification has no selected candidate: x{scale} {arm}")
-            if selected is not None and status == "no_surrogate_feasible_candidate":
-                raise ValueError(f"Verification discarded a selected candidate: x{scale} {arm}")
-            su2 = None if result is None else result["su2"]
-            surrogate = None if selected is None else selected["surrogate"]
-            strict_feasible = None
-            if su2 is not None and su2["quality_pass"]:
-                margins = su2.get("margins")
-                strict_feasible = (all(float(value) >= 0.0 for value in margins.values())
-                                   if margins is not None else bool(su2["feasible"]))
-            rows.append({
-                "scale": scale, "training": arm, "verification_status": status,
-                "risk_multiplier": risk_multiplier,
-                "selected_start_index": selected_index,
-                "surrogate_mean_drag": None if surrogate is None else surrogate["mean_drag"],
-                "surrogate_std_drag": None if surrogate is None else surrogate["std_drag"],
-                "surrogate_risk_drag": None if surrogate is None else surrogate["robust_drag"],
-                "su2_drag": None if su2 is None else su2["drag"],
-                "su2_lift": None if su2 is None else su2["lift"],
-                "su2_moment_z": None if su2 is None else su2["moment_z"],
-                "su2_maximum_thickness": None if su2 is None else su2["maximum_thickness"],
-                "su2_feasible": None if su2 is None else su2["feasible"],
-                "su2_strict_feasible": strict_feasible,
-                "su2_quality_pass": None if su2 is None else su2["quality_pass"],
-            })
-    return rows
-
-
 def _write_csv(path: Path, columns: tuple[str, ...], rows: list[dict[str, Any]]) -> None:
     """Use a fixed column order so downstream tables do not depend on dict order."""
     with path.open("w", newline="", encoding="utf-8") as stream:
@@ -479,10 +376,9 @@ def _plot_accuracy_single(rows: dict[tuple[int, str], dict[str, Any]],
     plt.close(figure)
 
 
-def _plot_risk(rows: dict[tuple[int, str], dict[str, Any]], output: Path,
-               *, true_selection: bool = False) -> None:
+def _plot_risk(rows: dict[tuple[int, str], dict[str, Any]], output: Path) -> None:
     """Plot SU2 values and surrogate predictions at the same selected design."""
-    risk_multiplier = float(rows[(SCALES[0], METHODS[0])].get("risk_multiplier", 2.0))
+    risk_multiplier = float(rows[(SCALES[0], METHODS[0])].get("risk_multiplier", 3.0))
     figure, axes = plt.subplots(1, 2, figsize=(11.4, 4.5), constrained_layout=True)
     centers = np.arange(len(SCALES), dtype=float)
     bar_width = 0.24
@@ -523,11 +419,9 @@ def _plot_risk(rows: dict[tuple[int, str], dict[str, Any]], output: Path,
                 capsize=4, markersize=6, label=style["label"],
             )
 
-    axes[0].set_title("SU2 drag of true-feasible selections" if true_selection
-                      else "SU2 drag of risk-selected designs")
+    axes[0].set_title("SU2 drag of true-feasible selections")
     axes[0].set_ylabel(r"$10^3 C_D$")
-    missing = "no feasible candidate" if true_selection else "not verified"
-    axes[0].text(0.02, 0.98, f"Hatch = strictly SU2 infeasible; missing = {missing}",
+    axes[0].text(0.02, 0.98, "Hatch = strictly SU2 infeasible; missing = no feasible candidate",
                  transform=axes[0].transAxes,
                  va="top", ha="left", fontsize=9)
     if not su2_count:
@@ -536,7 +430,7 @@ def _plot_risk(rows: dict[tuple[int, str], dict[str, Any]], output: Path,
     axes[1].set_title(f"Surrogate mean and mean + {risk_multiplier:g} sample std")
     axes[1].set_ylabel(r"$10^3 C_D$")
     if not surrogate_count:
-        axes[1].text(0.5, 0.5, "No feasible surrogate candidate",
+        axes[1].text(0.5, 0.5, "No true-feasible candidate",
                      transform=axes[1].transAxes, ha="center", va="center")
     for axis in axes:
         axis.set_xlabel("Training label scale")
@@ -1552,31 +1446,26 @@ def render_plots(evaluation_path: Path = DEFAULT_EVALUATION,
     accuracy_rows = _accuracy_rows(evaluation_path)
     cohort = Path(optimization_root).parent
     selection_root = Path(selection_root) if selection_root is not None else cohort / "selection_all_candidates_su2"
-    true_selection = (selection_root / "selection_report.json").is_file()
-    if true_selection:
-        _, _, _, report = _optimization_cases(
-            Path(evaluation_path), Path(optimization_root), selection_root,
-            cohort / "config.input.json", cohort / "test.npz",
-        )
-        risk_rows = []
-        for row in _optimization_metrics_rows(report):
-            mean, spread = row["predicted_cd"], row["predicted_cd_sample_std"]
-            risk_rows.append({
-                "scale": row["scale"], "training": row["training"], "risk_multiplier": 3,
-                "verification_status": row["verification_status"],
-                "selected_start_index": row["selected_start_index"],
-                "surrogate_mean_drag": mean, "surrogate_std_drag": spread,
-                "surrogate_risk_drag": None if mean is None else mean + 3 * spread,
-                "su2_drag": row["su2_cd"], "su2_lift": row["su2_cl"],
-                "su2_moment_z": row["su2_cmz"],
-                **{key: row[key] for key in ("su2_maximum_thickness", "su2_feasible",
-                                            "su2_strict_feasible", "su2_quality_pass")},
-            })
-    elif Path(optimization_root).resolve() == DEFAULT_OPTIMIZATION_ROOT.resolve():
+    if not (selection_root / "selection_report.json").is_file():
         raise ValueError("Current experiment requires selection_all_candidates_su2/selection_report.json")
-    else:
-        # Explicit historical directories retain their original single-endpoint semantics.
-        risk_rows = _risk_rows(optimization_root, evaluation_path)
+    _, _, _, report = _optimization_cases(
+        Path(evaluation_path), Path(optimization_root), selection_root,
+        cohort / "config.input.json", cohort / "test.npz",
+    )
+    risk_rows = []
+    for row in _optimization_metrics_rows(report):
+        mean, spread = row["predicted_cd"], row["predicted_cd_sample_std"]
+        risk_rows.append({
+            "scale": row["scale"], "training": row["training"], "risk_multiplier": 3,
+            "verification_status": row["verification_status"],
+            "selected_start_index": row["selected_start_index"],
+            "surrogate_mean_drag": mean, "surrogate_std_drag": spread,
+            "surrogate_risk_drag": None if mean is None else mean + 3 * spread,
+            "su2_drag": row["su2_cd"], "su2_lift": row["su2_cl"],
+            "su2_moment_z": row["su2_cmz"],
+            **{key: row[key] for key in ("su2_maximum_thickness", "su2_feasible",
+                                        "su2_strict_feasible", "su2_quality_pass")},
+        })
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
     accuracy = _lookup(accuracy_rows)
@@ -1600,7 +1489,7 @@ def render_plots(evaluation_path: Path = DEFAULT_EVALUATION,
                           outputs["drag_plot"])
     _plot_accuracy_single(accuracy, "lift_percent", "Lift, mean sample relative error",
                           outputs["lift_plot"])
-    _plot_risk(risk, outputs["risk_plot"], true_selection=true_selection)
+    _plot_risk(risk, outputs["risk_plot"])
     return outputs
 
 

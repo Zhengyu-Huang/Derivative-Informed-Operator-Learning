@@ -53,4 +53,4 @@ def test_removed_risk_cli_rejected_and_existing_map_paths_preserved(tmp_path):
             with pytest.raises(SystemExit):
                 optimization.build_parser().parse_args([command, "--risk", value])
     assert optimization._default_output(tmp_path, [1]).name == "optimization_map_x1_8starts"
-    assert optimization._default_output(tmp_path, [1, 2, 4, 8]).name == "optimization_map_8starts"
+    assert optimization._default_output(tmp_path, [1, 2, 4, 8]).name == "optimization_map_x1_x2_x4_x8_8starts"

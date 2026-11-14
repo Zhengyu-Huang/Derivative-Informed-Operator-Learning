@@ -216,6 +216,60 @@ def _prepare(data_root, search_root):
     return inputs, runner, plan
 
 
+def _completed_report(data_root, search_root, output, runner, current_plan):
+    """Audit an already complete experiment without rewriting its provenance.
+
+    Implementation hashes identify the code that produced the saved evidence.
+    A completed result can be read after a code cleanup, but every scientific
+    input, frozen endpoint, solver asset, raw result and selection must agree.
+    An incomplete run still requires the exact original implementation hashes.
+    """
+    from .plot_results import load_report
+
+    report = load_report(output)
+    recorded_plan = core._read_json(output / "plan.json")
+    implementation = recorded_plan.get("implementation_sha256", {})
+    expected_names = {"verify_all_candidates.py", "optimize_risk.py", "data_utility.py"}
+    if (set(implementation) != expected_names
+            or any(not isinstance(value, str) or len(value) != 64
+                   or any(char not in "0123456789abcdef" for char in value)
+                   for value in implementation.values())):
+        raise ValueError("Completed verification lacks its recorded implementation hashes")
+    scientific = lambda plan: {key: value for key, value in plan.items()
+                               if key != "implementation_sha256"}
+    if scientific(recorded_plan) != scientific(current_plan):
+        raise ValueError("Completed verification inputs differ from the frozen plan")
+    plan_hash = core._sha256(output / "plan.json")
+    groups = {}
+    candidate_count = 0
+    for scale in core.SCALES:
+        groups[str(scale)] = {}
+        for arm in core.ARMS:
+            search_path = search_root / f"x{scale}" / arm / "search.json"
+            search_hash = recorded_plan["searches"][str(scale)][arm]["search_sha256"]
+            if core._sha256(search_path) != search_hash:
+                raise ValueError("Frozen search changed during completed verification audit")
+            records = core._read_json(search_path)["records"]
+            candidates = report["groups"][str(scale)][arm]["candidates"]
+            for record, candidate in zip(records, candidates, strict=True):
+                fingerprint = {"scale": scale, "arm": arm, "start_index": record["start_index"],
+                               "plan_sha256": plan_hash, "source_search_sha256": search_hash,
+                               "physical_design_variables": record["physical_design_variables"]}
+                _validate_result(output, runner, candidate, fingerprint, record)
+            groups[str(scale)][arm] = _group_result(output, scale, arm, candidates, search_hash)
+            candidate_count += len(candidates)
+    expected_report = {"schema_version": 1, "status": "complete", "plan_sha256": plan_hash,
+                       "physical_margin_tolerance": TOLERANCE, "group_count": current_plan["groups"],
+                       "candidate_count": candidate_count, "selection": current_plan["selection"],
+                       "test_set_used_for_selection": False,
+                       "surrogate_or_optimizer_success_required": False, "groups": groups}
+    if report != expected_report:
+        raise ValueError("Completed verification report differs from its audited candidates and selection plan")
+    if _prepare(data_root, search_root)[2] != current_plan:
+        raise ValueError("Frozen inputs changed during completed verification audit")
+    return report
+
+
 def verify_all(data_root: Path, search_root: Path, output_root: Path | None = None):
     data_root, search_root = Path(data_root).resolve(), Path(search_root).resolve()
     output = (Path(output_root) if output_root is not None else data_root / OUTPUT_NAME).resolve()
@@ -223,6 +277,8 @@ def verify_all(data_root: Path, search_root: Path, output_root: Path | None = No
             or output == search_root or output.is_relative_to(search_root) or search_root.is_relative_to(output)):
         raise ValueError("Use a separate all-candidate output directory inside the data cohort")
     inputs, runner, plan = _prepare(data_root, search_root)  # Global freeze barrier, before SU2.
+    if (output / "selection_report.json").is_file():
+        return _completed_report(data_root, search_root, output, runner, plan)
     counters = {"solver_calls_this_invocation": 0, "resumed_results": 0, "reused_uncommitted_successes": 0}
     records, groups = [], {}
 

@@ -1,23 +1,19 @@
-"""Run the risk-only NACA0012 FNO design search on a fresh local experiment.
+"""Run the three-sigma NACA FNO search and direct SU2 reference optimization.
 
-Run ``search`` to optimize all twelve (scale, training arm) ensembles using
-their newly trained five-member checkpoints. Each completed SLSQP start is saved,
-so an interrupted search resumes at the next start. Only after every group's
-search is complete are all twelve candidate selections and search hashes frozen.
-``verify`` can then run SU2 once for each selected candidate; its results never
-change the surrogate selection. Neither command reads the held-out test split
-or queries nearest training samples during optimization.
+``search`` optimizes all twelve (scale, training arm) five-member ensembles.
+Each completed SLSQP start is saved; all eight endpoints per group are frozen
+before ``script.NACA.verify_all_candidates`` verifies all 96 with SU2 and
+selects the minimum true feasible drag. Searches use neither held-out labels
+nor nearest training samples. ``--reference`` runs direct SU2 optimization.
 
-The search reads the generated configuration, source manifest, subset plan,
-one DIOL geometry subset, and the 60 trained model weights from one run root.
-An SU2 installation and case assets are needed only for ``verify``.
+The search binds one generated configuration, source manifest, subset plan,
+DIOL geometry subset, and all 60 trained model weights from one run root.
 """
 
 from __future__ import annotations
 
 import argparse
 from contextlib import contextmanager
-from copy import deepcopy
 from dataclasses import dataclass
 import hashlib
 import json
@@ -29,7 +25,7 @@ import shutil
 import sys
 import tempfile
 import time
-from typing import Any, Callable, Iterator
+from typing import Any, Iterator
 
 import numpy as np
 from scipy.optimize import minimize
@@ -63,7 +59,6 @@ NORMALIZED_BOUND = SEARCH_BOUND / TRAINING_BOUND
 DIMENSION = 38
 SOBOL_SEED = 20260921
 SOBOL_STARTS = 7
-HISTORICAL_IMPORTED_SOURCE_STARTS = 65
 MAX_ITERATIONS = 100
 FTOL = 1.0e-9
 RISK_MULTIPLIER = 3.0
@@ -92,8 +87,8 @@ class SearchSettings:
                 or not isinstance(self.sobol_starts, int)
                 or self.sobol_starts != SOBOL_STARTS):
             raise ValueError(f"sobol_starts is fixed at {SOBOL_STARTS}")
-        if self.risk_multiplier not in (2.0, 3.0):
-            raise ValueError("risk_multiplier must be 2 or 3")
+        if self.risk_multiplier != RISK_MULTIPLIER:
+            raise ValueError(f"risk_multiplier is fixed at {RISK_MULTIPLIER:g}")
 
 
 DEFAULT_SETTINGS = SearchSettings()
@@ -892,64 +887,16 @@ def _selected(document: dict[str, Any]) -> dict[str, Any] | None:
     return None if index is None else document["records"][index]
 
 
-def _validate_import_provenance(
-    imported: dict[tuple[int, str], dict[str, Any]], settings: SearchSettings,
-) -> dict[str, Any] | None:
-    """Validate the embedded historical claim without opening the old source."""
-    if not imported:
-        return None
-    if settings.risk_multiplier != 2.0 or len(imported) != len(SCALES) * len(ARMS):
-        raise ValueError("Imported prefix is only valid for a complete twelve-group 2σ run")
-    expected_keys = {
-        "source_root", "source_global_freeze_sha256", "source_search_sha256",
-        "source_starts", "imported_start_indices",
-    }
-    roots: set[str] = set()
-    freeze_hashes: set[str] = set()
-    source_search_hashes: dict[str, dict[str, str]] = {}
-    for (scale, arm), document in imported.items():
-        provenance = document["imported_prefix"]
-        if not isinstance(provenance, dict) or set(provenance) != expected_keys:
-            raise ValueError(f"Invalid historical import provenance: x{scale} {arm}")
-        root = provenance["source_root"]
-        freeze_hash = provenance["source_global_freeze_sha256"]
-        search_hash = provenance["source_search_sha256"]
-        if (not isinstance(root, str) or not root
-                or not isinstance(freeze_hash, str)
-                or re.fullmatch(r"[0-9a-f]{64}", freeze_hash) is None
-                or not isinstance(search_hash, str)
-                or re.fullmatch(r"[0-9a-f]{64}", search_hash) is None
-                or provenance["source_starts"] != HISTORICAL_IMPORTED_SOURCE_STARTS
-                or provenance["imported_start_indices"] != list(range(8))):
-            raise ValueError(f"Invalid historical import provenance: x{scale} {arm}")
-        roots.add(root)
-        freeze_hashes.add(freeze_hash)
-        source_search_hashes.setdefault(str(scale), {})[arm] = search_hash
-    if len(roots) != 1 or len(freeze_hashes) != 1:
-        raise ValueError("Imported searches record inconsistent historical source identity")
-    return {
-        "source_root_recorded": next(iter(roots)),
-        "source_global_freeze_sha256": next(iter(freeze_hashes)),
-        "source_starts_recorded": HISTORICAL_IMPORTED_SOURCE_STARTS,
-        "imported_start_indices": list(range(8)),
-        "source_search_sha256_recorded": source_search_hashes,
-        "source_files_required": False,
-    }
-
-
 def _expected_freeze(output_root: Path, inputs: Inputs,
                      settings: SearchSettings = DEFAULT_SETTINGS) -> dict[str, Any]:
     """Build the twelve selections without reading any SU2 outcome."""
     searches: dict[str, Any] = {}
-    imported: dict[tuple[int, str], dict[str, Any]] = {}
     for scale in SCALES:
         searches[str(scale)] = {}
         for arm in ARMS:
             path = _group_dir(output_root, scale, arm) / "search.json"
             document = _read_json(path)
             _validate_search(document, _fingerprint(inputs, scale, arm, settings), settings)
-            if "imported_prefix" in document:
-                imported[scale, arm] = document
             selected = _selected(document)
             searches[str(scale)][arm] = {
                 "search_sha256": _sha256(path),
@@ -958,7 +905,6 @@ def _expected_freeze(output_root: Path, inputs: Inputs,
                     "physical_design_variables": selected["physical_design_variables"],
                 },
             }
-    _validate_import_provenance(imported, settings)
     return {
         "schema_version": 1,
         "run_manifest_sha256": inputs.manifest_sha256,
@@ -977,7 +923,7 @@ def _load_frozen(output_root: Path, inputs: Inputs,
                  settings: SearchSettings = DEFAULT_SETTINGS) -> dict[str, Any]:
     path = output_root / "frozen_searches.json"
     if not path.is_file():
-        raise FileNotFoundError("Run search to freeze all twelve groups before verify")
+        raise FileNotFoundError("Run search to freeze all twelve groups before all-candidate verification")
     frozen = _read_json(path)
     if frozen != _expected_freeze(output_root, inputs, settings):
         raise ValueError("Frozen selections or one of the twelve search hashes changed")
@@ -1038,187 +984,6 @@ def _is_candidate_quality_failure(error: RuntimeError) -> bool:
         "Invalid mesh cell area in ",
         "Self-intersecting canonical airfoil in ",
     )) or re.match(r"^Flow residual [-+0-9.eE]+ exceeds ", message) is not None)
-
-
-def _verify_group(output_root: Path, inputs: Inputs, frozen: dict[str, Any],
-                  scale: int, arm: str, get_runner: Callable[[], Any],
-                  verification_assets_sha256: dict[str, str] | None = None) -> dict[str, Any]:
-    verification_assets_sha256 = verification_assets_sha256 or {}
-    directory = _group_dir(output_root, scale, arm)
-    frozen_group = frozen["searches"][str(scale)][arm]
-    search_path = directory / "search.json"
-    if _sha256(search_path) != frozen_group["search_sha256"]:
-        raise ValueError(f"Frozen search changed: x{scale} {arm}")
-    selected = _selected(_read_json(search_path))
-    freeze_hash = _sha256(output_root / "frozen_searches.json")
-    completed = directory / "verification.json"
-    if completed.exists():
-        document = _read_json(completed)
-        if (document["global_freeze_sha256"] != freeze_hash
-                or document["frozen_search_sha256"] != frozen_group["search_sha256"]
-                or document["verification_assets_sha256"] != verification_assets_sha256
-                or document["selected_by_fno"] != frozen_group["selected_candidate"]
-                or document["result"]["start_index"]
-                != (None if selected is None else selected["start_index"])):
-            raise ValueError(f"Saved verification has different inputs: x{scale} {arm}")
-        return document
-    progress_path = directory / "verification_progress.json"
-    progress = (_read_json(progress_path) if progress_path.exists() else {
-        "global_freeze_sha256": freeze_hash,
-        "search_sha256": frozen_group["search_sha256"], "result": None,
-        "verification_assets_sha256": verification_assets_sha256,
-    })
-    if (progress["global_freeze_sha256"] != freeze_hash
-            or progress["search_sha256"] != frozen_group["search_sha256"]
-            or progress["verification_assets_sha256"] != verification_assets_sha256):
-        raise ValueError(f"Saved verification progress has different inputs: {progress_path}")
-    prior = progress["result"]
-    if prior is not None and prior["start_index"] != (None if selected is None else selected["start_index"]):
-        raise ValueError("Saved SU2 result no longer matches frozen candidate")
-    if prior is None:
-        if selected is None:
-            result = {"verification_status": "no_surrogate_feasible_candidate",
-                      "start_index": None, "su2": None}
-        else:
-            raw = _next_attempt(directory)
-            # The runner is created only after _load_frozen validated all
-            # groups. This call is the sole SU2 entry point in this script.
-            try:
-                actual = get_runner().run(
-                    np.asarray(selected["physical_design_variables"], dtype=np.float64), raw
-                )
-                thickness = _su2_surface_maximum_thickness(raw)
-                if not all(math.isfinite(float(value)) for value in (
-                    actual.drag, actual.lift, actual.moment_z,
-                    actual.residual_log10, thickness,
-                )):
-                    raise RuntimeError("Nonfinite SU2 coefficient, residual, or thickness")
-            except RuntimeError as error:
-                if not _is_candidate_quality_failure(error):
-                    # The raw attempt remains for diagnosis. No result is
-                    # committed, so the same frozen candidate may be retried.
-                    raise
-                result = {
-                    "verification_status": "quality_failed",
-                    "start_index": selected["start_index"],
-                    "raw_path": raw.relative_to(output_root).as_posix(),
-                    "su2": _quality_failure(error, raw),
-                }
-            else:
-                limits = inputs.config["optimization"]["constraints"]
-                margins = _physical_margins(
-                    lift=actual.lift, moment_z=actual.moment_z,
-                    maximum_thickness=thickness,
-                    lift_min=float(limits["CL_min"]),
-                    moment_min=float(limits["CMz_min"]),
-                    maximum_thickness_min=float(limits["maximum_thickness_over_chord_min"]),
-                )
-                result = {
-                    "verification_status": "verified",
-                    "start_index": selected["start_index"],
-                    "raw_path": raw.relative_to(output_root).as_posix(),
-                    "su2": {
-                        "quality_pass": True, "drag": actual.drag, "lift": actual.lift,
-                        "moment_z": actual.moment_z, "maximum_thickness": thickness,
-                        "margins": margins, "feasible": _is_feasible(margins),
-                        "residual_log10": actual.residual_log10,
-                        "iterations": actual.iterations,
-                    },
-                }
-        progress["result"] = result
-        _write_json_atomic(progress_path, progress)
-    else:
-        result = prior
-    if _sha256(search_path) != frozen_group["search_sha256"]:
-        raise ValueError("Search changed during SU2 verification")
-    document = {
-        "global_freeze_sha256": freeze_hash,
-        "frozen_search_sha256": frozen_group["search_sha256"],
-        "verification_assets_sha256": verification_assets_sha256,
-        "selected_by_fno": frozen_group["selected_candidate"],
-        "verification_scope": "only this group's frozen risk candidate",
-        "su2_used_to_select_candidate": False,
-        "result": result,
-        "su2_forward_evaluations": int(result["verification_status"] in
-                                       ("verified", "quality_failed")),
-        "su2_forward_evaluations_scope": "completed recorded verification; interrupted raw attempts may contain additional solves",
-        "raw_attempt_directories": len(list((directory / "raw").glob("attempt_*"))),
-    }
-    _write_once(completed, document)
-    return document
-
-
-def verify(output_root: Path, inputs: Inputs, *, template: Path | None = None,
-           mesh: Path | None = None, binary_dir: Path | None = None,
-           settings: SearchSettings = DEFAULT_SETTINGS) -> dict[str, Any]:
-    """Verify at most twelve previously frozen candidates with direct SU2."""
-    with _output_lock(output_root):
-        frozen = _load_frozen(output_root, inputs, settings)  # Validate all twelve first.
-        freeze_path = output_root / "frozen_searches.json"
-        freeze_hash = _sha256(freeze_path)
-        config = deepcopy(inputs.config)
-        if template is not None:
-            config["su2"]["template"] = str(template.resolve())
-        if mesh is not None:
-            config["su2"]["mesh"] = str(mesh.resolve())
-        if binary_dir is not None:
-            config["su2"]["binary_dir"] = str(binary_dir.resolve())
-        runner: Any | None = None
-
-        def get_runner() -> Any:
-            """Initialize external SU2 assets only if a selected solve remains."""
-            nonlocal runner
-            if runner is None:
-                from script.NACA.data_utility import SU2EndpointRunner
-
-                runner = SU2EndpointRunner(config, REPOSITORY_ROOT)
-            return runner
-
-        verification_assets_sha256: dict[str, str] = {}
-        if any(frozen["searches"][str(scale)][arm]["selected_candidate"] is not None
-               for scale in SCALES for arm in ARMS):
-            resolved_runner = get_runner()
-            verification_assets_sha256 = {
-                name: _sha256(path) for name, path in (
-                    ("template", resolved_runner.template_path),
-                    ("mesh", resolved_runner.mesh_path),
-                    ("SU2_DEF", resolved_runner.su2_def),
-                    ("SU2_CFD", resolved_runner.su2_cfd),
-                )
-            }
-            if verification_assets_sha256 != inputs.generation_source_hashes:
-                raise ValueError("SU2 verification assets differ from generation protocol")
-
-        groups: dict[str, Any] = {}
-        for scale in SCALES:
-            groups[str(scale)] = {}
-            for arm in ARMS:
-                groups[str(scale)][arm] = _verify_group(
-                    output_root, inputs, frozen, scale, arm, get_runner,
-                    verification_assets_sha256,
-                )
-                if _sha256(freeze_path) != freeze_hash:
-                    raise ValueError("Global freeze changed during SU2 verification")
-        summary = {
-            "global_freeze_sha256": _sha256(output_root / "frozen_searches.json"),
-            "verification_assets_sha256": verification_assets_sha256,
-            "verification_scope": "at most twelve frozen risk candidates",
-            "su2_used_to_select_candidate": False,
-            "su2_forward_evaluations": sum(
-                groups[str(scale)][arm]["su2_forward_evaluations"]
-                for scale in SCALES for arm in ARMS
-            ),
-            "groups": {
-                str(scale): {
-                    arm: {"verification_sha256": _sha256(_group_dir(output_root, scale, arm)
-                                                         / "verification.json"),
-                          "result": groups[str(scale)][arm]["result"]}
-                    for arm in ARMS
-                } for scale in SCALES
-            },
-        }
-        _write_once(output_root / "verification.json", summary)
-        return summary
 
 
 def _reference_inputs(data_root: Path, su2_python: Path) -> tuple[dict[str, Any], Any, dict[str, Any]]:
@@ -1667,24 +1432,15 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--reference-su2-python", type=Path, default=DEFAULT_SU2_PYTHON,
                         help="Directory containing the locally installed SU2 Python package")
     commands = parser.add_subparsers(dest="command")
-    for name in ("search", "verify"):
-        command = commands.add_parser(name)
-        command.add_argument("--data-root", type=Path, default=DEFAULT_DATA_ROOT)
-        command.add_argument("--output-root", type=Path, default=DEFAULT_OUTPUT_ROOT)
-        command.add_argument("--risk-multiplier", type=float, default=RISK_MULTIPLIER,
-                             help="Sample standard-deviation multiplier: 3 by default, or 2")
-        command.add_argument("--dry-run", action="store_true",
-                             help="Validate inputs and show planned work without loading models or SU2")
-        if name == "search":
-            command.add_argument("--device", default="cpu",
-                                 help="PyTorch device for FNO search, e.g. cpu or cuda")
-        else:
-            command.add_argument("--su2-template", type=Path,
-                                 help="Override the generated SU2 case configuration path")
-            command.add_argument("--su2-mesh", type=Path,
-                                 help="Override the generated SU2 mesh path")
-            command.add_argument("--su2-bin", type=Path,
-                                 help="Directory containing SU2_DEF.exe and SU2_CFD.exe")
+    command = commands.add_parser("search")
+    command.add_argument("--data-root", type=Path, default=DEFAULT_DATA_ROOT)
+    command.add_argument("--output-root", type=Path, default=DEFAULT_OUTPUT_ROOT)
+    command.add_argument("--risk-multiplier", type=float, default=RISK_MULTIPLIER,
+                         choices=(RISK_MULTIPLIER,), help="Sample standard-deviation multiplier (3)")
+    command.add_argument("--dry-run", action="store_true",
+                         help="Validate inputs and show planned work without loading models or SU2")
+    command.add_argument("--device", default="cpu",
+                         help="PyTorch device for FNO search, e.g. cpu or cuda")
     return parser
 
 
@@ -1693,7 +1449,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.reference:
         if args.command is not None:
-            parser.error("--reference is independent of search/verify")
+            parser.error("--reference is independent of search")
         result = reference(args.reference_data_root, args.reference_output_root,
                            args.reference_su2_python,
                            dry_run=args.reference_dry_run)
@@ -1705,7 +1461,7 @@ def main(argv: list[str] | None = None) -> int:
                 "boxes": list(result["boxes"])}, indent=2))
         return 0
     if args.command is None:
-        parser.error("choose search, verify, or --reference")
+        parser.error("choose search or --reference")
     if args.reference_dry_run:
         parser.error("--reference-dry-run requires --reference")
     settings = SearchSettings(risk_multiplier=args.risk_multiplier)
@@ -1724,32 +1480,12 @@ def main(argv: list[str] | None = None) -> int:
             "global_freeze_exists": (output_root / "frozen_searches.json").is_file(),
             "models_loaded": False, "su2_calls": 0,
         }
-        if args.command == "verify" and summary["global_freeze_exists"]:
-            _load_frozen(output_root, inputs, settings)
-            summary["global_freeze_valid"] = True
-            imported = {
-                (scale, arm): document
-                for scale in SCALES for arm in ARMS
-                if "imported_prefix" in (document := _read_json(
-                    _group_dir(output_root, scale, arm) / "search.json"))
-            }
-            provenance = _validate_import_provenance(imported, settings)
-            if provenance is not None:
-                summary["historical_import_provenance"] = provenance
         print(json.dumps(summary, indent=2))
         return 0
-    if args.command == "search":
-        frozen = search(output_root, inputs, args.device, settings)
-        print(json.dumps({"frozen_searches": str(output_root / "frozen_searches.json"),
-                          "groups": sum(len(row) for row in frozen["searches"].values())},
-                         indent=2))
-    else:
-        result = verify(output_root, inputs, template=args.su2_template,
-                        mesh=args.su2_mesh, binary_dir=args.su2_bin,
-                        settings=settings)
-        print(json.dumps({"verification": str(output_root / "verification.json"),
-                          "su2_forward_evaluations": result["su2_forward_evaluations"]},
-                         indent=2))
+    frozen = search(output_root, inputs, args.device, settings)
+    print(json.dumps({"frozen_searches": str(output_root / "frozen_searches.json"),
+                      "groups": sum(len(row) for row in frozen["searches"].values())},
+                     indent=2))
     return 0
 
 

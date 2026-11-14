@@ -334,6 +334,21 @@ def test_dt_pairs_use_latent_midpoint_half_differences_and_no_base(tmp_path: Pat
     assert all(p.grad is not None and torch.isfinite(p.grad).all() for p in model.parameters())
 
 
+@pytest.mark.parametrize("edge_mode,drag_weight", (("one", 0.), ("center_two", 0.), ("all_three", 1.)))
+def test_training_rejects_partial_edges_and_extra_drag_loss(tmp_path, edge_mode, drag_weight):
+    path = tmp_path / "train.npz"
+    _transport_archive(path)
+    dataset = train_utility.LocalPairTripleDataset(path)
+    config = json.loads((REPOSITORY_ROOT / "data/NACA/config.input.json").read_text())
+    config["model"].update(modes=4, width=8, layers=2, padding=2, projection_width=12)
+    config["training"]["local_secant_edges"] = edge_mode
+    config["training"]["functional_loss"]["lambda_drag"] = drag_weight
+    with pytest.raises(ValueError, match="requires all_three edges|requires lambda_drag=0"):
+        train_utility._train_diol_method("diol", config, dataset, dataset, tmp_path / "test.npz",
+                                        output_dir=tmp_path / "output", device=torch.device("cpu"))
+    assert not (tmp_path / "output").exists()
+
+
 def test_transport_rejects_incompatible_latent_and_rank_deficiency(tmp_path: Path) -> None:
     path = tmp_path / "train.npz"
     transport = _transport_archive(path)

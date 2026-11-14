@@ -24,7 +24,6 @@ ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_DATA = ROOT / "data/NRD/data/m3_t2p5e-3"
 DEFAULT_CONFIG = Path(__file__).with_name("configs") / "training_nrd_subsets.json"
 SCALES = (.25, .5, 1, 2)
-LEGACY_FULL_SCALES = (1, 2, 4, 8)
 
 
 def selected_scales(scales):
@@ -38,18 +37,17 @@ def cohort_paths(data_dir, scales):
     root = Path(data_dir).resolve()
     scales = selected_scales(scales)
     cohort = "_".join(f"x{s}" for s in scales)
-    suffix = "" if scales == LEGACY_FULL_SCALES else f"_{cohort}"
+    suffix = f"_{cohort}"
     return {"experiment": root / f"experiment{suffix}",
             "evaluation": root / f"ensemble_metrics{suffix}.json",
             "optimization": root / f"optimization_map{suffix}_8starts",
             "member_predictions": root / f"member_predictions_at_ensemble_map{suffix}",
-            "figures": _figure_root(root) if not suffix else _figure_root(root) / cohort}
+            "figures": _figure_root(root) / cohort}
 
 
 def _figure_root(data_dir):
     root = Path(data_dir).resolve()
-    # Retain explicit historical paths while isolating the new cohort's plots.
-    return root / "figures" if root.name == "m3_t2p5e-3" else root.parent / "figures"
+    return root / "figures"
 
 
 def comparison_paths(data_dir, scales, compare_with_scales):

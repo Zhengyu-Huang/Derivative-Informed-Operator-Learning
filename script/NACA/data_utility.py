@@ -804,20 +804,13 @@ SOURCE_ROW_FIELDS = {
 } | {"innovation_center", "innovation_minus", "innovation_plus", "candidate_indices",
      "latent_base", "amplitude_base"}
 SOURCE_REQUIRED = SOURCE_SINGLETON_FIELDS | SOURCE_ROW_FIELDS
-# Legacy center-pool extraction remains explicit; it is not a valid M3 FNO pool.
-POOL_FROM_SOURCE = {
-    "geometry": "geometry_center",
-    "pressure": "pressure_center",
-    "lift": "lift_center",
-    "drag": "drag_center",
-    "amplitude": "amplitude_center",
-    "residual_log10": "residual_center",
-    "candidate_indices": "candidate_indices",
+POOL_ROW_FIELDS = {
+    "geometry", "pressure", "lift", "drag", "amplitude", "residual_log10", "candidate_indices",
 }
 POOL_SINGLETON_FIELDS = {
     "sampling_kind", "endpoint_role", "uniform_bound_chords", "seed", "rejection_count",
 }
-POOL_REQUIRED = set(POOL_FROM_SOURCE) | POOL_SINGLETON_FIELDS
+POOL_REQUIRED = POOL_ROW_FIELDS | POOL_SINGLETON_FIELDS
 TRAINING_LAYOUT = "three_neighbors_without_base"
 TRAINING_ENDPOINT_ROLES = ("neighbor_1", "neighbor_2", "neighbor_3")
 
@@ -917,22 +910,6 @@ def _reject_count(indices: np.ndarray) -> int:
     return int(indices[-1]) + 1 - len(indices)
 
 
-def _check_shared_source(triples: Path, pool: Path, *, pool_rows: int) -> None:
-    """Prove that every supplied center label is the source triple's center."""
-
-    triple_indices = _candidate_prefix(triples, pool_rows)
-    pool_indices = _candidate_prefix(pool, pool_rows)
-    if not np.array_equal(triple_indices, pool_indices):
-        raise ValueError("Center pool candidate order differs from full triples")
-    for pool_field, triple_field in POOL_FROM_SOURCE.items():
-        if pool_field == "candidate_indices":
-            continue
-        center = read_prefix(triples, triple_field, pool_rows)
-        point = read_prefix(pool, pool_field, pool_rows)
-        if not np.array_equal(center, point):
-            raise ValueError(f"Center pool {pool_field} differs from {triple_field}")
-
-
 def _check_selected_quality(triples: Path, pool: Path, *, triple_rows: int,
                             pool_rows: int) -> None:
     """Check the accepted training prefix against the registered quality gate."""
@@ -1024,23 +1001,15 @@ def _copy_input(source: Path, destination: Path) -> None:
         shutil.copyfileobj(input_stream, output_stream, length=8 * 1024 * 1024)
 
 
-def prepare(*, source_triples: Path, center_pool: Path | None = None,
-            fno_pool: Path | None = None, validation_npz: Path,
+def prepare(*, source_triples: Path, fno_pool: Path, validation_npz: Path,
             test_npz: Path, config: Path, output_root: Path,
             scales: tuple[int, ...] = SCALES,
             triples_per_scale: int = TRIPLES_PER_SCALE) -> dict[str, Any]:
-    """Publish matched label budgets from M3 neighbors and independent FNO points.
+    """Publish matched label budgets from M3 neighbors and independent FNO points."""
 
-    ``center_pool`` is a CLI/API spelling retained for compatibility; its
-    content must now be an explicitly identified independent FNO archive.
-    """
-
-    if (center_pool is None) == (fno_pool is None):
-        raise ValueError("Supply exactly one independent fno_pool (or center_pool alias)")
-    center_pool = fno_pool if fno_pool is not None else center_pool
-    inputs = (source_triples, center_pool, validation_npz, test_npz, config)
+    inputs = (source_triples, fno_pool, validation_npz, test_npz, config)
     inputs = tuple(path.resolve(strict=True) for path in inputs)
-    source_triples, center_pool, validation_npz, test_npz, config = inputs
+    source_triples, fno_pool, validation_npz, test_npz, config = inputs
     if len(set(inputs)) != len(inputs):
         raise ValueError("Each source/held-out/config input must be a distinct file")
     if not scales or any(scale not in SCALES for scale in scales):
@@ -1059,10 +1028,10 @@ def prepare(*, source_triples: Path, center_pool: Path | None = None,
     triple_rows = triples_per_scale * max(scales)
     pool_rows = 3 * triple_rows
     _check_neighbor_source(source_triples)
-    _check_independent_pool(center_pool)
-    _check_selected_quality(source_triples, center_pool,
+    _check_independent_pool(fno_pool)
+    _check_selected_quality(source_triples, fno_pool,
                             triple_rows=triple_rows, pool_rows=pool_rows)
-    _check_heldout_overlap(source_triples, center_pool, validation_npz, test_npz,
+    _check_heldout_overlap(source_triples, fno_pool, validation_npz, test_npz,
                            triple_rows=triple_rows, pool_rows=pool_rows)
     source_config = json.loads(config.read_text(encoding="utf-8"))
     if source_config["shape"]["dimension"] != 38:
@@ -1070,7 +1039,7 @@ def prepare(*, source_triples: Path, center_pool: Path | None = None,
     neighbors = source_config.get("training_neighbors_without_base", {})
     if (neighbors.get("enabled") is not True or neighbors.get("count") != 3
             or neighbors.get("time") != 0.0025
-            or neighbors.get("fno_seed") != int(read_prefix(center_pool, "seed"))):
+            or neighbors.get("fno_seed") != int(read_prefix(fno_pool, "seed"))):
         raise ValueError("Configuration must match three OU neighbors and the independent FNO seed")
     if float(read_prefix(source_triples, "uniform_bound_chords")) != 0.005:
         raise ValueError("Expected the registered ±0.005 training box")
@@ -1084,8 +1053,7 @@ def prepare(*, source_triples: Path, center_pool: Path | None = None,
             "schema_version": 2,
             "source_sha256": {
                 "full_triples": _sha256(source_triples),
-                "center_pool": _sha256(center_pool),
-                "fno_pool": _sha256(center_pool),
+                "fno_pool": _sha256(fno_pool),
                 "validation": _sha256(validation_npz),
                 "test": _sha256(test_npz),
                 "config": _sha256(config),
@@ -1103,10 +1071,10 @@ def prepare(*, source_triples: Path, center_pool: Path | None = None,
             ou_count = triples_per_scale * scale
             output_count = 3 * ou_count
             ou_indices = _candidate_prefix(source_triples, ou_count)
-            output_indices = _candidate_prefix(center_pool, output_count)
+            output_indices = _candidate_prefix(fno_pool, output_count)
             for arm, source, count in (
                 ("diol", source_triples, ou_count),
-                ("output", center_pool, output_count),
+                ("output", fno_pool, output_count),
             ):
                 directory = stage / f"x{scale}" / arm
                 directory.mkdir(parents=True)
@@ -1140,56 +1108,12 @@ def prepare(*, source_triples: Path, center_pool: Path | None = None,
     return plan
 
 
-def write_center_pool(
-    source_triples: Path, destination: Path, *, rows: int = 3 * TRIPLES_PER_SCALE * max(SCALES)
-) -> None:
-    """Legacy helper: extract a center pool only from a base-containing stream.
-
-    New M3 training has no base label. Its first neighbor must never be
-    silently relabelled as an independent FNO point.
-    """
-    source = source_triples.resolve(strict=True)
-    target = destination.resolve()
-    if source == target:
-        raise ValueError("Center-pool output cannot be the source triple archive")
-    if rows <= 0:
-        raise ValueError("Center-pool row count must be positive")
-    if target.exists():
-        raise FileExistsError(f"Refusing to overwrite existing center pool: {target}")
-    fields = set(_archive_fields(source))
-    if "training_layout" in fields:
-        raise ValueError("Cannot extract a center pool from M3 neighbors; use independent fno_train.npz")
-    required = set(POOL_FROM_SOURCE.values())
-    if missing := required - fields:
-        raise ValueError(f"Full triple archive lacks center-pool fields: {sorted(missing)}")
-    _candidate_prefix(source, rows)
-    target.parent.mkdir(parents=True, exist_ok=True)
-
-    # Build and verify within the target filesystem. A hard link publishes the
-    # complete archive atomically and fails if another process already owns the
-    # destination; leaving the temporary directory deletes only the staging name.
-    with tempfile.TemporaryDirectory(prefix=".naca-center-pool-", dir=target.parent) as temporary:
-        staged = Path(temporary) / target.name
-        with ZipFile(staged, "x", compression=ZIP_DEFLATED, compresslevel=6,
-                     allowZip64=True) as output:
-            for pool_field, source_field in POOL_FROM_SOURCE.items():
-                values = read_prefix(source, source_field, rows)
-                with output.open(f"{pool_field}.npy", "w", force_zip64=True) as stream:
-                    np.lib.format.write_array(stream, values, allow_pickle=False)
-        with ZipFile(staged) as archive:
-            bad_member = archive.testzip()
-        if bad_member is not None:
-            raise ValueError(f"Corrupt staged center pool member: {bad_member}")
-        _check_shared_source(source, staged, pool_rows=rows)
-        os.link(staged, target)
-
-
 def subsets_main(argv: list[str] | None = None) -> None:
     """Publish x1/x2/x4/x8 prefixes with equal labels in the two methods."""
     parser = argparse.ArgumentParser(description="Extract NACA training subsets.")
     parser.add_argument("--source-triples", type=Path, required=True)
-    parser.add_argument("--fno-pool", "--center-pool", dest="fno_pool", type=Path, required=True,
-                        help="Independent fno_train.npz; --center-pool is a legacy spelling only")
+    parser.add_argument("--fno-pool", type=Path, required=True,
+                        help="Independent fno_train.npz archive")
     parser.add_argument("--validation-npz", type=Path, required=True)
     parser.add_argument("--test-npz", type=Path, required=True)
     parser.add_argument("--config", type=Path, required=True)
@@ -1204,26 +1128,13 @@ def subsets_main(argv: list[str] | None = None) -> None:
                       "scales": plan["scales"]}, indent=2))
 
 
-def pool_main(argv: list[str] | None = None) -> None:
-    """Legacy base-containing streams only; M3 generation already writes FNO data."""
-    parser = argparse.ArgumentParser(description="Legacy NACA center-pool extraction (not M3).")
-    parser.add_argument("--source-triples", type=Path, required=True)
-    parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--rows", type=int, default=3 * TRIPLES_PER_SCALE * max(SCALES))
-    args = parser.parse_args(argv)
-    write_center_pool(args.source_triples, args.output, rows=args.rows)
-    print(json.dumps({"center_pool": str(args.output.resolve()), "rows": args.rows}, indent=2))
-
-
 def main(argv: list[str] | None = None) -> None:
     arguments = list(sys.argv[1:] if argv is None else argv)
-    if arguments and arguments[0] == "pool":
-        pool_main(arguments[1:])
-    elif arguments and arguments[0] == "subsets":
+    if arguments and arguments[0] == "subsets":
         subsets_main(arguments[1:])
     else:
         parser = argparse.ArgumentParser(description=__doc__)
-        parser.add_argument("command", choices=("pool", "subsets"))
+        parser.add_argument("command", choices=("subsets",))
         parser.parse_args(arguments)
 
 

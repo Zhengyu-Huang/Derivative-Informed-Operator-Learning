@@ -2,8 +2,7 @@
 
 This module contains data adapters, FNO normalization, surface-integral losses,
 force coefficients, evaluation metrics, and the output-only and DIOL training
-implementations. Pair and centered-triple metrics also support independent
-evaluation runs; they are not additional training methods.
+implementations. Centered-triple metrics support the fixed held-out test.
 
 Numerical expressions are carried over unchanged from the original runs.
 """
@@ -39,47 +38,7 @@ ModelKind = Literal["fno"]
 SUFFIXES = ("center", "minus", "plus")
 # DIOL uses all three undirected neighbor-neighbor secants during training.
 ALL_EDGES = (("center", "minus"), ("center", "plus"), ("minus", "plus"))
-EDGE_MODES = {
-    "one": ALL_EDGES[:1],
-    "center_two": ALL_EDGES[:2],
-    "all_three": ALL_EDGES,
-}
 
-
-# Pair-data diagnostics are kept for inspecting earlier experiments.
-class PairDataset(Dataset[dict[str, Tensor]]):
-    """In-memory OU pairs stored as float32 physical fields."""
-
-    fields = (
-        "geometry_0",
-        "geometry_1",
-        "pressure_0",
-        "pressure_1",
-        "direction_0",
-        "direction_1",
-        "lift_0",
-        "lift_1",
-        "drag_0",
-        "drag_1",
-    )
-
-    def __init__(self, path: Path) -> None:
-        with np.load(path) as loaded:
-            self.data = {
-                name: torch.from_numpy(loaded[name]).to(torch.float32)
-                for name in self.fields
-            }
-            self.beta = float(loaded["beta"])
-            self.rho = float(loaded["rho"])
-        lengths = {value.shape[0] for value in self.data.values()}
-        if len(lengths) != 1:
-            raise ValueError(f"Inconsistent array lengths in {path}")
-
-    def __len__(self) -> int:
-        return self.data["geometry_0"].shape[0]
-
-    def __getitem__(self, index: int) -> dict[str, Tensor]:
-        return {name: value[index] for name, value in self.data.items()}
 
 # Surface discretization and pressure-force integrals are shared by
 # training, validation, and the optimization constraints.
@@ -197,298 +156,6 @@ def _make_scheduler(
         epochs=epochs,
     )
 
-
-def _global_test_metrics(
-    model: nn.Module,
-    dataset: PairDataset,
-    *,
-    batch_size: int,
-    device: torch.device,
-) -> dict[str, float | int]:
-    loader = DataLoader(dataset, batch_size=batch_size, shuffle=False)
-    output_error = output_reference = 0.0
-    output_weighted_error = output_weighted_reference = 0.0
-    output_weighted_l1_error = output_weighted_l1_reference = 0.0
-    jvp_error = jvp_reference = 0.0
-    jvp_weighted_error = jvp_weighted_reference = 0.0
-    jvp_weighted_l1_error = jvp_weighted_l1_reference = 0.0
-    force_totals = {
-        "drag_error_sq": 0.0,
-        "drag_reference_sq": 0.0,
-        "drag_error_l1": 0.0,
-        "drag_reference_l1": 0.0,
-        "lift_error_sq": 0.0,
-        "lift_reference_sq": 0.0,
-        "lift_error_l1": 0.0,
-        "lift_reference_l1": 0.0,
-    }
-    drag_sample_relative_errors: list[Tensor] = []
-    lift_sample_relative_errors: list[Tensor] = []
-    sample_errors: list[Tensor] = []
-    weighted_sample_errors: list[Tensor] = []
-    weighted_sample_l1_errors: list[Tensor] = []
-    jvp_weighted_sample_l1_errors: list[Tensor] = []
-    model.eval()
-    with torch.no_grad():
-        for cpu_batch in loader:
-            batch = _device_batch(cpu_batch, device)
-            for suffix in ("0", "1"):
-                prediction = model(batch[f"geometry_{suffix}"])
-                target = batch[f"pressure_{suffix}"]
-                weights = _surface_quadrature_weights(batch[f"geometry_{suffix}"])
-                error = prediction - target
-                output_error += float((prediction.double() - target.double()).square().sum())
-                output_reference += float(target.double().square().sum())
-                output_weighted_error += float((weights.double() * error.double().square()).sum())
-                output_weighted_reference += float((weights.double() * target.double().square()).sum())
-                output_weighted_l1_error += float((weights.double() * error.double().abs()).sum())
-                output_weighted_l1_reference += float((weights.double() * target.double().abs()).sum())
-                numerator = torch.linalg.vector_norm(
-                    error.flatten(start_dim=1), dim=1
-                )
-                denominator = torch.linalg.vector_norm(target.flatten(start_dim=1), dim=1)
-                sample_errors.append((numerator / denominator).cpu())
-                weighted_sample_errors.append(
-                    torch.sqrt(
-                        (weights * error.square()).sum(dim=(1, 2))
-                        / (weights * target.square()).sum(dim=(1, 2))
-                    ).cpu()
-                )
-                weighted_sample_l1_errors.append(
-                    _surface_sample_relative_l1_values(error, target, batch[f"geometry_{suffix}"])
-                    .detach()
-                    .cpu()
-                )
-                predicted_lift, predicted_drag = _pressure_force_coefficients_batch(
-                    batch[f"geometry_{suffix}"], prediction, 1.25
-                )
-                true_drag = batch[f"drag_{suffix}"]
-                true_lift = batch[f"lift_{suffix}"]
-                drag_error = predicted_drag - true_drag
-                lift_error = predicted_lift - true_lift
-                force_totals["drag_error_sq"] += float(drag_error.double().square().sum())
-                force_totals["drag_reference_sq"] += float(true_drag.double().square().sum())
-                force_totals["drag_error_l1"] += float(drag_error.double().abs().sum())
-                force_totals["drag_reference_l1"] += float(true_drag.double().abs().sum())
-                force_totals["lift_error_sq"] += float(lift_error.double().square().sum())
-                force_totals["lift_reference_sq"] += float(true_lift.double().square().sum())
-                force_totals["lift_error_l1"] += float(lift_error.double().abs().sum())
-                force_totals["lift_reference_l1"] += float(true_lift.double().abs().sum())
-                drag_sample_relative_errors.append(
-                    (drag_error.abs() / true_drag.abs().clamp_min(torch.finfo(true_drag.dtype).eps)).cpu()
-                )
-                lift_sample_relative_errors.append(
-                    (lift_error.abs() / true_lift.abs().clamp_min(torch.finfo(true_lift.dtype).eps)).cpu()
-                )
-
-            target_jvp = (batch["pressure_1"] - batch["pressure_0"]) / dataset.beta
-            for suffix, sign in (("0", 1.0), ("1", -1.0)):
-                _, prediction_jvp = jvp(
-                    model,
-                    (batch[f"geometry_{suffix}"],),
-                    (batch[f"direction_{suffix}"],),
-                )
-                reference = sign * target_jvp
-                weights = _surface_quadrature_weights(batch[f"geometry_{suffix}"])
-                error = prediction_jvp - reference
-                jvp_error += float(
-                    error.double().square().sum()
-                )
-                jvp_reference += float(reference.double().square().sum())
-                jvp_weighted_error += float((weights.double() * error.double().square()).sum())
-                jvp_weighted_reference += float((weights.double() * reference.double().square()).sum())
-                jvp_weighted_l1_error += float((weights.double() * error.double().abs()).sum())
-                jvp_weighted_l1_reference += float((weights.double() * reference.double().abs()).sum())
-                jvp_weighted_sample_l1_errors.append(
-                    _surface_sample_relative_l1_values(
-                        error, reference, batch[f"geometry_{suffix}"]
-                    )
-                    .detach()
-                    .cpu()
-                )
-    errors = torch.cat(sample_errors).to(torch.float64)
-    weighted_errors = torch.cat(weighted_sample_errors).to(torch.float64)
-    weighted_l1_errors = torch.cat(weighted_sample_l1_errors).to(torch.float64)
-    jvp_weighted_l1_errors = torch.cat(jvp_weighted_sample_l1_errors).to(torch.float64)
-    q25, median, q75 = torch.quantile(
-        errors, torch.tensor([0.25, 0.5, 0.75], dtype=torch.float64)
-    ).tolist()
-    weighted_q25, weighted_median, weighted_q75 = torch.quantile(
-        weighted_errors, torch.tensor([0.25, 0.5, 0.75], dtype=torch.float64)
-    ).tolist()
-    return {
-        "cp_global_relative_l2": math.sqrt(output_error / output_reference),
-        "cp_surface_relative_l2": math.sqrt(output_weighted_error / output_weighted_reference),
-        "cp_surface_relative_l1": output_weighted_l1_error / output_weighted_l1_reference,
-        "cp_surface_sample_relative_l1_mean": float(weighted_l1_errors.mean()),
-        "cp_sample_relative_l2_q25": q25,
-        "cp_sample_relative_l2_median": median,
-        "cp_sample_relative_l2_q75": q75,
-        "cp_surface_sample_relative_l2_q25": weighted_q25,
-        "cp_surface_sample_relative_l2_median": weighted_median,
-        "cp_surface_sample_relative_l2_q75": weighted_q75,
-        "ou_secant_jvp_relative_l2_diagnostic": math.sqrt(jvp_error / jvp_reference),
-        "ou_secant_jvp_surface_relative_l2_diagnostic": math.sqrt(
-            jvp_weighted_error / jvp_weighted_reference
-        ),
-        "ou_secant_jvp_surface_relative_l1_diagnostic": (
-            jvp_weighted_l1_error / jvp_weighted_l1_reference
-        ),
-        "ou_secant_jvp_surface_sample_relative_l1_mean": float(
-            jvp_weighted_l1_errors.mean()
-        ),
-        "drag_relative_l2": math.sqrt(
-            force_totals["drag_error_sq"] / force_totals["drag_reference_sq"]
-        ),
-        "drag_relative_l1": (
-            force_totals["drag_error_l1"] / force_totals["drag_reference_l1"]
-        ),
-        "drag_mean_sample_relative_error": float(
-            torch.cat(drag_sample_relative_errors).double().mean()
-        ),
-        "lift_relative_l2": math.sqrt(
-            force_totals["lift_error_sq"] / force_totals["lift_reference_sq"]
-        ),
-        "lift_relative_l1": (
-            force_totals["lift_error_l1"] / force_totals["lift_reference_l1"]
-        ),
-        "lift_mean_sample_relative_error": float(
-            torch.cat(lift_sample_relative_errors).double().mean()
-        ),
-        "test_endpoint_count": 2 * len(dataset),
-    }
-
-
-def _finite_difference_metrics(
-    model: nn.Module,
-    path: Path,
-    *,
-    batch_size: int,
-    device: torch.device,
-) -> dict[str, Any]:
-    with np.load(path) as loaded:
-        geometry = torch.from_numpy(loaded["geometry"]).to(torch.float32)
-        directions = torch.from_numpy(loaded["input_direction"]).to(torch.float32)
-        references = torch.from_numpy(loaded["pressure_jvp"]).to(torch.float32)
-        drag_references = (
-            torch.from_numpy(loaded["drag_jvp"]).to(torch.float32)
-            if "drag_jvp" in loaded
-            else None
-        )
-        lift_references = (
-            torch.from_numpy(loaded["lift_jvp"]).to(torch.float32)
-            if "lift_jvp" in loaded
-            else None
-        )
-        steps = loaded["steps"].tolist()
-    results: dict[str, float] = {}
-    weighted_results: dict[str, float] = {}
-    weighted_l1_results: dict[str, float] = {}
-    cosines: dict[str, float] = {}
-    drag_results: dict[str, float] = {}
-    drag_l1_results: dict[str, float] = {}
-    lift_results: dict[str, float] = {}
-    lift_l1_results: dict[str, float] = {}
-    model.eval()
-    for step_index, step in enumerate(steps):
-        error_sq = reference_sq = prediction_sq = dot = 0.0
-        weighted_error_sq = weighted_reference_sq = 0.0
-        weighted_error_l1 = weighted_reference_l1 = 0.0
-        drag_error_sq = drag_reference_sq = drag_error_l1 = drag_reference_l1 = 0.0
-        lift_error_sq = lift_reference_sq = lift_error_l1 = lift_reference_l1 = 0.0
-        for start in range(0, geometry.shape[0], batch_size):
-            stop = min(start + batch_size, geometry.shape[0])
-            inputs = geometry[start:stop].to(device)
-            tangent_inputs = directions[start:stop, step_index].to(device)
-            target = references[start:stop, step_index].to(device)
-            with torch.no_grad():
-                base_prediction, prediction = jvp(
-                    model, (inputs,), (tangent_inputs,)
-                )
-            weights = _surface_quadrature_weights(inputs)
-            prediction64 = prediction.double()
-            target64 = target.double()
-            error_sq += float((prediction64 - target64).square().sum())
-            reference_sq += float(target64.square().sum())
-            prediction_sq += float(prediction64.square().sum())
-            dot += float((prediction64 * target64).sum())
-            weighted_error_sq += float((weights.double() * (prediction64 - target64).square()).sum())
-            weighted_reference_sq += float((weights.double() * target64.square()).sum())
-            weighted_error_l1 += float((weights.double() * (prediction64 - target64).abs()).sum())
-            weighted_reference_l1 += float((weights.double() * target64.abs()).sum())
-            if drag_references is not None and lift_references is not None:
-
-                def force_function(
-                    local_geometry: Tensor, local_pressure: Tensor
-                ) -> tuple[Tensor, Tensor]:
-                    return _pressure_force_coefficients_batch(
-                        local_geometry, local_pressure, 1.25
-                    )
-
-                _, force_tangent = jvp(
-                    force_function,
-                    (inputs, base_prediction),
-                    (tangent_inputs, prediction),
-                )
-                predicted_lift_jvp, predicted_drag_jvp = force_tangent
-                target_drag_jvp = drag_references[start:stop, step_index].to(device)
-                target_lift_jvp = lift_references[start:stop, step_index].to(device)
-                drag_difference = predicted_drag_jvp.double() - target_drag_jvp.double()
-                lift_difference = predicted_lift_jvp.double() - target_lift_jvp.double()
-                drag_error_sq += float(drag_difference.square().sum())
-                drag_reference_sq += float(target_drag_jvp.double().square().sum())
-                drag_error_l1 += float(drag_difference.abs().sum())
-                drag_reference_l1 += float(target_drag_jvp.double().abs().sum())
-                lift_error_sq += float(lift_difference.square().sum())
-                lift_reference_sq += float(target_lift_jvp.double().square().sum())
-                lift_error_l1 += float(lift_difference.abs().sum())
-                lift_reference_l1 += float(target_lift_jvp.double().abs().sum())
-        key = f"{float(step):.6g}"
-        results[key] = math.sqrt(error_sq / reference_sq)
-        weighted_results[key] = math.sqrt(weighted_error_sq / weighted_reference_sq)
-        weighted_l1_results[key] = weighted_error_l1 / weighted_reference_l1
-        cosines[key] = dot / math.sqrt(prediction_sq * reference_sq)
-        if drag_references is not None and lift_references is not None:
-            drag_results[key] = math.sqrt(drag_error_sq / drag_reference_sq)
-            drag_l1_results[key] = drag_error_l1 / drag_reference_l1
-            lift_results[key] = math.sqrt(lift_error_sq / lift_reference_sq)
-            lift_l1_results[key] = lift_error_l1 / lift_reference_l1
-    metrics: dict[str, Any] = {
-        "central_difference_jvp_relative_l2_by_step": results,
-        "central_difference_jvp_relative_l2_mean": float(np.mean(list(results.values()))),
-        "central_difference_jvp_surface_relative_l2_by_step": weighted_results,
-        "central_difference_jvp_surface_relative_l2_mean": float(
-            np.mean(list(weighted_results.values()))
-        ),
-        "central_difference_jvp_surface_relative_l1_by_step": weighted_l1_results,
-        "central_difference_jvp_surface_relative_l1_mean": float(
-            np.mean(list(weighted_l1_results.values()))
-        ),
-        "central_difference_jvp_cosine_by_step_diagnostic": cosines,
-        "finite_difference_case_count": int(geometry.shape[0]),
-    }
-    if drag_results:
-        metrics.update(
-            {
-                "central_difference_drag_jvp_relative_l2_by_step": drag_results,
-                "central_difference_drag_jvp_relative_l2_mean": float(
-                    np.mean(list(drag_results.values()))
-                ),
-                "central_difference_drag_jvp_relative_l1_by_step": drag_l1_results,
-                "central_difference_drag_jvp_relative_l1_mean": float(
-                    np.mean(list(drag_l1_results.values()))
-                ),
-                "central_difference_lift_jvp_relative_l2_by_step": lift_results,
-                "central_difference_lift_jvp_relative_l2_mean": float(
-                    np.mean(list(lift_results.values()))
-                ),
-                "central_difference_lift_jvp_relative_l1_by_step": lift_l1_results,
-                "central_difference_lift_jvp_relative_l1_mean": float(
-                    np.mean(list(lift_l1_results.values()))
-                ),
-            }
-        )
-    return metrics
 
 # The generated test has center/minus/plus fields plus independent central-
 # difference labels. Those derivative labels are for evaluation only.
@@ -782,7 +449,7 @@ def _relative_drag_l1(predicted: Tensor, target: Tensor, epsilon: float) -> Tens
     return ((predicted - target).abs() / (target.abs() + epsilon)).mean()
 
 
-def _drag_loss(
+def _mean_relative_drag_error(
     predictions: tuple[Tensor, ...], batch: dict[str, Tensor],
     *, aoa_deg: float, epsilon: float,
 ) -> Tensor:
@@ -804,15 +471,12 @@ def _batch_losses(
     method: Method,
     derivative_weight: float,
     edges: tuple[tuple[str, str], ...] = ALL_EDGES,
-    drag_weight: float = 0.0,
-    aoa_deg: float = 1.25,
-    drag_epsilon: float = 1.0e-8,
 ) -> tuple[Tensor, Tensor, Tensor, Tensor]:
     """Paper loss: pressure relative L1 plus weighted three-edge JVP loss.
 
-    A drag term exists for other experiments, but the paper's wrapper always
-    sets its weight to zero.  The output-only arm has zero JVP weight and is
-    trained by the separate independent-point trainer.
+    The fourth return value remains zero for the recorded history schema.
+    FNO uses this pressure loss on validation triples and is trained separately
+    on independent points; drag errors are reported only during testing.
     """
     predictions = model(
         torch.cat([batch[f"geometry_{suffix}"] for suffix in SUFFIXES], dim=0)
@@ -847,12 +511,8 @@ def _batch_losses(
             pressure_delta,
             midpoint,
         )
-    drag_loss = (
-        _drag_loss(predictions, batch, aoa_deg=aoa_deg, epsilon=drag_epsilon)
-        if drag_weight != 0.0 else output_loss.new_zeros(())
-    )
-    total = output_loss + derivative_weight * derivative_loss + drag_weight * drag_loss
-    return total, output_loss, derivative_loss, drag_loss
+    total = output_loss + derivative_weight * derivative_loss
+    return total, output_loss, derivative_loss, output_loss.new_zeros(())
 
 
 def _device_batch(batch: dict[str, Tensor], device: torch.device) -> dict[str, Tensor]:
@@ -865,9 +525,6 @@ def _epoch(
     *,
     method: Method,
     derivative_weight: float,
-    drag_weight: float,
-    aoa_deg: float,
-    drag_epsilon: float,
     edges: tuple[tuple[str, str], ...],
     device: torch.device,
     optimizer: torch.optim.Optimizer | None,
@@ -889,9 +546,6 @@ def _epoch(
                 method=method,
                 derivative_weight=derivative_weight,
                 edges=edges,
-                drag_weight=drag_weight,
-                aoa_deg=aoa_deg,
-                drag_epsilon=drag_epsilon,
             )
             if optimizer is not None:
                 losses[0].backward()
@@ -1033,7 +687,6 @@ CenteredTripleDataset = TripleDataset
 centered_metrics = _metrics
 
 
-
 # Local-triple derivative-informed FNO training.
 def _train_diol_method(
     method: Literal["diol", "diol_dt"],
@@ -1068,15 +721,15 @@ def _train_diol_method(
     functional = training_config.get("functional_loss", {})
     drag_weight = float(functional.get("lambda_drag", 0.0))
     drag_epsilon = float(functional.get("drag_relative_epsilon", 1.0e-8))
-    if not math.isfinite(drag_weight) or drag_weight < 0.0:
-        raise ValueError("lambda_drag must be finite and nonnegative")
+    if drag_weight != 0.0:
+        raise ValueError("The registered three-neighbor comparison requires lambda_drag=0")
     if not math.isfinite(drag_epsilon) or drag_epsilon <= 0.0:
         raise ValueError("drag_relative_epsilon must be finite and positive")
     aoa_deg = float(config["su2"]["angle_of_attack_deg"])
     edge_mode = str(training_config.get("local_secant_edges", "all_three"))
-    if edge_mode not in EDGE_MODES:
-        raise ValueError(f"Unsupported local_secant_edges mode: {edge_mode}")
-    edges = EDGE_MODES[edge_mode]
+    if edge_mode != "all_three":
+        raise ValueError("The registered three-neighbor comparison requires all_three edges")
+    edges = ALL_EDGES
     base_lr = float(training_config["base_lr"])
     optimizer = torch.optim.Adam(
         model.parameters(),
@@ -1154,9 +807,6 @@ def _train_diol_method(
             train_loader,
             method=method,
             derivative_weight=derivative_weight,
-            drag_weight=drag_weight,
-            aoa_deg=aoa_deg,
-            drag_epsilon=drag_epsilon,
             edges=edges,
             device=device,
             optimizer=optimizer,
@@ -1167,9 +817,6 @@ def _train_diol_method(
             validation_loader,
             method=method,
             derivative_weight=derivative_weight,
-            drag_weight=drag_weight,
-            aoa_deg=aoa_deg,
-            drag_epsilon=drag_epsilon,
             edges=edges,
             device=device,
             optimizer=None,
@@ -1287,14 +934,13 @@ def _train_diol_method(
             predictions = model(torch.cat([
                 batch[f"geometry_{suffix}"] for suffix in SUFFIXES
             ])).chunk(len(SUFFIXES))
-            drag_sum += float(_drag_loss(
+            drag_sum += float(_mean_relative_drag_error(
                 predictions, batch, aoa_deg=aoa_deg, epsilon=drag_epsilon
             )) * batch["geometry_center"].shape[0]
     metrics["test_drag_loss"] = drag_sum / len(test)
     metrics["test_total_loss"] = (
         float(metrics["test_cp_loss"])
         + derivative_weight * float(metrics["test_diol_loss"])
-        + drag_weight * float(metrics["test_drag_loss"])
     )
     if input_hashes is not None:
         # Bind a selected checkpoint to the exact local subset used for this
@@ -1443,7 +1089,6 @@ def _fno_training_lock(output_dir: Path) -> Iterator[None]:
                 fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
 
 
-
 # Independent-point output-only FNO training.
 EXPECTED_TRAIN_POINTS = 3072
 SUPPORTED_TRAIN_POINTS = (3072, 6144, 12288, 24576)
@@ -1558,7 +1203,6 @@ def _epoch_validation(
     loader: DataLoader[dict[str, Tensor]],
     *,
     device: torch.device,
-    aoa_deg: float,
 ) -> dict[str, float]:
     model.eval()
     total = 0.0
@@ -1568,7 +1212,6 @@ def _epoch_validation(
             batch = _device_batch(cpu_batch, device)
             loss = _batch_losses(
                 model, batch, method="output", derivative_weight=0.0,
-                drag_weight=0.0, aoa_deg=aoa_deg,
             )[0]
             size = batch["geometry_center"].shape[0]
             total += float(loss) * size
@@ -1614,7 +1257,7 @@ def _output_test_metrics(
             predictions = model(torch.cat([
                 batch[f"geometry_{suffix}"] for suffix in SUFFIXES
             ])).chunk(len(SUFFIXES))
-            drag_sum += float(_drag_loss(
+            drag_sum += float(_mean_relative_drag_error(
                 predictions, batch, aoa_deg=aoa_deg, epsilon=1.0e-8,
             )) * batch["geometry_center"].shape[0]
     metrics["test_drag_loss"] = drag_sum / len(test)
@@ -1721,7 +1364,7 @@ def _train_output_method(
             model, train_loader, device=device, optimizer=optimizer, scheduler=scheduler,
         )
         validation_values = _epoch_validation(
-            model, validation_loader, device=device, aoa_deg=aoa_deg,
+            model, validation_loader, device=device,
         )
         if not all(math.isfinite(v) for v in (*train_values.values(), *validation_values.values())):
             raise FloatingPointError(f"Nonfinite loss at epoch {epoch}")

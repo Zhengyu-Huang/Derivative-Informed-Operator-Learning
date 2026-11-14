@@ -49,14 +49,16 @@ def prediction_fixture(tmp_path, monkeypatch):
         members.append({"seed": seed, "file": str(checkpoint), "sha256": file_sha256(checkpoint),
                         "protocol": training, "protocol_hash": canonical_hash(training),
                         "metrics_file": str(metrics), "metrics_sha256": file_sha256(metrics)})
+    cohort = {"scales": [1], "arms": ["output"]}
     protocol = {"expected_groups": [group], "formal_experiment": False, "reference": identity,
+                "selected_cohort": cohort,
                 "dataset_fingerprint": {"manifest_sha256": "fixture"}, "members": {group: members}}
     digest = canonical_hash(protocol)
     atomic_write_json(root / "protocol.json", {"protocol": protocol, "protocol_hash": digest})
     candidate = {"xi": field.ravel(), "log_diffusivity": field, "surrogate_state": base,
                  "predicted_observations": H @ base.ravel(), "selected_start": np.array(2, dtype=np.int64)}
     atomic_write_npz(root / group / "map.npz", **candidate)
-    frozen = {"protocol_hash": digest, "formal_experiment": False,
+    frozen = {"protocol_hash": digest, "formal_experiment": False, "selected_cohort": cohort,
               "groups": {group: {"selected_start": 2, "map_file": f"{group}/map.npz",
                                   "files": {f"{group}/map.npz": file_sha256(root / group / "map.npz")}}}}
     freeze_hash = canonical_hash(frozen)

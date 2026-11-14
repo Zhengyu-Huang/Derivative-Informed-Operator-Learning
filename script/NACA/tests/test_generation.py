@@ -170,16 +170,12 @@ def test_fresh_heldouts_have_required_fields_and_resume_by_hash(tmp_path: Path):
 
 
 @pytest.mark.parametrize("rejected_prefix", (0, 4, 5))
-@pytest.mark.parametrize("neighbor_only", (False, True))
 def test_small_full_generation_respects_fixed_candidate_pool(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-    rejected_prefix: int, neighbor_only: bool,
+    rejected_prefix: int,
 ):
     config = load_config(REPOSITORY_ROOT / "data" / "NACA" / "config.input.json")
-    if neighbor_only:
-        config["training_neighbors_without_base"].update(fno_points=12, fno_candidate_pool=16)
-    else:
-        config.pop("training_neighbors_without_base")
+    config["training_neighbors_without_base"].update(fno_points=12, fno_candidate_pool=16)
     config["data"]["local_pair_triples"] = {"train": 4, "validation": 2}
     config["data"]["centered_triples"] = {"test": 2}
     config["large_generation"]["shard_triples"] = 2
@@ -196,12 +192,12 @@ def test_small_full_generation_respects_fixed_candidate_pool(
     baseline[2] = np.linspace(0, 1, 256)
     transport = config["local_pair_triple_transport"]
     seed = int(transport["scramble_seed"]) + int(transport["split_seed_offsets"]["train"])
-    time = .0025 if neighbor_only else float(transport["time"])
-    candidate_plan = (_three_neighbor_samples if neighbor_only else _local_pair_samples)(
+    time = .0025
+    candidate_plan = _three_neighbor_samples(
         count=8, dimension=38, bound=0.005,
         rho=float(np.exp(-time)), beta=float(np.sqrt(-np.expm1(-2*time))),
         seed=seed, secondary_seed=seed + int(transport["secondary_direction_seed_offset"]),
-        **({"third_seed": config["training_neighbors_without_base"]["third_direction_seed"]} if neighbor_only else {}),
+        third_seed=config["training_neighbors_without_base"]["third_direction_seed"],
     )
     rejected_amplitudes = [
         candidate_plan[f"amplitude_{suffix}"][index]
@@ -218,7 +214,7 @@ def test_small_full_generation_respects_fixed_candidate_pool(
             self.mesh_path, self.template_path, self.su2_cfd, self.su2_def = assets
 
         def run(self, amplitude: np.ndarray, _path: Path):
-            if neighbor_only and "shards" in _path.parts:
+            if "shards" in _path.parts:
                 assert not any(np.array_equal(amplitude, base) for base in candidate_plan["amplitude_base"])
             if any(np.array_equal(amplitude, rejected) for rejected in rejected_amplitudes):
                 raise RuntimeError("Flow residual did not meet the quality gate")
@@ -251,7 +247,7 @@ def test_small_full_generation_respects_fixed_candidate_pool(
     manifest = generate_data.generate(args)
     assert manifest is not None
     assert manifest["training_triples"] == 4
-    assert manifest["training_successful_endpoint_labels"] == (24 if neighbor_only else 12)
+    assert manifest["training_successful_endpoint_labels"] == 24
     assert manifest["candidate_pool"] == 8
     assert manifest["splits"]["train"]["attempted_candidates"] == 4 + rejected_prefix
     assert manifest["unattempted_training_candidates"] == 4 - rejected_prefix
@@ -260,117 +256,38 @@ def test_small_full_generation_respects_fixed_candidate_pool(
     assert manifest["splits"]["test"]["sha256"] == heldout_hash
     with np.load(output / "train.npz", allow_pickle=False) as train:
         assert train["geometry_center"].shape == (4, 3, 256)
-        if neighbor_only:
-            assert str(train["training_layout"]) == "three_neighbors_without_base"
-            assert train["endpoint_roles"].tolist() == ["neighbor_1", "neighbor_2", "neighbor_3"]
-            assert float(train["training_time"]) == pytest.approx(.0025)
-            indices = train["candidate_indices"]
-            for suffix in ("center", "minus", "plus"):
-                np.testing.assert_array_equal(train[f"amplitude_{suffix}"], candidate_plan[f"amplitude_{suffix}"][indices])
-            assert "pressure_base" not in train
-    if neighbor_only:
-        with np.load(output / "fno_train.npz") as fno:
-            assert fno["geometry"].shape == (12, 3, 256)
-            assert str(fno["endpoint_role"]) == "independent_fno"
-        assert manifest["base_forward_solves"] == 0
-        assert manifest["splits"]["fno_train"]["points"] == 12
-        completed_hash = generate_data._sha256(output / "fno_train.npz")
-        generate_data.generate(args)
-        assert generate_data._sha256(output / "fno_train.npz") == completed_hash
+        assert str(train["training_layout"]) == "three_neighbors_without_base"
+        assert train["endpoint_roles"].tolist() == ["neighbor_1", "neighbor_2", "neighbor_3"]
+        assert float(train["training_time"]) == pytest.approx(.0025)
+        indices = train["candidate_indices"]
+        for suffix in ("center", "minus", "plus"):
+            np.testing.assert_array_equal(train[f"amplitude_{suffix}"], candidate_plan[f"amplitude_{suffix}"][indices])
+        assert "pressure_base" not in train
+    with np.load(output / "fno_train.npz") as fno:
+        assert fno["geometry"].shape == (12, 3, 256)
+        assert str(fno["endpoint_role"]) == "independent_fno"
+    assert manifest["base_forward_solves"] == 0
+    assert manifest["splits"]["fno_train"]["points"] == 12
+    completed_hash = generate_data._sha256(output / "fno_train.npz")
+    generate_data.generate(args)
+    assert generate_data._sha256(output / "fno_train.npz") == completed_hash
 
 
-def test_authenticated_training_prefix_import_resumes_without_training_solves(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-):
-    """Only authenticated old training shards are copied; held-outs are fresh."""
+@pytest.mark.parametrize("setting", (None, {"enabled": False},
+                                     {"enabled": True, "count": 2, "time": .0025},
+                                     {"enabled": True, "count": 3, "time": .00125}))
+def test_generation_rejects_other_training_protocols_before_solver(tmp_path, monkeypatch, setting):
     config = load_config(REPOSITORY_ROOT / "data" / "NACA" / "config.input.json")
-    config.pop("training_neighbors_without_base")  # Explicit legacy source-import coverage.
-    config["data"]["local_pair_triples"] = {"train": 6, "validation": 2}
-    config["data"]["centered_triples"] = {"test": 2}
-    config["large_generation"].update(shard_triples=2, candidate_pool_size=16,
-                                      minimum_free_disk_gib=0)
-    old_recipe = tmp_path / "old_recipe.json"
-    old_recipe.write_text(json.dumps(config), encoding="utf-8")
-    assets = [tmp_path / name for name in ("mesh", "template", "cfd", "def")]
-    for asset in assets:
-        asset.write_bytes(b"fake solver fixture")
-    baseline = np.zeros((3, 256))
-    baseline[0], baseline[1], baseline[2] = (
-        0.06, -0.06, np.linspace(0, 1, 256))
-
-    class FakeRunner:
-        dimension = 38
-        residual_limit = -8.0
-        training_calls = 0
-        heldout_calls = 0
-
-        def __init__(self, recipe: dict, _workspace: Path):
-            self.basis = _shape_basis(recipe)
-            self.mesh_path, self.template_path, self.su2_cfd, self.su2_def = assets
-
-        def run(self, amplitude: np.ndarray, path: Path):
-            if "shards" in path.parts:
-                FakeRunner.training_calls += 1
-            else:
-                FakeRunner.heldout_calls += 1
-            geometry = baseline + np.einsum("d,dcp->cp", amplitude, self.basis)
-            return SimpleNamespace(
-                geometry=geometry, pressure=np.ones((2, 256)) * (0.5 + amplitude.sum()),
-                lift=0.33, drag=0.02, moment_z=0.01,
-                maximum_thickness=float((geometry[0] - geometry[1]).max()),
-                residual_log10=-9.0, iterations=50, wall_seconds=1.0,
-            )
-
-    monkeypatch.setattr(generate_data, "SU2EndpointRunner", FakeRunner)
-    old_output = tmp_path / "old"
-    old_output.mkdir()
-    args = SimpleNamespace(
-        config=old_recipe, output_dir=old_output, su2_template=None,
-        su2_mesh=None, su2_bin_dir=None, minimum_free_disk_gib=None,
-        training_triples=None, shard_triples=None, max_new_shards=None,
-        reuse_training_shards_from=None,
-    )
-    assert generate_data.generate(args)["training_triples"] == 6
-    assert FakeRunner.training_calls == 18
-    assert FakeRunner.heldout_calls == 12
-
-    config["data"]["local_pair_triples"]["train"] = 4
-    config["large_generation"]["candidate_pool_size"] = 8
-    new_recipe = tmp_path / "new_recipe.json"
-    new_recipe.write_text(json.dumps(config), encoding="utf-8")
-    output = tmp_path / "imported"
-    output.mkdir()
-    args.config = new_recipe
-    args.output_dir = output
-    args.reuse_training_shards_from = old_output
-    args.max_new_shards = 1
-    assert generate_data.generate(args) is None
-    assert FakeRunner.training_calls == 18
-    assert FakeRunner.heldout_calls == 24  # New validation/test were solved.
-    first = output / "shards" / "train_0000"
-    assert generate_data._sha256(first / "train.npz") == generate_data._sha256(
-        old_output / "shards" / "train_0000" / "train.npz")
-    assert json.loads((first / "metadata.json").read_text())["new_training_solver_calls"] == 0
-    args.max_new_shards = None
-    manifest = generate_data.generate(args)
-    assert manifest["training_import"]["imported_training_triples"] == 4
-    assert manifest["new_training_solver_calls"] == 0
-    assert FakeRunner.training_calls == 18
-    assert FakeRunner.heldout_calls == 24  # Held-outs and imported shards resumed.
-    protocol = json.loads((output / "protocol.json").read_text())
-    assert not protocol["fresh_training_solves"]
-    with np.load(old_output / "train.npz") as old, np.load(output / "train.npz") as new:
-        for field in ("candidate_indices", "amplitude_center", "pressure_center"):
-            np.testing.assert_array_equal(new[field], old[field][:4])
-
-    # Tampering with even one source shard must fail before any new SU2 call.
-    source_meta = old_output / "shards" / "train_0000" / "metadata.json"
-    altered = json.loads(source_meta.read_text())
-    altered["candidate_offset"] = 1
-    source_meta.write_text(json.dumps(altered), encoding="utf-8")
-    args.output_dir = tmp_path / "rejected"
-    args.output_dir.mkdir()
-    with pytest.raises(ValueError, match="metadata or SHA failed"):
+    if setting is None:
+        config.pop("training_neighbors_without_base")
+    else:
+        config["training_neighbors_without_base"] = setting
+    path = tmp_path / "config.json"
+    path.write_text(json.dumps(config), encoding="utf-8")
+    monkeypatch.setattr(generate_data, "SU2EndpointRunner",
+                        lambda *_: pytest.fail("Invalid training protocol reached SU2"))
+    args = SimpleNamespace(config=path, output_dir=tmp_path / "run", su2_template=None,
+                           su2_mesh=None, su2_bin_dir=None, minimum_free_disk_gib=None,
+                           training_triples=None, shard_triples=None)
+    with pytest.raises(ValueError, match="M=3 and t=0.0025"):
         generate_data.generate(args)
-    assert FakeRunner.heldout_calls == 24
-    assert not (args.output_dir / "test.npz").exists()

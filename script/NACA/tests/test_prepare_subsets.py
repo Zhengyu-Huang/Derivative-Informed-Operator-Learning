@@ -95,32 +95,6 @@ def _sample_archives(tmp_path: Path) -> dict[str, Path]:
     return paths
 
 
-def test_legacy_center_extraction_refuses_to_relabel_first_neighbor(tmp_path: Path) -> None:
-    paths = _sample_archives(tmp_path)
-    destination = tmp_path / "derived_center_pool.npz"
-    with pytest.raises(ValueError, match="Cannot extract a center pool from M3"):
-        subsets.write_center_pool(paths["triples.npz"], destination, rows=3)
-    assert not destination.exists()
-
-
-def test_legacy_center_extraction_still_requires_matching_stream(tmp_path: Path) -> None:
-    paths = _sample_archives(tmp_path)
-    with np.load(paths["triples.npz"]) as archive:
-        legacy = {name: archive[name] for name in archive.files if name != "training_layout"}
-    np.savez_compressed(paths["triples.npz"], **legacy)
-    destination = tmp_path / "derived_center_pool.npz"
-    subsets.write_center_pool(paths["triples.npz"], destination, rows=3)
-
-    with np.load(paths["triples.npz"]) as triples, np.load(destination) as pool:
-        assert set(pool.files) == set(subsets.POOL_FROM_SOURCE)
-        for pool_field, source_field in subsets.POOL_FROM_SOURCE.items():
-            np.testing.assert_array_equal(pool[pool_field], triples[source_field][:3])
-        assert np.array_equal(pool["candidate_indices"], np.array([0, 1, 3]))
-
-    with pytest.raises(FileExistsError):
-        subsets.write_center_pool(paths["triples.npz"], destination, rows=3)
-
-
 def test_prefix_accepts_rejection_of_first_candidate(tmp_path: Path) -> None:
     source = tmp_path / "rejected_first.npz"
     np.savez_compressed(source, candidate_indices=np.array([1, 2, 4], dtype=np.int64))
@@ -138,7 +112,7 @@ def test_portable_subsets_preserve_prefix_and_rejection_count(
     monkeypatch.setattr(subsets, "SUBSETS_ROOT", data_root / "subsets")
     target = data_root / "subsets"
     plan = subsets.prepare(
-        source_triples=paths["triples.npz"], center_pool=paths["pool.npz"],
+        source_triples=paths["triples.npz"], fno_pool=paths["pool.npz"],
         validation_npz=paths["validation.npz"], test_npz=paths["test.npz"],
         config=paths["config.json"], output_root=target,
         scales=(1, 2), triples_per_scale=2,
@@ -147,7 +121,7 @@ def test_portable_subsets_preserve_prefix_and_rejection_count(
     assert plan["scales"]["2"]["output_su2_labels"] == 12
     assert plan["schema_version"] == 2
     assert plan["scales"]["2"]["shared_center_labels"] == 0
-    assert plan["source_sha256"]["fno_pool"] == plan["source_sha256"]["center_pool"]
+    assert plan["source_sha256"]["fno_pool"] == subsets._sha256(paths["pool.npz"])
     with np.load(target / "x1/diol/train.npz") as x1, np.load(target / "x2/diol/train.npz") as x2:
         assert x1["geometry_center"].shape == (2, 3, 256)
         assert x2["geometry_center"].shape == (4, 3, 256)
@@ -165,7 +139,7 @@ def test_portable_subsets_preserve_prefix_and_rejection_count(
         assert int(output["rejection_count"]) == 2
     with pytest.raises(FileExistsError):
         subsets.prepare(
-            source_triples=paths["triples.npz"], center_pool=paths["pool.npz"],
+            source_triples=paths["triples.npz"], fno_pool=paths["pool.npz"],
             validation_npz=paths["validation.npz"], test_npz=paths["test.npz"],
             config=paths["config.json"], output_root=target,
             scales=(1, 2), triples_per_scale=2,
@@ -175,7 +149,7 @@ def test_portable_subsets_preserve_prefix_and_rejection_count(
 def test_legacy_pool_is_not_accepted_as_independent_fno(tmp_path: Path) -> None:
     paths = _sample_archives(tmp_path)
     with np.load(paths["triples.npz"]) as archive:
-        altered = {field: archive[parent] for field, parent in subsets.POOL_FROM_SOURCE.items()}
+        altered = {field: archive[f"{field}_center"] for field in ("geometry", "pressure", "lift", "drag", "amplitude")}
     np.savez_compressed(paths["pool.npz"], **altered)
     with pytest.raises(ValueError, match="Independent FNO pool lacks fields"):
         subsets._check_independent_pool(paths["pool.npz"])
@@ -256,7 +230,7 @@ def test_subsets_cannot_be_written_outside_generated_data_tree(
     monkeypatch.setattr(subsets, "SUBSETS_ROOT", data_root / "subsets")
     with pytest.raises(ValueError, match="Output directory must be"):
         subsets.prepare(
-            source_triples=paths["triples.npz"], center_pool=paths["pool.npz"],
+            source_triples=paths["triples.npz"], fno_pool=paths["pool.npz"],
             validation_npz=paths["validation.npz"], test_npz=paths["test.npz"],
             config=paths["config.json"], output_root=tmp_path / "data/NACA" / outside_name,
             scales=(1,), triples_per_scale=2,
@@ -272,7 +246,7 @@ def test_data_root_is_not_an_output_target(
     monkeypatch.setattr(subsets, "SUBSETS_ROOT", data_root / "subsets")
     with pytest.raises(ValueError, match="Output directory must be"):
         subsets.prepare(
-            source_triples=paths["triples.npz"], center_pool=paths["pool.npz"],
+            source_triples=paths["triples.npz"], fno_pool=paths["pool.npz"],
             validation_npz=paths["validation.npz"], test_npz=paths["test.npz"],
             config=paths["config.json"], output_root=data_root,
             scales=(1,), triples_per_scale=2,
@@ -299,9 +273,7 @@ def test_fresh_cohort_subsets_stay_beside_their_own_inputs(
     assert not (data_root / "subsets").exists()
 
 
-@pytest.mark.parametrize("pool_option", ["--fno-pool", "--center-pool"])
 def test_subsets_cli_defaults_to_data_directory(
-    pool_option: str,
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
@@ -317,7 +289,7 @@ def test_subsets_cli_defaults_to_data_directory(
     monkeypatch.setattr(subsets, "prepare", fake_prepare)
     subsets.subsets_main([
         "--source-triples", str(tmp_path / "train.npz"),
-        pool_option, str(tmp_path / "fno_train.npz"),
+        "--fno-pool", str(tmp_path / "fno_train.npz"),
         "--validation-npz", str(tmp_path / "validation.npz"),
         "--test-npz", str(tmp_path / "test.npz"),
         "--config", str(tmp_path / "config.input.json"),

@@ -96,7 +96,7 @@ def test_v2_problem_scale_three_level_truth_and_full_square_observations():
     np.testing.assert_allclose(np.unique(points[:, 0]), np.linspace(0.1, 0.9, 10))
     np.testing.assert_allclose(np.unique(points[:, 1]), np.linspace(0.1, 0.9, 10))
     assert config["model_plan"]["output_metric"] == "L2_with_P1_mass"
-    assert config["training_plan"]["common_normalization"] == "L2_energy_of_shared_N_training_centers_at_each_scale"
+    assert config["training_plan"]["common_normalization"] == "relative_P1_FE_L2_per_sample"
 
 
 def test_output_l2_metric_integrates_values_without_the_gradient_energy():

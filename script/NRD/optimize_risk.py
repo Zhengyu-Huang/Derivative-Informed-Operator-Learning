@@ -4,7 +4,7 @@ All optimization implementation lives here. ``reference`` uses eight fixed
 starts for the true-PDE MAP baseline. ``search`` optimizes five-member physical
 surrogate means without PDE solves, and ``verify`` checks only globally frozen
 selected candidates. All current searches use the Gaussian likelihood plus
-whitened prior. Historical risk-penalized artifacts remain readable only.
+whitened prior.
 """
 from __future__ import annotations
 
@@ -31,13 +31,13 @@ if __package__ in (None, ""):
     __package__ = "script.NRD"
 
 from .data_utility import (
-    DEFAULT_CONFIG, SUPPORTED_SCALES, GaussianFEMPrior, _exclusive_lock, atomic_write_json,
+    SUPPORTED_SCALES, GaussianFEMPrior, _exclusive_lock, atomic_write_json,
     atomic_write_npz, authenticate_dataset, canonical_hash, file_sha256,
     inclusion_truth, l2_norm_squared, load_config, load_npz, make_solver,
     normalize_scale, normalize_scales, observation_matrix, scale_label,
     scaled_triple_count, sensor_coordinates, standard_normal, validate_config,
 )
-from .generate_data import run_generation
+from .generate_data import generate_inverse_observations
 
 
 # Newton-CG implementation
@@ -442,45 +442,6 @@ class MAPObjective:
         return hessp
 
 
-def solve_map(objective, *, master_seed, starts=1, maxiter=300, gtol=1e-6):
-    for name, value in (("starts", starts), ("maxiter", maxiter)):
-        if isinstance(value, bool) or not isinstance(value, (int, np.integer)) or value < 1:
-            raise ValueError(f"{name} must be a positive integer")
-    if not np.isfinite(gtol) or gtol <= 0:
-        raise ValueError("gtol must be finite and positive")
-    standard_normal(master_seed, 42, 0, 0)  # Validate the seed even for the zero-only start.
-    strict_threshold = max(10 * gtol, 1e-5)
-    candidates, records = [], []
-    for index in range(starts):
-        initial = (np.zeros(objective.prior.dimension) if index == 0 else
-                   standard_normal(master_seed, 42, index, objective.prior.dimension))
-        before = objective.forward_calls
-        result = minimize_newton_cg(objective, initial, maxiter=maxiter, gtol=gtol)
-        value, gradient = objective.value_and_grad(result.x)
-        grad_inf = float(np.linalg.norm(gradient, np.inf))
-        strict = bool(result.success and grad_inf <= strict_threshold)
-        records.append({"start": index, "objective": value, "gradient_inf": grad_inf,
-                        "optimizer_success": bool(result.success), "strictly_converged": strict,
-                        "message": str(result.message), "iterations": int(result.nit),
-                        "forward_calls": objective.forward_calls - before})
-        candidates.append(result.x.copy())
-    converged = [i for i, record in enumerate(records) if record["strictly_converged"]]
-    selection = min(converged or range(starts), key=lambda i: records[i]["objective"])
-    selected = candidates[selection]
-    objective.value_and_grad(selected)
-    return selected, {"selected_start": selection, "converged": bool(converged),
-                      "global_optimum_certified": False, "starts": records,
-                      "total_forward_calls": objective.forward_calls,
-                      "optimization_settings": {
-                          "optimizer": "inexact_Newton_CG", "starts": int(starts),
-                          "master_seed": int(master_seed), "start_stream": 42,
-                          "initialization": "zero_then_keyed_standard_normal",
-                          "maxiter": int(maxiter), "gtol": float(gtol),
-                          **NEWTON_CG_DEFAULTS,
-                          "strict_gradient_inf_threshold": float(strict_threshold),
-                          "failure_policy": "abort_without_selecting_a_candidate"}}
-
-
 def reference_config_path(data_dir, explicit=None):
     """Keep inverse generation tied to this cohort's saved physical settings."""
     if explicit is not None:
@@ -552,39 +513,6 @@ def load_inverse_data(data_dir):
                              "generation_protocol_hash": envelope["protocol_hash"],
                              "generation_protocol_sha256": file_sha256(protocol_path)}
 
-
-def _inverse_main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--data-dir", type=Path, required=True)
-    parser.add_argument("--output-dir", type=Path, required=True)
-    parser.add_argument("--starts", type=int, default=1,
-                        help="One zero start by default; use --starts 8 for the planned comparison")
-    parser.add_argument("--maxiter", type=int, help="Defaults to inverse.maxiter in the frozen config")
-    parser.add_argument("--gtol", type=float, default=1e-6)
-    args = parser.parse_args(argv)
-    if args.output_dir.exists():
-        raise FileExistsError("Use a new output directory to preserve previous inverse results")
-    config, dataset, provenance = load_inverse_data(args.data_dir)
-    solver = make_solver(config)
-    prior = GaussianFEMPrior(solver, config)
-    H = observation_matrix(solver.nodes, dataset["observation_coordinates"])
-    objective = MAPObjective(solver, prior, H, dataset["observations"], dataset["noise_std"].item())
-    maxiter = config["inverse"]["maxiter"] if args.maxiter is None else args.maxiter
-    xi, report = solve_map(objective, master_seed=config["seed"], starts=args.starts,
-                           maxiter=maxiter, gtol=args.gtol)
-    report.update(provenance)
-    report["reference_solver"] = solver.metadata()
-    report["reference_code_sha256"] = {
-        name: file_sha256(Path(__file__).with_name(name))
-        for name in ("optimize_risk.py", "data_utility.py", "fem_solver.py")}
-    report["reference_versions"] = {"python": platform.python_version(),
-                                    "numpy": np.__version__, "scipy": scipy.__version__}
-    report["planned_comparison_starts"] = config["inverse"]["planned_comparison_starts"]
-    report["matches_planned_start_count"] = args.starts == report["planned_comparison_starts"]
-    atomic_write_npz(args.output_dir / "map.npz", xi=xi, log_diffusivity=objective.last_field,
-                     state=objective.last_state)
-    atomic_write_json(args.output_dir / "report.json", report)
-    print(json.dumps(report, indent=2))
 
 # Read-only authentication of completed PDE references
 
@@ -1016,7 +944,7 @@ def run_optimization(config, data_dir=DEFAULT_DATA_DIR, output_dir=None, *,
     # Committed observations are authenticated as originally produced, without
     # regenerating them when only optimizer description metadata has changed.
     generation = ({"new_forward_solves": 0} if (data_dir / "inverse.json").exists() else
-                  run_generation(config, data_dir, stages=["inverse"]))
+                  generate_inverse_observations(config, data_dir))
     frozen_config, data, provenance = load_inverse_data(data_dir)
     if not same_problem_config(frozen_config, config):
         raise ValueError("Inverse observations do not match the resolved experiment")
@@ -1100,10 +1028,8 @@ def run_optimization(config, data_dir=DEFAULT_DATA_DIR, output_dir=None, *,
 
 DEFAULT_DATA = DEFAULT_DATA_DIR
 DEFAULT_OUTPUT = DEFAULT_DATA / "optimization_map_x0.25_x0.5_x1_x2_8starts"
-LEGACY_DEFAULT_OUTPUT = DEFAULT_DATA / "optimization_map_8starts"
 SEEDS = tuple(range(20260920, 20260925))
 SCALES = (0.25, 0.5, 1, 2)
-LEGACY_FULL_SCALES = (1, 2, 4, 8)
 ARMS = ("output", "diol")
 
 
@@ -1133,9 +1059,9 @@ def _group_identity(group):
 
 
 def _default_output(data_dir, scales):
-    """Separate current cohorts while preserving the historical full path."""
+    """Give each selected cohort an explicit result directory."""
     scales = tuple(sorted(normalize_scales(scales)))
-    suffix = "" if scales == LEGACY_FULL_SCALES else "_" + "_".join(f"x{scale_label(scale)}" for scale in scales)
+    suffix = "_" + "_".join(f"x{scale_label(scale)}" for scale in scales)
     return Path(data_dir).resolve() / f"optimization_map{suffix}_8starts"
 
 
@@ -1159,14 +1085,10 @@ def _check_frozen_cohort(protocol, frozen):
              "Not all planned ensemble groups were frozen")
     _require(frozen.get("formal_experiment") is protocol.get("formal_experiment"), "Frozen experiment status differs")
     selected = protocol.get("selected_cohort")
-    if selected is not None:
-        canonical, expected = _cohort(selected["scales"], selected["arms"], formal=protocol["formal_experiment"])
-        _require(selected == canonical and groups == expected and frozen.get("selected_cohort") == selected,
-                 "Frozen groups differ from the selected cohort")
-    elif protocol.get("formal_experiment"):
-        # Legacy formal runs froze all four scales. Keep their original hashes.
-        _require(set(groups) == {f"x{scale}/{arm}" for scale in LEGACY_FULL_SCALES for arm in ARMS},
-                 "Legacy formal freeze must contain all eight ensemble groups")
+    _require(isinstance(selected, dict), "Frozen search requires an explicit selected cohort")
+    canonical, expected = _cohort(selected["scales"], selected["arms"], formal=protocol["formal_experiment"])
+    _require(selected == canonical and groups == expected and frozen.get("selected_cohort") == selected,
+             "Frozen groups differ from the selected cohort")
     _require(set(protocol["members"]) == set(groups), "Checkpoint inventory differs from the frozen cohort")
     for group, members in protocol["members"].items():
         scale, arm = _group_identity(group)
@@ -1199,12 +1121,12 @@ def _relative_path(root, filename):
 
 def _risk_multiplier(value):
     _require(not isinstance(value, (bool, np.bool_)) and isinstance(value, (int, np.integer))
-             and value in (0, 3), "risk must be 0 or 3")
+             and value == 0, "Only standard MAP (risk=0) is supported")
     return int(value)
 
 
 def _protocol_risk(protocol):
-    """Missing risk in a historical MAP protocol means the unchanged risk=0."""
+    """Authenticate the optional risk=0 metadata without changing saved hashes."""
     risk = _risk_multiplier(protocol.get("risk", 0))
     declared = protocol.get("optimization_settings", {}).get("risk", 0)
     _require(_risk_multiplier(declared) == risk, "Frozen risk settings are inconsistent")
@@ -1213,22 +1135,7 @@ def _protocol_risk(protocol):
 
 def _require_standard_map(protocol):
     _require(_protocol_risk(protocol) == 0,
-             "Historical risk-3 results are read-only; standard MAP cannot resume or verify them")
-
-
-def _member_misfit_spread(misfits):
-    """Authenticate historical risk-penalty statistics; not an active objective."""
-    values = np.asarray(misfits, dtype=np.float64)
-    _require(values.shape == (5,) and np.isfinite(values).all() and np.all(values >= 0),
-             "Risk requires five finite nonnegative member misfits")
-    # Translation before averaging keeps identical floating-point values
-    # exactly equal to zero, including non-binary-representable common values.
-    shifted = values - values[0]
-    centered = shifted - shifted.mean()
-    spread = float(np.linalg.norm(centered) / 2.)
-    _require(np.isfinite(spread), "Nonfinite member-misfit sample standard deviation")
-    coefficients = centered / (4. * spread) if spread > 0 else np.zeros(5)
-    return spread, coefficients
+             "Only standard MAP (risk=0) is supported")
 
 
 class SurrogateMAPObjective:
@@ -1500,9 +1407,7 @@ def _read_start(root, index, protocol_hash, initial, prior, H, data, settings):
     shapes = {"xi": (prior.dimension,), "log_diffusivity": (n, n), "surrogate_state": (n, n),
               "predicted_observations": data["observations"].shape, "observation_residual": data["observations"].shape,
               "gradient_xi": (prior.dimension,), "initial_xi": (prior.dimension,)}
-    risk = _risk_multiplier(settings.get("risk", 0))
-    if risk:
-        shapes["member_predicted_observations"] = (5, len(data["observations"]))
+    _risk_multiplier(settings.get("risk", 0))
     _require(set(arrays) == set(shapes) and all(arrays[key].shape == shape and arrays[key].dtype == np.float64
              and np.isfinite(arrays[key]).all() for key, shape in shapes.items()), "Invalid saved surrogate arrays")
     _require(np.array_equal(arrays["initial_xi"], initial), "Saved start differs from the fixed reference initial point")
@@ -1513,19 +1418,7 @@ def _read_start(root, index, protocol_hash, initial, prior, H, data, settings):
     misfit, penalty = 0.5 * float(residual @ residual) / sigma**2, 0.5 * float(arrays["xi"] @ arrays["xi"])
     _require(np.allclose(prediction, arrays["predicted_observations"], rtol=1e-11, atol=1e-12)
              and np.allclose(residual, arrays["observation_residual"], rtol=1e-11, atol=1e-12), "Saved observation mismatch")
-    risk_penalty = 0.
-    if risk:
-        member_predictions = arrays["member_predicted_observations"]
-        member_misfits = .5 * np.square(member_predictions - data["observations"]).sum(axis=1) / sigma**2
-        spread, _ = _member_misfit_spread(member_misfits)
-        risk_penalty = risk * spread
-        _require(record.get("risk") == risk
-                 and np.allclose(member_predictions.mean(axis=0), prediction, rtol=1e-11, atol=1e-12)
-                 and np.allclose(record.get("member_misfits"), member_misfits, rtol=1e-11, atol=1e-12),
-                 "Saved member misfits differ from the frozen risk inputs")
-        for key, expected in (("member_misfit_std", spread), ("risk_penalty", risk_penalty), ("map_objective", misfit + penalty)):
-            _require(np.isclose(record.get(key), expected, rtol=1e-11, atol=1e-12), f"Saved {key} disagrees with arrays")
-    for key, expected in (("objective", misfit + penalty + risk_penalty), ("misfit", misfit), ("prior", penalty),
+    for key, expected in (("objective", misfit + penalty), ("misfit", misfit), ("prior", penalty),
                           ("gradient_inf", np.linalg.norm(arrays["gradient_xi"], np.inf))):
         _require(np.isclose(record[key], expected, rtol=1e-11, atol=1e-12), f"Saved {key} disagrees with arrays")
     _require(isinstance(record.get("optimizer_success"), bool), "Invalid optimizer success flag")
@@ -1674,8 +1567,7 @@ def search(data_dir=DEFAULT_DATA, output_dir=None, *, training_dir=None, referen
     if max_new_starts is not None:
         _require(isinstance(max_new_starts, int) and not isinstance(max_new_starts, bool) and max_new_starts >= 0,
                  "max_new_starts must be nonnegative integer")
-    _require(not smoke or (output_dir is not None and root not in
-             {DEFAULT_OUTPUT.resolve(), LEGACY_DEFAULT_OUTPUT.resolve()}),
+    _require(not smoke or (output_dir is not None and root != DEFAULT_OUTPUT.resolve()),
              "Smoke searches require a separate explicit output directory")
     config, data, solver, prior, initial, H, _, identity = _reference(data_dir, reference_dir)
     members, fingerprint = _training_inventory(training_dir, expected, data_dir, smoke)
@@ -1828,523 +1720,18 @@ def verify(output_dir=None, *, progress=True):
     return report
 
 
-MEMBER_SCALES = (1,)
-DEFAULT_MEMBER_OUTPUT = DEFAULT_DATA / "optimization_map_members_x1_8starts"
-
-
-def _member_output(data_dir, scales):
-    cohort = "_".join(f"x{scale_label(scale)}" for scale in sorted(normalize_scales(scales)))
-    return Path(data_dir).resolve() / f"optimization_map_members_{cohort}_8starts"
-
-
-def _member_settings(maxiter, gtol):
-    settings = _surrogate_settings(maxiter, gtol)
-    settings.update(ensemble_size=1, objective="single_member_MAP_misfit_plus_whitened_prior",
-                    selection="strictly_converged_first_then_lowest_single_member_MAP_objective",
-                    ensemble_derivative_execution="single_member")
-    return settings
-
-
-def _member_ensemble_reference(ensemble_dir, expected_groups, reference, members, fingerprint):
-    """Authenticate the existing mean-prediction MAP comparison, without work."""
-    root = Path(ensemble_dir).resolve()
-    protocol, frozen, digest = read_frozen_candidates(root)
-    validation = read_true_validation(root)
-    _require(_protocol_risk(protocol) == 0, "Memberwise comparison requires the original risk-0 ensemble reference")
-    _require(protocol["reference"] == reference and protocol["dataset_fingerprint"] == fingerprint,
-             "Ensemble comparison uses different observations, initial points, PDE reference, or training data")
-    groups = {}
-    for group in expected_groups:
-        _require(group in frozen["groups"] and protocol["members"].get(group) == members[group],
-                 "Ensemble comparison does not use these five frozen checkpoints")
-        record = validation["groups"][group]
-        _require(record["status"] == "verified", "The ensemble comparison must have a completed true-PDE verification")
-        groups[group] = {key: record[key] for key in
-                         ("true_objective", "true_objective_minus_PDE_MAP", "relative_parameter_l2_to_PDE_MAP")}
-        _require(all(np.isfinite(value) for value in groups[group].values()), "Invalid ensemble comparison metrics")
-    return {"directory": str(root), "protocol_sha256": file_sha256(root / "protocol.json"),
-            "freeze_sha256": file_sha256(root / "all_candidates_frozen.json"), "freeze_hash": digest,
-            "validation_protocol_sha256": file_sha256(root / "true_validation/protocol.json"),
-            "validation_report_sha256": file_sha256(root / "true_validation/report.json"), "groups": groups}
-
-
-def _member_write_once_json(path, value):
+def _write_once_json(path, value):
     if path.exists():
-        _require(_json(path) == value, f"Conflicting committed member artifact: {path}")
+        _require(_json(path) == value, f"Conflicting committed artifact: {path}")
     else:
         atomic_write_json(path, value)
-
-
-def _member_collect_candidates(root, protocol, digest, initial, prior, H, data):
-    """Require all eight terminal starts for every one of the five members."""
-    groups = {}
-    for group in protocol["expected_groups"]:
-        selected_members = []
-        for training in protocol["members"][group]:
-            seed = training["seed"]
-            prefix = f"{group}/seed{seed}"
-            directory = root / prefix
-            path = directory / "report.json"
-            records = [_read_start(directory, index, digest, initial["xi"][index], prior, H, data,
-                                   protocol["optimization_settings"]) for index in range(8)]
-            if not path.exists() or any(record is None for record in records):
-                return None
-            report = _json(path)
-            _require(report.get("protocol_hash") == digest and report.get("group") == prefix
-                     and report.get("completed_starts") == 8 and report.get("starts") == records,
-                     "Member report differs from its eight terminal starts")
-            finite = [record for record in records if record["status"] != "failed"]
-            strict = [record for record in finite if record["strictly_converged"]]
-            selected = min(strict or finite, key=lambda record: record["objective"]) if finite else None
-            _require(report.get("selected_start") == (selected["id"] if selected else None)
-                     and report.get("selected_objective") == (selected["objective"] if selected else None)
-                     and report.get("converged") == bool(strict), "Member selection differs from its frozen surrogate-only rule")
-            files = {f"{prefix}/report.json": file_sha256(path)}
-            for record in records:
-                relative = f"{prefix}/starts/start_{record['id']:02d}.json"
-                files[relative] = file_sha256(root / relative)
-                if record["status"] != "failed":
-                    files[f"{prefix}/{record['file']}"] = record["sha256"]
-            map_file = None
-            if selected:
-                _require(report.get("map_file") == "map.npz", "Invalid member MAP path")
-                saved = load_npz(_authenticate(directory / "map.npz", report.get("map_sha256")))
-                endpoint = load_npz(directory / selected["file"])
-                expected = {key: value for key, value in endpoint.items() if key != "initial_xi"}
-                expected["selected_start"] = np.asarray(selected["id"], dtype=np.int64)
-                _equal_arrays(saved, expected, "the selected single-member endpoint")
-                map_file = f"{prefix}/map.npz"
-                files[map_file] = report["map_sha256"]
-            else:
-                _require(report.get("map_file") is None, "A failed member cannot supply a MAP")
-            selected_members.append({"seed": seed, "selected_start": report["selected_start"],
-                                     "selected_objective": report["selected_objective"], "converged": bool(strict),
-                                     "completed_starts": 8, "failed_starts": 8 - len(finite),
-                                     "map_file": map_file, "files": files})
-        groups[group] = {"members": selected_members}
-    return {"schema_version": 1, "kind": "all_single_member_candidates_frozen", "protocol_hash": digest,
-            "risk": 0, "groups": groups, "pde_evaluations_during_search": 0,
-            "selection_uses_true_PDE": False, "formal_experiment": protocol["formal_experiment"]}
-
-
-def _member_mean_arrays(root, members, prior):
-    _require(len(members) == 5 and [member["seed"] for member in members] == list(SEEDS),
-             "A member mean requires the five fixed seeds in order")
-    if any(member["map_file"] is None for member in members):
-        return None
-    maps = [load_npz(_relative_path(root, member["map_file"])) for member in members]
-    selected_xi = np.stack([value["xi"] for value in maps])
-    selected_fields = np.stack([value["log_diffusivity"] for value in maps])
-    xi, field = selected_xi.mean(axis=0), selected_fields.mean(axis=0)
-    _require(np.allclose(prior.decode(xi), field, rtol=1e-11, atol=1e-12),
-             "Whitening of the mean xi differs from the arithmetic mean log-diffusivity")
-    return {"xi": xi, "log_diffusivity": field, "selected_xi": selected_xi,
-            "selected_log_diffusivity": selected_fields, "seeds": np.asarray(SEEDS, dtype=np.int64),
-            "selected_starts": np.asarray([member["selected_start"] for member in members], dtype=np.int64)}
-
-
-def _member_finish_means(root, protocol, candidates, candidate_hash, prior):
-    """Called only after the global candidate manifest has been committed."""
-    envelope = _json(root / "all_member_candidates_frozen.json")
-    _require(envelope == {"freeze": candidates, "freeze_hash": candidate_hash},
-             "All member candidates must be frozen before forming any mean")
-    groups = {}
-    for group, entry in candidates["groups"].items():
-        members = entry["members"]
-        arrays = _member_mean_arrays(root, members, prior)
-        result = {"members": members, "all_members_converged": all(member["converged"] for member in members),
-                  "status": "complete_five_member_mean" if arrays is not None else "no_complete_five_member_mean",
-                  "mean_map_file": None, "mean_map_sha256": None}
-        if arrays is not None:
-            relative = f"{group}/mean_map.npz"
-            path = root / relative
-            if path.exists():
-                _equal_arrays(load_npz(path), arrays, "the arithmetic mean of the five frozen selected parameters")
-            else:
-                atomic_write_npz(path, **arrays)
-            commit = {"protocol_hash": candidates["protocol_hash"], "candidate_freeze_hash": candidate_hash,
-                      "group": group, "file": relative, "sha256": file_sha256(path), "members": members,
-                      "member_count": 5, "aggregation": "arithmetic_mean_of_selected_log_diffusivity_and_xi",
-                      "all_members_converged": result["all_members_converged"]}
-            commit_relative = f"{group}/mean_map.json"
-            _member_write_once_json(root / commit_relative, commit)
-            result.update(mean_map_file=relative, mean_map_sha256=commit["sha256"],
-                          mean_commit_file=commit_relative, mean_commit_sha256=file_sha256(root / commit_relative))
-        groups[group] = result
-    frozen = {"schema_version": 1, "kind": "all_member_parameter_means_frozen", "risk": 0,
-              "protocol_hash": candidates["protocol_hash"], "candidate_freeze_hash": candidate_hash,
-              "formal_experiment": protocol["formal_experiment"], "groups": groups,
-              "mean_reoptimized": False, "selection_uses_true_PDE": False}
-    _member_write_once_json(root / "all_member_means_frozen.json", {"freeze": frozen, "freeze_hash": canonical_hash(frozen)})
-    return frozen
-
-
-def _member_read_protocol(root):
-    envelope = _json(root / "protocol.json")
-    protocol, digest = envelope["protocol"], envelope["protocol_hash"]
-    _require(digest == canonical_hash(protocol) and protocol.get("kind") == "NRD_memberwise_MAP"
-             and protocol.get("risk") == 0, "Invalid memberwise optimization protocol")
-    cohort, expected = _cohort(protocol["selected_cohort"]["scales"], protocol["selected_cohort"]["arms"],
-                               formal=protocol["formal_experiment"])
-    _require(cohort == protocol["selected_cohort"] and expected == protocol["expected_groups"]
-             and set(protocol["members"]) == set(expected), "Invalid memberwise cohort")
-    for group, members in protocol["members"].items():
-        _require([member["seed"] for member in members] == list(SEEDS), "Memberwise optimization requires all five fixed seeds")
-        for member in members:
-            _authenticate(member["file"], member["sha256"])
-            _authenticate(member["metrics_file"], member["metrics_sha256"])
-    identity = protocol["reference"]
-    context = _reference(Path(identity["data_dir"]), Path(identity["reference_dir"]))
-    _require(context[-1] == identity and context[0] == protocol["config"], "Memberwise PDE inputs changed")
-    baseline = _member_ensemble_reference(protocol["ensemble_reference"]["directory"], expected, identity,
-                                          protocol["members"], protocol["dataset_fingerprint"])
-    _require(baseline == protocol["ensemble_reference"], "Memberwise ensemble comparison changed")
-    return protocol, digest, context
-
-
-def read_frozen_member_candidates(output_dir=DEFAULT_MEMBER_OUTPUT):
-    """Authenticate all 80 terminal starts and both means without model/PDE calls."""
-    root = Path(output_dir).resolve()
-    _require((root / "all_member_candidates_frozen.json").is_file()
-             and (root / "all_member_means_frozen.json").is_file(),
-             "All member candidates and means must be globally frozen before verification")
-    protocol, digest, context = _member_read_protocol(root)
-    _, data, _, prior, initial, H, _, _ = context
-    candidate_envelope = _json(root / "all_member_candidates_frozen.json")
-    candidates, candidate_hash = candidate_envelope["freeze"], candidate_envelope["freeze_hash"]
-    _require(candidate_hash == canonical_hash(candidates)
-             and candidates == _member_collect_candidates(root, protocol, digest, initial, prior, H, data),
-             "Member candidate freeze differs from the terminal records")
-    envelope = _json(root / "all_member_means_frozen.json")
-    frozen, freeze_hash = envelope["freeze"], envelope["freeze_hash"]
-    _require(freeze_hash == canonical_hash(frozen) and frozen.get("protocol_hash") == digest
-             and frozen.get("candidate_freeze_hash") == candidate_hash and frozen.get("risk") == 0
-             and frozen.get("mean_reoptimized") is False and frozen.get("selection_uses_true_PDE") is False
-             and set(frozen["groups"]) == set(candidates["groups"]), "Invalid member parameter-mean freeze")
-    for group, entry in frozen["groups"].items():
-        members = candidates["groups"][group]["members"]
-        _require(entry["members"] == members and entry["all_members_converged"] == all(member["converged"] for member in members),
-                 "Mean member identity or convergence differs from selected endpoints")
-        expected = _member_mean_arrays(root, members, prior)
-        if expected is None:
-            _require(entry["status"] == "no_complete_five_member_mean" and entry["mean_map_file"] is None
-                     and entry["mean_map_sha256"] is None, "A missing member cannot produce a five-member mean")
-            continue
-        _require(entry["status"] == "complete_five_member_mean" and entry["mean_map_file"] == f"{group}/mean_map.npz"
-                 and entry["mean_commit_file"] == f"{group}/mean_map.json", "Invalid member mean path")
-        path = _authenticate(_relative_path(root, entry["mean_map_file"]), entry["mean_map_sha256"])
-        _equal_arrays(load_npz(path), expected, "the arithmetic mean of five selected parameter fields")
-        commit = _json(_authenticate(_relative_path(root, entry["mean_commit_file"]), entry["mean_commit_sha256"]))
-        _require(commit["protocol_hash"] == digest and commit["candidate_freeze_hash"] == candidate_hash
-                 and commit["file"] == entry["mean_map_file"] and commit["sha256"] == entry["mean_map_sha256"]
-                 and commit["members"] == members and commit["member_count"] == 5,
-                 "Mean commit differs from globally frozen member selections")
-    return protocol, frozen, freeze_hash
-
-
-def search_members(data_dir=DEFAULT_DATA, output_dir=None, *, training_dir=None, reference_dir=None,
-                   ensemble_dir=None, scales=MEMBER_SCALES, arms=ARMS, device="cpu", maxiter=300,
-                   gtol=1e-6, max_new_starts=None, allow_incomplete_training=False, progress=True):
-    """Independently optimize each network, then average five selected fields."""
-    smoke = bool(allow_incomplete_training)
-    cohort, groups = _cohort(scales, arms, formal=not smoke)
-    data_dir = Path(data_dir).resolve()
-    root = Path(output_dir).resolve() if output_dir is not None else _member_output(data_dir, cohort["scales"])
-    training_dir = Path(training_dir).resolve() if training_dir else data_dir / "training"
-    reference_dir = Path(reference_dir).resolve() if reference_dir else data_dir / OUTPUT_NAME
-    ensemble_dir = Path(ensemble_dir).resolve() if ensemble_dir else _default_output(data_dir, cohort["scales"])
-    _require(root not in {data_dir, reference_dir, ensemble_dir, training_dir}
-             and root not in data_dir.parents, "Memberwise output must be separate from all inputs")
-    _require(not smoke or (output_dir is not None and root != DEFAULT_MEMBER_OUTPUT.resolve()),
-             "Smoke member searches require a separate explicit output directory")
-    if max_new_starts is not None:
-        _require(isinstance(max_new_starts, int) and not isinstance(max_new_starts, bool) and max_new_starts >= 0,
-                 "max_new_starts must be a nonnegative integer")
-    settings = _member_settings(maxiter, gtol)
-    config, data, solver, prior, initial, H, _, identity = _reference(data_dir, reference_dir)
-    members, fingerprint = _training_inventory(training_dir, groups, data_dir, smoke)
-    baseline = _member_ensemble_reference(ensemble_dir, groups, identity, members, fingerprint)
-    protocol = {"schema_version": 1, "kind": "NRD_memberwise_MAP", "risk": 0, "config": config,
-                "formal_experiment": not smoke, "selected_cohort": cohort, "expected_groups": groups,
-                "members": members, "dataset_fingerprint": fingerprint, "reference": identity,
-                "ensemble_reference": baseline, "optimization_settings": settings,
-                "aggregation": "after_all_requested_member_starts_freeze_average_five_selected_log_diffusivity_fields_and_xi",
-                "device": str(torch.device(device)), "source_sha256": _source_hashes(),
-                "versions": {"python": platform.python_version(), "numpy": np.__version__, "torch": torch.__version__}}
-    digest = canonical_hash(protocol)
-    if (root / "all_member_means_frozen.json").exists():
-        saved, frozen, _ = read_frozen_member_candidates(root)
-        for key in ("kind", "risk", "config", "formal_experiment", "selected_cohort", "expected_groups", "members",
-                    "dataset_fingerprint", "reference", "ensemble_reference", "optimization_settings", "aggregation"):
-            _require(saved.get(key) == protocol[key], f"Completed member search {key} differs from this request")
-        return {"status": "frozen", "output_dir": str(root), "new_starts": 0,
-                "completed_starts": 40 * len(groups), "total_starts": 40 * len(groups), "pde_forward_solves": 0}
-    if root.exists() and not (root / "protocol.json").exists():
-        _require(not any(root.iterdir()), "Nonempty memberwise output has no protocol")
-    new_starts = 0
-    with _exclusive_lock(root):
-        _member_write_once_json(root / "protocol.json", {"protocol": protocol, "protocol_hash": digest})
-        all_records = {}
-        for group in groups:
-            for member in members[group]:
-                prefix = f"{group}/seed{member['seed']}"
-                all_records[prefix] = [_read_start(root / prefix, index, digest, initial["xi"][index], prior, H, data, settings)
-                                       for index in range(8)]
-        def status(state, **current):
-            complete = sum(record is not None for records in all_records.values() for record in records)
-            atomic_write_json(root / "status.json", {"status": state, "protocol_hash": digest,
-                              "completed_starts": complete, "total_starts": 40 * len(groups), "new_starts": new_starts,
-                              "members_total": 5 * len(groups), "current": current,
-                              "pde_forward_solves_during_search": 0})
-            return complete
-        status("searching")
-        for group in groups:
-            for member in members[group]:
-                prefix = f"{group}/seed{member['seed']}"
-                records = all_records[prefix]
-                committed = [record for record in records if record is not None]
-                report_path = root / prefix / "report.json"
-                saved_report = _json(report_path) if report_path.exists() else None
-                if saved_report is not None:
-                    _require(saved_report.get("protocol_hash") == digest and saved_report.get("group") == prefix,
-                             "Member progress report belongs to a different protocol")
-                    _require(all(isinstance(record.get("id"), int) and 0 <= record["id"] < 8
-                                 and records[record["id"]] == record for record in saved_report.get("starts", [])),
-                             "Member progress report conflicts with committed starts")
-                    if saved_report.get("status") == "complete":
-                        _require(len(committed) == 8 and saved_report.get("starts") == committed,
-                                 "Completed member report has missing or changed starts")
-                if committed and (saved_report is None or saved_report.get("starts") != committed):
-                    _require(not (root / "all_member_candidates_frozen.json").exists(),
-                             "A frozen member report cannot be reconstructed")
-                    _group_report(root / prefix, committed, digest, prefix, settings)
-                pending = [index for index, record in enumerate(records) if record is None]
-                if max_new_starts is not None:
-                    pending = pending[:max(0, max_new_starts - new_starts)]
-                if not pending:
-                    continue
-                models = _load_models([member], device)
-                _require(len(models) == 1, "Memberwise MAP must use exactly one physical network")
-                try:
-                    for index in pending:
-                        status("searching", group=group, seed=member["seed"], start=index)
-                        objective = SurrogateMAPObjective(models, prior, H, data["observations"], float(data["noise_std"]), device)
-                        records[index] = _save_start(root / prefix, index, objective, initial["xi"][index], settings, digest)
-                        new_starts += 1
-                        _group_report(root / prefix, [record for record in records if record is not None], digest, prefix, settings)
-                        completed = status("searching", group=group, seed=member["seed"], start=index)
-                        if progress:
-                            print(f"Member MAP {completed}/{40*len(groups)}: {prefix} start {index}, "
-                                  f"{records[index]['status']}, J={records[index].get('objective')}", flush=True)
-                        del objective
-                finally:
-                    del models
-                    gc.collect()
-                    if torch.device(device).type == "cuda" and torch.cuda.is_available():
-                        torch.cuda.empty_cache()
-        _require(solver.counters["forward_solves"] == 0, "Member search unexpectedly used the PDE solver")
-        candidates = _member_collect_candidates(root, protocol, digest, initial, prior, H, data)
-        frozen = None
-        if candidates is not None:
-            candidate_hash = canonical_hash(candidates)
-            _member_write_once_json(root / "all_member_candidates_frozen.json", {"freeze": candidates, "freeze_hash": candidate_hash})
-            frozen = _member_finish_means(root, protocol, candidates, candidate_hash, prior)
-        complete = status("frozen" if frozen is not None else "partial")
-    return {"status": "frozen" if frozen is not None else "partial", "output_dir": str(root),
-            "new_starts": new_starts, "completed_starts": complete, "total_starts": 40 * len(groups),
-            "pde_forward_solves": 0}
-
-
-def _member_parameter_errors(root, selected, pde_map, solver):
-    members = []
-    for member in selected["members"]:
-        entry = {key: member[key] for key in ("seed", "selected_start", "selected_objective", "converged", "map_file")}
-        entry["relative_parameter_l2_to_PDE_MAP"] = (None if member["map_file"] is None else
-            _relative_error(load_npz(root / member["map_file"])["log_diffusivity"], pde_map["log_diffusivity"], solver))
-        members.append(entry)
-    return members
-
-
-def _member_error_statistics(members):
-    _require(len(members) == 5 and [member["seed"] for member in members] == list(SEEDS),
-             "Member error statistics require the five fixed seeds")
-    errors = [member["relative_parameter_l2_to_PDE_MAP"] for member in members]
-    _require(all(value is None or (isinstance(value, (float, int)) and np.isfinite(value) and value >= 0)
-                 for value in errors), "Invalid per-member relative parameter error")
-    available = sum(value is not None for value in errors)
-    complete = available == 5
-    mean = variance = std = None
-    if complete:
-        values = np.asarray(errors, dtype=np.float64)
-        shifted = values - values[0]
-        mean = float(values[0] + shifted.mean())
-        centered = shifted - shifted.mean()
-        variance = float(centered @ centered / 4.)
-        std = float(np.sqrt(variance))
-    return {"member_relative_l2_errors": errors, "member_relative_l2_error_mean": mean,
-            "member_relative_l2_error_variance": variance, "member_relative_l2_error_std": std,
-            "member_error_statistics": {"count": 5, "ddof": 1, "units": "relative_fraction",
-                                        "complete": complete, "available_members": available}}
-
-
-def read_member_true_validation(output_dir=DEFAULT_MEMBER_OUTPUT):
-    """Read only authenticated PDE evaluations at immutable parameter means."""
-    root = Path(output_dir).resolve()
-    protocol, frozen, freeze_hash = read_frozen_member_candidates(root)
-    directory = root / "true_validation"
-    envelope, report = _json(directory / "protocol.json"), _json(directory / "report.json")
-    validation, digest = envelope["protocol"], envelope["protocol_hash"]
-    _require(digest == canonical_hash(validation) == report.get("protocol_hash")
-             and validation.get("freeze_hash") == freeze_hash == report.get("freeze_hash")
-             and validation.get("reference") == protocol["reference"]
-             and validation.get("ensemble_reference") == protocol["ensemble_reference"], "Invalid member-mean PDE verification binding")
-    _require(report.get("status") == "complete" and report.get("selection_changed") is False
-             and report.get("mean_reoptimized") is False and set(report["groups"]) == set(frozen["groups"]),
-             "Incomplete member-mean verification")
-    reference = protocol["reference"]
-    _, data, solver, prior, _, H, pde_map, identity = _reference(Path(reference["data_dir"]), Path(reference["reference_dir"]))
-    _require(identity == reference, "Member verification PDE reference changed")
-    reference_residual = H @ pde_map["state"].ravel() - data["observations"]
-    reference_value = .5 * float(reference_residual @ reference_residual) / float(data["noise_std"])**2 + .5 * float(pde_map["xi"] @ pde_map["xi"])
-    _number_matches(report.get("reference_true_objective"), reference_value, "PDE reference objective")
-    for group, record in report["groups"].items():
-        selected = frozen["groups"][group]
-        _require(_json(directory / group / "metrics.json") == record and record.get("protocol_hash") == digest
-                 and record.get("group") == group and record.get("mean_map_sha256") == selected["mean_map_sha256"]
-                 and record.get("selection_changed") is False
-                 and record.get("ensemble_reference") == protocol["ensemble_reference"]["groups"][group],
-                 "Member verification differs from its frozen mean or comparison")
-        _require(record.get("status") in {"verified", "PDE_verification_failed", "no_complete_five_member_mean"},
-                 "Unknown member verification status")
-        members = _member_parameter_errors(root, selected, pde_map, solver)
-        moments = _member_error_statistics(members)
-        _require(record.get("members") == members and all(record.get(key) == value for key, value in moments.items()),
-                 "Member error statistics differ from the five selected parameter fields")
-        _require((selected["mean_map_file"] is None) == (record["status"] == "no_complete_five_member_mean"),
-                 "Missing member mean and verification status disagree")
-        if record["status"] == "verified":
-            checked = load_npz(_authenticate(directory / group / "pde_check.npz", record["sha256"]))
-            mean = load_npz(root / selected["mean_map_file"])
-            _require(np.array_equal(checked["xi"], mean["xi"])
-                     and np.allclose(checked["log_diffusivity"], mean["log_diffusivity"], rtol=1e-11, atol=1e-12),
-                     "PDE verification evaluated a different parameter mean")
-            shapes = {"xi": (prior.dimension,), "log_diffusivity": prior.shape, "state": prior.shape,
-                      "predicted_observations": data["observations"].shape, "observation_residual": data["observations"].shape,
-                      "gradient_xi": (prior.dimension,)}
-            _require(set(checked) == set(shapes) and all(checked[key].shape == shape
-                     and checked[key].dtype == np.float64 and np.isfinite(checked[key]).all()
-                     for key, shape in shapes.items()), "Invalid mean-field PDE verification arrays")
-            prediction = H @ checked["state"].ravel()
-            residual = prediction - data["observations"]
-            value = .5 * float(residual @ residual) / float(data["noise_std"])**2 + .5 * float(mean["xi"] @ mean["xi"])
-            _require(np.allclose(checked["predicted_observations"], prediction, rtol=1e-11, atol=1e-12)
-                     and np.allclose(checked["observation_residual"], residual, rtol=1e-11, atol=1e-12),
-                     "Mean-field verification observations differ from its state")
-            for key, expected in (("true_objective", value), ("true_objective_minus_PDE_MAP", value - reference_value),
-                                  ("relative_parameter_l2_to_PDE_MAP", _relative_error(mean["log_diffusivity"], pde_map["log_diffusivity"], solver))):
-                _number_matches(record.get(key), expected, f"member-mean {key}")
-    _require(report.get("verified_groups") == sum(record["status"] == "verified" for record in report["groups"].values())
-             and report.get("total_forward_solves") == sum(record["forward_solves"] for record in report["groups"].values()),
-             "Member verification summary differs from its committed groups")
-    return report
-
-
-def verify_members(output_dir=DEFAULT_MEMBER_OUTPUT, *, progress=True):
-    """Evaluate each complete five-member parameter mean exactly once with PDE."""
-    root = Path(output_dir).resolve()
-    protocol, frozen, freeze_hash = read_frozen_member_candidates(root)
-    directory = root / "true_validation"
-    if (directory / "report.json").exists():
-        return read_member_true_validation(root)
-    reference = protocol["reference"]
-    config, data, solver, prior, _, H, pde_map, identity = _reference(Path(reference["data_dir"]), Path(reference["reference_dir"]))
-    _require(identity == reference, "PDE reference changed after all member means were frozen")
-    validation = {"kind": "PDE_at_frozen_member_parameter_means", "freeze_hash": freeze_hash,
-                  "reference": reference, "ensemble_reference": protocol["ensemble_reference"],
-                  "selection_is_immutable": True, "mean_reoptimized": False, "source_sha256": _source_hashes()}
-    digest = canonical_hash(validation)
-    reference_residual = H @ pde_map["state"].ravel() - data["observations"]
-    reference_value = .5 * float(reference_residual @ reference_residual) / float(data["noise_std"])**2 + .5 * float(pde_map["xi"] @ pde_map["xi"])
-    records = {}
-    with _exclusive_lock(root):
-        _member_write_once_json(directory / "protocol.json", {"protocol": validation, "protocol_hash": digest})
-        for group, selected in frozen["groups"].items():
-            target = directory / group
-            commit_path = target / "metrics.json"
-            if commit_path.exists():
-                record = _json(commit_path)
-                _require(record.get("protocol_hash") == digest and record.get("group") == group
-                         and record.get("mean_map_sha256") == selected["mean_map_sha256"], "Conflicting member PDE verification")
-                if record.get("file"):
-                    _authenticate(target / record["file"], record["sha256"])
-                records[group] = record
-                continue
-            members = _member_parameter_errors(root, selected, pde_map, solver)
-            record = {"protocol_hash": digest, "group": group, "mean_map_sha256": selected["mean_map_sha256"],
-                      "selection_changed": False, "mean_reoptimized": False, "members": members,
-                      "all_members_converged": selected["all_members_converged"],
-                      "ensemble_reference": protocol["ensemble_reference"]["groups"][group]}
-            record.update(_member_error_statistics(members))
-            if selected["mean_map_file"] is None:
-                record.update(status="no_complete_five_member_mean", forward_solves=0)
-            else:
-                mean = load_npz(root / selected["mean_map_file"])
-                _require(np.allclose(prior.decode(mean["xi"]), mean["log_diffusivity"], rtol=1e-11, atol=1e-12),
-                         "Mean field differs from the mean whitened coordinates")
-                record["relative_parameter_l2_to_PDE_MAP"] = _relative_error(
-                    mean["log_diffusivity"], pde_map["log_diffusivity"], solver)
-                objective = MAPObjective(solver, prior, H, data["observations"], float(data["noise_std"]))
-                before = solver.counters.copy()
-                try:
-                    value, gradient = objective.value_and_grad(mean["xi"])
-                    prediction = H @ objective.last_state.ravel()
-                    record.update(status="verified", true_objective=value, true_objective_minus_PDE_MAP=value - reference_value,
-                                  relative_parameter_l2_to_PDE_MAP=_relative_error(mean["log_diffusivity"], pde_map["log_diffusivity"], solver),
-                                  true_gradient_inf=float(np.linalg.norm(gradient, np.inf)), pde_quality=objective.last_quality)
-                    atomic_write_npz(target / "pde_check.npz", xi=mean["xi"], log_diffusivity=objective.last_field,
-                                     state=objective.last_state, predicted_observations=prediction,
-                                     observation_residual=prediction - data["observations"], gradient_xi=gradient)
-                    record.update(file="pde_check.npz", sha256=file_sha256(target / "pde_check.npz"))
-                except (RuntimeError, ValueError, FloatingPointError) as error:
-                    record.update(status="PDE_verification_failed", error=type(error).__name__, message=str(error))
-                record["forward_solves"] = objective.forward_calls
-                record["solver_counters"] = {key: value - before[key] for key, value in solver.counters.items()}
-            atomic_write_json(commit_path, record)
-            records[group] = record
-            atomic_write_json(root / "status.json", {"status": "verifying_means", "verified_groups": len(records),
-                              "groups_total": len(frozen["groups"]), "completed_starts": 40 * len(frozen["groups"]),
-                              "total_starts": 40 * len(frozen["groups"]), "current": {"group": group}})
-            if progress:
-                print(f"Member mean PDE {len(records)}/{len(frozen['groups'])}: {group}, {record['status']}", flush=True)
-        report = {"kind": "memberwise_MAP_parameter_mean_PDE_verification", "status": "complete",
-                  "protocol_hash": digest, "freeze_hash": freeze_hash, "groups": records,
-                  "selection_changed": False, "mean_reoptimized": False, "reference_true_objective": reference_value,
-                  "primary_comparison": "mean_and_sample_variance_ddof1_of_five_selected_member_parameter_relative_FE_L2_errors_to_PDE_MAP",
-                  "mean_field_metrics": "auxiliary_evaluation_of_the_arithmetic_parameter_mean_not_the_mean_member_error",
-                  "verified_groups": sum(record["status"] == "verified" for record in records.values()),
-                  "total_forward_solves": sum(record["forward_solves"] for record in records.values()),
-                  "cost_note": "Only committed PDE(mean parameter) evaluations; no member PDE solves or mean reoptimization. Interrupted uncommitted work may repeat."}
-        atomic_write_json(directory / "report.json", report)
-        atomic_write_json(root / "status.json", {"status": "complete", "completed_starts": 40 * len(frozen["groups"]),
-                          "total_starts": 40 * len(frozen["groups"]), "verified_groups": report["verified_groups"],
-                          "groups_total": len(frozen["groups"]), "total_forward_solves": report["total_forward_solves"]})
-    return report
-
-
-def run_members(data_dir=DEFAULT_DATA, output_dir=None, **kwargs):
-    """Search, globally freeze all member selections/means, then verify means."""
-    result = search_members(data_dir, output_dir, **kwargs)
-    if result["status"] != "frozen":
-        return {"status": "partial", "search": result, "verification": None}
-    validation = verify_members(result["output_dir"], progress=kwargs.get("progress", True))
-    return {"status": "complete", "search": result, "verification": validation}
 
 
 DEFAULT_MEMBER_PREDICTIONS = DEFAULT_DATA / "member_predictions_at_ensemble_map_x0.25_x0.5_x1_x2"
 
 
 def _member_prediction_inputs(result_dirs):
-    """Authenticate old selections and their saved PDE states; never solve a PDE."""
+    """Authenticate frozen selections and their saved PDE states; never solve a PDE."""
     roots = sorted({str(Path(path).resolve()) for path in result_dirs})
     _require(bool(roots) and len(roots) == len(result_dirs), "Provide distinct completed ensemble result directories")
     groups, contexts, references = {}, {}, {}
@@ -2555,7 +1942,7 @@ def export_member_predictions(result_dirs, output_dir, *, device="cpu", progress
     if root.exists() and not (root / "protocol.json").exists():
         _require(not any(root.iterdir()), "Nonempty prediction output has no protocol")
     with _exclusive_lock(root):
-        _member_write_once_json(root / "protocol.json", {"protocol": protocol, "protocol_hash": digest})
+        _write_once_json(root / "protocol.json", {"protocol": protocol, "protocol_hash": digest})
         groups = {}
         for group, context in contexts.items():
             directory = root / group
@@ -2618,7 +2005,7 @@ def build_parser():
     search_parser.add_argument("--training-root", "--training-dir", dest="training_dir", type=Path)
     search_parser.add_argument("--reference-dir", type=Path)
     search_parser.add_argument("--scales", type=lambda value: normalize_scale(float(value)), nargs="+", default=list(SCALES),
-                               help="Default cohort: 0.25 0.5 1 2; explicit historical 4/8 scales remain supported")
+                               help="Default cohort: 0.25 0.5 1 2")
     search_parser.add_argument("--arms", choices=ARMS, nargs="+", default=list(ARMS),
                                help="Formal searches require both output and diol")
     search_parser.add_argument("--device", default="cpu")
@@ -2633,27 +2020,6 @@ def build_parser():
     for command in (reference, search_parser, verify_parser):
         command.add_argument("--dry-run", action="store_true", help="Show the plan without loading models or solving a PDE")
         command.add_argument("--quiet", action="store_true", help="Omit progress messages")
-    for name in ("search-members", "verify-members", "run-members"):
-        command = commands.add_parser(name, help={
-            "search-members": "Independently optimize five networks, then freeze their parameter means",
-            "verify-members": "Verify only frozen five-member parameter means with the true PDE",
-            "run-members": "Member searches, global freeze, then mean-field PDE verification"}[name])
-        command.add_argument("--output-root", "--output-dir", dest="output_dir", type=Path,
-                             default=DEFAULT_MEMBER_OUTPUT if name == "verify-members" else None)
-        command.add_argument("--dry-run", action="store_true")
-        command.add_argument("--quiet", action="store_true")
-        if name != "verify-members":
-            command.add_argument("--data-dir", "--data-root", dest="data_dir", type=Path, default=DEFAULT_DATA)
-            command.add_argument("--training-root", "--training-dir", dest="training_dir", type=Path)
-            command.add_argument("--reference-dir", type=Path)
-            command.add_argument("--ensemble-dir", type=Path, help="Completed original risk-0 ensemble MAP comparison")
-            command.add_argument("--scales", type=lambda value: normalize_scale(float(value)), nargs="+", default=list(MEMBER_SCALES))
-            command.add_argument("--arms", choices=ARMS, nargs="+", default=list(ARMS))
-            command.add_argument("--device", default="cpu")
-            command.add_argument("--maxiter", type=int, default=300)
-            command.add_argument("--gtol", type=float, default=1e-6)
-            command.add_argument("--max-new-starts", type=int)
-            command.add_argument("--allow-incomplete-training", action="store_true", help="Smoke fixtures only, in a separate directory")
     return parser
 
 
@@ -2671,31 +2037,6 @@ def main(argv=None):
                       "output_dir": str(args["output_dir"].resolve())}
         else:
             result = export_member_predictions(**args)
-    elif command in ("search-members", "verify-members", "run-members"):
-        if dry_run:
-            if command == "verify-members":
-                protocol, frozen, digest = read_frozen_member_candidates(args["output_dir"])
-                result = {"command": command, "planning_only": True, "global_freeze_valid": True,
-                          "freeze_hash": digest, "groups": list(frozen["groups"]),
-                          "planned_mean_field_PDE_calls": sum(entry["mean_map_file"] is not None for entry in frozen["groups"].values()),
-                          "pde_forward_solves": 0, "models_loaded": False}
-            else:
-                cohort, groups = _cohort(args["scales"], args["arms"], formal=not args["allow_incomplete_training"])
-                result = {"command": command, "planning_only": True, "inputs_authenticated": False,
-                          "selected_cohort": cohort, "groups": groups, "seeds": list(SEEDS),
-                          "models_per_group": 5, "networks_per_objective": 1, "starts_per_member": 8,
-                          "total_starts": 40 * len(groups), "risk": 0,
-                          "primary_statistics": "mean and sample variance (ddof=1) of five selected parameter errors to PDE-MAP",
-                          "aggregation": "select each member MAP before arithmetic mean of five log-diffusivity fields",
-                          "verification_requires_global_freeze": True,
-                          "planned_mean_field_PDE_calls": len(groups) if command == "run-members" else 0,
-                          "optimization_settings": _member_settings(args["maxiter"], args["gtol"]),
-                          "output_dir": str(Path(args["output_dir"] or _member_output(args["data_dir"], cohort["scales"])).resolve()),
-                          "pde_forward_solves": 0, "models_loaded": False}
-        elif command == "verify-members":
-            result = verify_members(**args)
-        else:
-            result = (search_members if command == "search-members" else run_members)(**args)
     elif command == "reference":
         config = load_config(reference_config_path(args["data_dir"], args.pop("config")))
         if dry_run:

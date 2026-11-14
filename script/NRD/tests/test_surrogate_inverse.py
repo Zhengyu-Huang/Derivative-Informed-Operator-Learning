@@ -328,24 +328,33 @@ def test_formal_x1_requires_all_five_completed_members_of_both_arms(search_fixtu
     assert not output.exists()
 
 
-def test_default_cohort_and_legacy_formal_and_smoke_freezes_remain_valid():
+def test_current_formal_and_smoke_freezes_require_explicit_cohorts():
     cohort, groups = si._cohort(si.SCALES, si.ARMS, formal=True)
     assert cohort["scales"] == [.25, .5, 1, 2] and len(groups) == 8
-    _, groups = si._cohort(si.LEGACY_FULL_SCALES, si.ARMS, formal=True)
-    members = {group: [{"seed": seed, "protocol": {"scale": int(group.split("/")[0][1:]),
-                "arm": group.split("/")[1], "seed": seed, "epochs": 500,
-                "training_config": {"base_diol_triples": 1024},
-                "training_samples": (1024 if group.endswith("diol") else 3072) * int(group.split("/")[0][1:]),
-                "training_forward_labels": 3072 * int(group.split("/")[0][1:])}} for seed in si.SEEDS] for group in groups}
-    legacy = {"formal_experiment": True, "expected_groups": groups, "members": members}
-    frozen = {"formal_experiment": True, "groups": dict.fromkeys(groups)}
-    si._check_frozen_cohort(legacy, frozen)
-    truncated = deepcopy(legacy)
-    truncated["expected_groups"] = groups[:2]
-    with pytest.raises(ValueError, match="Legacy formal"):
-        si._check_frozen_cohort(truncated, {"formal_experiment": True, "groups": dict.fromkeys(groups[:2])})
-    smoke = {"formal_experiment": False, "expected_groups": [groups[0]], "members": {groups[0]: members[groups[0]]}}
-    si._check_frozen_cohort(smoke, {"formal_experiment": False, "groups": {groups[0]: None}})
+    members = {}
+    for group in groups:
+        scale, arm = si._group_identity(group)
+        members[group] = [{"seed": seed, "protocol": {"scale": scale, "arm": arm,
+            "seed": seed, "epochs": 500, "training_config": {"base_diol_triples": 1024},
+            "training_samples": int((1024 if arm == "diol" else 3072) * scale),
+            "training_forward_labels": int(3072 * scale)}} for seed in si.SEEDS]
+    protocol = {"formal_experiment": True, "expected_groups": groups, "members": members,
+                "selected_cohort": cohort}
+    frozen = {"formal_experiment": True, "groups": dict.fromkeys(groups), "selected_cohort": cohort}
+    si._check_frozen_cohort(protocol, frozen)
+    missing = deepcopy(protocol)
+    missing.pop("selected_cohort")
+    with pytest.raises(ValueError, match="explicit selected cohort"):
+        si._check_frozen_cohort(missing, frozen)
+    incomplete = deepcopy(frozen)
+    incomplete["groups"].pop(groups[-1])
+    with pytest.raises(ValueError, match="Not all planned"):
+        si._check_frozen_cohort(protocol, incomplete)
+    smoke_cohort, smoke_groups = si._cohort([.25], ["output"], formal=False)
+    smoke = {"formal_experiment": False, "expected_groups": smoke_groups,
+             "members": {smoke_groups[0]: members[smoke_groups[0]]}, "selected_cohort": smoke_cohort}
+    si._check_frozen_cohort(smoke, {"formal_experiment": False, "groups": {smoke_groups[0]: None},
+                                  "selected_cohort": smoke_cohort})
 
 
 @pytest.mark.parametrize("scale", [True, False, float("nan"), float("inf"), -float("inf"), 0, .125, 1.5, 16, "0.5"])
@@ -371,13 +380,12 @@ def test_scales_use_canonical_paths_and_cli_accepts_quarter(monkeypatch):
     assert si.main(["search"]) == [.25, .5, 1, 2]
 
 
-def test_default_map_paths_separate_current_cohorts_and_preserve_legacy_full(tmp_path):
+def test_default_map_paths_always_name_the_selected_cohort(tmp_path):
     assert si._default_output(tmp_path, si.SCALES) == tmp_path / "optimization_map_x0.25_x0.5_x1_x2_8starts"
     assert si._default_output(tmp_path, [1.0]) == tmp_path / "optimization_map_x1_8starts"
     assert si._default_output(tmp_path, [.25, .5]) == tmp_path / "optimization_map_x0.25_x0.5_8starts"
-    assert si._default_output(tmp_path, [8, 1., 4, 2]) == tmp_path / "optimization_map_8starts"
+    assert si._default_output(tmp_path, [8, 1., 4, 2]) == tmp_path / "optimization_map_x1_x2_x4_x8_8starts"
     assert si.DEFAULT_OUTPUT == si._default_output(si.DEFAULT_DATA, si.SCALES)
-    assert si.LEGACY_DEFAULT_OUTPUT == si._default_output(si.DEFAULT_DATA, si.LEGACY_FULL_SCALES)
 
 
 def test_search_without_output_uses_selected_cohort_under_explicit_data_root(search_fixture, monkeypatch):

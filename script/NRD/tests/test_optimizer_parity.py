@@ -1,4 +1,4 @@
-"""One Newton-CG budget for PDE, ensemble, and individually optimized members."""
+"""One Newton-CG budget for the PDE reference and ensemble MAP."""
 import inspect
 from types import SimpleNamespace
 
@@ -7,7 +7,7 @@ import numpy as np
 from script.NRD import optimize_risk as opt
 
 
-# The numerical settings frozen in the completed PDE/ensemble/member runs.
+# The numerical settings frozen in the completed PDE/ensemble runs.
 COMMON = {"optimizer": "inexact_Newton_CG", "maxiter": 300, "gtol": 1e-6,
           "strict_gradient_inf_threshold": 1e-5, "gauss_newton_iterations": 5,
           "max_cg_iterations": 100, "cg_tolerance_max": .5, "cg_tolerance_min": 1e-8,
@@ -29,14 +29,9 @@ def test_standard_settings_remain_identical_to_completed_protocol_dictionaries()
         "selection": "strictly_converged_first_then_lowest_surrogate_MAP_objective",
         "hessian": "initial_Gauss_Newton_then_exact_autograd_HVP",
         "ensemble_derivative_execution": "serial_members_with_cross_terms"}
-    expected_member = {**expected_ensemble, "ensemble_size": 1,
-        "objective": "single_member_MAP_misfit_plus_whitened_prior",
-        "selection": "strictly_converged_first_then_lowest_single_member_MAP_objective",
-        "ensemble_derivative_execution": "single_member"}
     assert opt._settings(CONFIG, None, 1e-6) == expected_pde
     assert opt._surrogate_settings(300, 1e-6) == expected_ensemble
-    assert opt._member_settings(300, 1e-6) == expected_member
-    for function in (opt.minimize_newton_cg, opt.search, opt.search_members):
+    for function in (opt.minimize_newton_cg, opt.search):
         signature = inspect.signature(function)
         assert signature.parameters["maxiter"].default == 300
         assert signature.parameters["gtol"].default == 1e-6
@@ -45,13 +40,12 @@ def test_standard_settings_remain_identical_to_completed_protocol_dictionaries()
 def test_custom_budgets_still_share_the_same_numerical_settings():
     pde = opt._settings(CONFIG, 17, 2e-7)
     ensemble = opt._surrogate_settings(17, 2e-7)
-    member = opt._member_settings(17, 2e-7)
     numerical = {key: pde[key] for key in COMMON}
-    assert numerical == {key: ensemble[key] for key in COMMON} == {key: member[key] for key in COMMON}
+    assert numerical == {key: ensemble[key] for key in COMMON}
     assert numerical["maxiter"] == 17 and numerical["gtol"] == 2e-7
 
 
-def test_pde_ensemble_and_member_call_the_same_optimizer_with_identical_arguments(tmp_path, monkeypatch):
+def test_pde_and_ensemble_call_the_same_optimizer_with_identical_arguments(tmp_path, monkeypatch):
     calls = []
 
     def optimizer(objective, initial, **kwargs):
@@ -79,9 +73,8 @@ def test_pde_ensemble_and_member_call_the_same_optimizer_with_identical_argument
     pde_root = tmp_path / "pde"; pde_root.mkdir()
     opt._optimize_start(Objective(), initial, 0, opt._settings(CONFIG, 17, 2e-7), pde_root, False)
     opt._save_start(tmp_path / "ensemble", 0, Objective(), initial, opt._surrogate_settings(17, 2e-7), "fixture")
-    opt._save_start(tmp_path / "member", 0, Objective(), initial, opt._member_settings(17, 2e-7), "fixture")
-    assert len(calls) == 3
+    assert len(calls) == 2
     for actual, kwargs, _ in calls:
         np.testing.assert_array_equal(actual, initial)
         assert kwargs == {"maxiter": 17, "gtol": 2e-7, **opt.NEWTON_CG_DEFAULTS}
-    assert [has_callback for _, _, has_callback in calls] == [True, False, False]
+    assert [has_callback for _, _, has_callback in calls] == [True, False]

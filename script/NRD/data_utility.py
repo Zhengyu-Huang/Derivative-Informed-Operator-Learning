@@ -26,17 +26,16 @@ from scipy import linalg, sparse
 from scipy.sparse.linalg import splu
 
 
-DEFAULT_CONFIG = Path(__file__).with_name("configs") / "paper_nrd.json"
+DEFAULT_CONFIG = Path(__file__).with_name("configs") / "nrd_triples.json"
 PROBLEM = "nonlinear_reaction_diffusion"
 NEIGHBOR_ONLY_CONSTRUCTION = "three_OU_neighbors_without_base"
 
 
-def uses_neighbor_only_training(config):
-    """Missing marker denotes the historical base-plus-two cohort."""
+def validate_training_construction(config):
+    """Only the three-neighbor training protocol is supported."""
     construction = config["data"].get("triple_dataset", {}).get("training_construction")
-    if construction not in (None, NEIGHBOR_ONLY_CONSTRUCTION):
-        raise ValueError("Unsupported triple_dataset.training_construction")
-    return construction == NEIGHBOR_ONLY_CONSTRUCTION
+    if construction != NEIGHBOR_ONLY_CONSTRUCTION:
+        raise ValueError("Training requires three OU neighbors without a base input")
 
 
 SUPPORTED_SCALES = (0.25, 0.5, 1, 2, 4, 8)
@@ -204,11 +203,11 @@ def validate_config(config):
             raise ValueError(f"Invalid nonnegative integer data.{key} (shard_size must be positive)")
     if config["data"]["centers_with_neighbors"] > config["data"]["center_pool_size"]:
         raise ValueError("OU triples must use centers in the training center pool")
-    neighbors = 3 if uses_neighbor_only_training(config) else 2
+    validate_training_construction(config)
+    neighbors = 3
     if config["data"]["neighbors_per_center"] != neighbors or config["data"]["training_state_noise"] != 0:
         raise ValueError(f"This data protocol requires {neighbors} neighbors and noise-free training states")
-    training_budget = (3 * config["data"]["centers_with_neighbors"] if uses_neighbor_only_training(config)
-                       else config["data"]["center_pool_size"] + 2*config["data"]["centers_with_neighbors"])
+    training_budget = 3 * config["data"]["centers_with_neighbors"]
     if config["data"]["training_forward_labels"] != training_budget:
         raise ValueError("training_forward_labels does not match the actual generation budget")
     points = sensor_coordinates(config)
@@ -419,12 +418,6 @@ def l2_norm_squared(state, solver):
     return float(state @ (solver.mass_matrix @ state))
 
 
-def h1_norm_squared(state, solver):
-    """Optional state diagnostic; the registered v2 output metric is L2."""
-    state = np.asarray(state).reshape(-1)
-    return float(state @ ((solver.mass_matrix + solver.stiffness_matrix) @ state))
-
-
 @contextmanager
 def _exclusive_lock(root):
     """OS lock survives crashes without a stale ownership flag."""
@@ -467,6 +460,7 @@ def authenticate_dataset(root):
             or manifest["status"] != "complete"):
         raise ValueError("Training requires an authenticated, complete triple dataset")
     config = read_json(root / "triples_config.input.json")
+    validate_training_construction(config)
     if config != envelope["protocol"]["config"]:
         raise ValueError("Triple input configuration differs from its frozen protocol")
     return manifest, config, {
@@ -474,108 +468,6 @@ def authenticate_dataset(root):
         "protocol_sha256": file_sha256(root / "triples_protocol.json"),
         "protocol_hash": envelope["protocol_hash"],
     }
-
-
-def prepare_cache(data_dir, cache_dir=None):
-    """Authenticate all source bytes once; keep reusable arrays as mmap NPYs."""
-    root = Path(data_dir).resolve()
-    cache = Path(cache_dir).resolve() if cache_dir else root / "training_cache"
-    manifest, config, fingerprint = authenticate_dataset(root)
-    n = config["pde"]["cells_per_axis"] + 1
-    counts = manifest["accepted_triples"]
-    shapes = {
-        "centers": (counts["train"], n, n),
-        "diol": (counts["train"] // 3, 3, n, n),
-        "validation": (counts["validation"], 3, n, n),
-        "test": (counts["test"], 3, n, n),
-    }
-    specification = {"schema_version": 1, "dataset_fingerprint": fingerprint,
-                     "dtype": "float32", "shapes": {k: list(v) for k, v in shapes.items()},
-                     "conversion": "direct cast of saved float64 physical fields and states"}
-    with _exclusive_lock(cache):
-        protocol_path = cache / "cache_protocol.json"
-        if protocol_path.exists():
-            if read_json(protocol_path) != specification:
-                raise ValueError("Training cache belongs to a different dataset")
-        elif any(p.name != ".generation.lock" for p in cache.iterdir()):
-            raise ValueError("Unrecognized nonempty training cache")
-        else:
-            atomic_write_json(protocol_path, specification)
-        completion = cache / "cache_manifest.json"
-        if completion.exists():
-            saved = read_json(completion)
-            if saved["specification"] != specification:
-                raise ValueError("Cache specification mismatch")
-            expected_keys = {f"{split}_{name}" for split in shapes for name in ("fields", "states")}
-            if set(saved["arrays"]) != expected_keys:
-                raise ValueError("Cache array inventory mismatch")
-            for name, record in saved["arrays"].items():
-                if record["file"] != name + ".npy":
-                    raise ValueError("Unexpected cache array path")
-                path = cache / record["file"]
-                if not path.is_file() or file_sha256(path) != record["sha256"]:
-                    raise ValueError(f"Corrupt training cache: {path}")
-                array = np.load(path, mmap_mode="r", allow_pickle=False)
-                split = name.rsplit("_", 1)[0]
-                if array.shape != shapes[split] or array.dtype != np.dtype("float32"):
-                    raise ValueError(f"Invalid cache array layout: {path}")
-            return cache, fingerprint, config
-        maps = {}
-        for split, shape in shapes.items():
-            for name in ("fields", "states"):
-                key = f"{split}_{name}"
-                maps[key] = np.lib.format.open_memmap(cache / (key + ".partial.npy"),
-                    mode="w+", dtype=np.float32, shape=shape)
-        cursors = {split: 0 for split in counts}
-        for index, record in enumerate(manifest["shards"]):
-            split, start, stop = record["split"], record["start"], record["stop"]
-            if start != cursors[split]:
-                raise ValueError("Non-contiguous training source shards")
-            for file_key, hash_key in (("file", "sha256"), ("commit_file", "commit_sha256"),
-                                       ("attempts_file", "attempts_sha256")):
-                path = (root / record[file_key]).resolve()
-                if not path.is_relative_to(root) or file_sha256(path) != record[hash_key]:
-                    raise ValueError(f"Source checksum mismatch: {path}")
-            with np.load(root / record["file"], allow_pickle=False) as source:
-                if not np.array_equal(source["ids"], np.arange(start, stop)):
-                    raise ValueError("Source IDs disagree with shard bounds")
-                for source_key, name in (("log_diffusivity", "fields"), ("state", "states")):
-                    value = source[source_key]
-                    if value.shape != (stop-start, 3, n, n) or not np.isfinite(value).all():
-                        raise ValueError(f"Invalid source {source_key}")
-                    if split == "train":
-                        maps[f"centers_{name}"][start:stop] = value[:, 0]
-                        end = min(stop, shapes["diol"][0])
-                        if start < end:
-                            maps[f"diol_{name}"][start:end] = value[:end-start]
-                    else:
-                        maps[f"{split}_{name}"][start:stop] = value
-            cursors[split] = stop
-            if (index+1) % 32 == 0 or index+1 == len(manifest["shards"]):
-                print(f"NRD training cache: {index+1}/{len(manifest['shards'])} shards", flush=True)
-        if cursors != counts:
-            raise ValueError("Source count mismatch")
-        records = {}
-        for key in list(maps):
-            maps[key].flush()
-            del maps[key]
-            target = cache / (key + ".npy")
-            os.replace(cache / (key + ".partial.npy"), target)
-            records[key] = {"file": target.name, "sha256": file_sha256(target)}
-        atomic_write_json(completion, {"specification": specification, "arrays": records})
-    return cache, fingerprint, config
-
-
-def load_arrays(cache, split, count=None):
-    """Read only the selected training prefix into writable contiguous CPU RAM."""
-    arrays = []
-    for name in ("fields", "states"):
-        array = np.load(Path(cache) / f"{split}_{name}.npy", mmap_mode="r", allow_pickle=False)
-        end = len(array) if count is None else count
-        if end < 1 or end > len(array):
-            raise ValueError(f"Requested {end} samples from a pool of {len(array)}")
-        arrays.append(np.array(array[:end], dtype=np.float32, copy=True, order="C"))
-    return tuple(arrays)
 
 
 def normalization_statistics(fields, states):
@@ -679,14 +571,11 @@ def _source_subset_specification(data_dir, scales, base, validation, test):
             "nodes_per_axis": config["pde"]["cells_per_axis"] + 1,
             "dtype": "float32", "conversion": "direct cast of saved float64 physical fields and states",
             "training_order": "ascending accepted slot ID; no shuffling or new PDE solves",
-            "point_order": {"train": ["center", "neighbor_1", "neighbor_2"],
+            "point_order": {"train": ["neighbor_1", "neighbor_2", "neighbor_3"],
                             "validation": ["center", "neighbor_1", "neighbor_2"],
                             "test": ["center", "minus", "plus"]},
-            "control": "equal forward-label count, with shared center labels and nested prefixes"}
-    if uses_neighbor_only_training(config):
-        spec["point_order"]["train"] = ["neighbor_1", "neighbor_2", "neighbor_3"]
-        spec["control"] = "equal forward-label count; FNO uses first neighbor of first 3N accepted groups; DIOL uses all neighbors of first N groups"
-        spec["base_role"] = "sampling metadata only; never included in subset fields or states"
+            "control": "equal forward-label count; FNO uses first neighbor of first 3N accepted groups; DIOL uses all neighbors of first N groups",
+            "base_role": "sampling metadata only; never included in subset fields or states"}
     return spec
 
 
@@ -770,12 +659,10 @@ def _subset_config(spec, label, arm):
             "physical_config": spec["physical_config"],
             "training_samples": count["diol_triples"] if arm == "diol" else count["output_centers"],
             "training_forward_labels": count["forward_labels_per_arm"],
-            ("shared_training_first_endpoints" if uses_neighbor_only_training(spec["physical_config"])
-             else "shared_training_centers"): count["diol_triples"],
+            "shared_training_first_endpoints": count["diol_triples"],
             "validation_triples": spec["validation_triples"], "test_triples": spec["test_triples"],
             "dtype": "float32", "training_selection": "first accepted triples" if arm == "diol"
-                                                        else ("first neighbor of first accepted groups" if uses_neighbor_only_training(spec["physical_config"])
-                                                              else "centers of first accepted triples"),
+                                                        else "first neighbor of first accepted groups",
             "point_order": spec["point_order"], "files": {s: s + ".npz" for s in SUBSET_SPLITS}}
 
 
@@ -1023,7 +910,7 @@ _VERIFY_PROJECT_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_VERIFY_DATA = _VERIFY_PROJECT_ROOT / "data/NRD/data/m3_t2p5e-3"
 DEFAULT_VERIFY_OUTPUT = _VERIFY_PROJECT_ROOT / "data/NRD/checks/m3_t2p5e-3/triples_verification.json"
 _VERIFY_SPLITS = ("train", "validation", "test")
-_VERIFY_STREAMS = {"train": [10, 11, 12], "validation": [20, 21, 22], "test": [30, 31]}
+_VERIFY_STREAMS = {"train": [10, 11, 12, 13], "validation": [20, 21, 22], "test": [30, 31]}
 _VERIFY_AUDIT_KEYS = (
     "forward_attempts", "finished_forward_attempts", "passed_point_checks",
     "failed_point_checks", "accepted_candidate_attempts", "rejected_candidate_attempts",
@@ -1157,7 +1044,7 @@ def _verify_triple_dataset(root, report, progress):
     protocol_hash = canonical_hash(protocol)
     _verify_require(saved.get("protocol_hash") == protocol_hash == manifest.get("protocol_hash"),
              "Protocol fingerprint mismatch")
-    _verify_require(protocol.get("kind") == "quality_filtered_NRD_triples" and protocol.get("schema_version") in (1, 2),
+    _verify_require(protocol.get("kind") == "quality_filtered_NRD_triples" and protocol.get("schema_version") == 2,
              "Unsupported triple protocol")
     _verify_require(manifest.get("status") == "complete", "Dataset is not complete; verification requires a frozen complete manifest")
     config = protocol["config"]
@@ -1173,9 +1060,6 @@ def _verify_triple_dataset(root, report, progress):
              "Complete dataset changed during authentication")
     plan = protocol["plan"]
     streams = {split: list(values) for split, values in _VERIFY_STREAMS.items()}
-    no_base = uses_neighbor_only_training(config)
-    if no_base:
-        streams["train"].append(13)
     _verify_require(manifest["plan"] == plan and plan.get("streams") == streams, "Plan or random streams differ")
     data = config["data"]["triple_dataset"]
     counts = {split: _verify_integer(data[f"{split}_triples"], f"{split} count") for split in _VERIFY_SPLITS}
@@ -1244,7 +1128,7 @@ def _verify_triple_dataset(root, report, progress):
         t = float(data[f"{split}_time"])
         beta, rho = float(np.sqrt(-np.expm1(-2 * t))), float(np.exp(-t))
         order = ["center", "minus", "plus"] if split == "test" else ["center", "OU_neighbor_1", "OU_neighbor_2"]
-        neighbors_only = no_base and split == "train"
+        neighbors_only = split == "train"
         if neighbors_only:
             order = ["OU_neighbor_1", "OU_neighbor_2", "OU_neighbor_3"]
         _verify_require(record["time"] == t and record["beta"] == beta and record["rho"] == rho

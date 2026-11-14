@@ -27,7 +27,9 @@ python -m script.NACA.run_experiment `
 
 加 `--dry-run` 可先核对路径、配置和 SU2 资产，不运行求解器。正式入口依次完成数据生成、四档子集、三方法五种子共 **60 个模型**、测试评估和误差图、小盒 **±0.0025** 内的 3σ 优化、全部 **96 个搜索终点**的 SU2 验证与真实可行最小阻力筛选。数据阶段包含 **49,152 个训练标签＋1,728 个验证/测试标签＝50,880 个合格标签**；拒绝候选的求解另计。完整入口不运行大盒搜索或直接 SU2 参考优化；最终优化翼型与压力场图通过下文的 `plot_results --optimization` 独立生成。
 
-中断后重新执行同一命令。控制器核对已固化的配置、代码、求解资产及阶段产物哈希；已完成阶段通过校验后跳过，未完成阶段使用自己的分片、checkpoint 或候选记录续跑。修改影响实验的配置或源代码时应使用新的实验目录。
+中断后重新执行同一命令。未完成流程严格核对已固化的配置、代码、求解资产及阶段产物哈希；已完成阶段通过校验后跳过，未完成阶段使用自己的分片、checkpoint 或候选记录续跑。修改未完成实验的配置或源代码时应使用新的实验目录。
+
+整个流程已完成后，再次执行会只读核验数据、模型、测试汇总、冻结搜索、全部候选原始 SU2 证据及真实筛选结果，然后复用已完成的数值实验阶段。此时允许整理读取代码、重新调整图的字体和布局；原始代码哈希继续作为生成时的记录保留，不重写冻结计划或完成标记，也不把重画后的 PNG 声称为原图。科学参数、阶段命令、数据、模型或求解资产发生改变仍会报错。单独重跑 `verify_all_candidates` 对完整结果采用同样的只读核验；未完成候选验证仍要求代码哈希一致。
 
 本轮主要输出均相对 `data/NACA/data/m3_t2p5e-3/`：`experiment_status.json` 为总流程状态，`pipeline_logs/` 为分阶段日志，`pipeline_status.json` 为数据生成进度；`train.npz`、`fno_train.npz`、`validation.npz`、`test.npz` 为原始标签，`subsets/` 为四档数据，`training/` 为 60 个模型，`ensemble_metrics.json` 为测试汇总，`figures/NACA_test_error_mean_std.png` 为测试误差图，`optimization_risk_8starts_3sigma/` 为冻结的代理搜索，`selection_all_candidates_su2/selection_report.json` 为最终物理筛选。独立运行 `plot_results --optimization` 生成的优化图和指标表位于 `figures/`；缺少可行候选的组保留 `no_feasible_candidate`，阻力留空。
 
@@ -52,7 +54,7 @@ a_j=0.005\,[2\Phi(z_j)-1],\qquad j=1,2,3,\quad t=0.0025.
 
 程序预先固定最多 **16,384 组 DIOL 候选**和 **32,768 个 FNO 候选**，按候选顺序取足目标数量。任一 DIOL 邻点几何自交、网格变形失败或残差不达标，整组拒绝；FNO 按单点拒绝，均保存候选编号和失败原因。候选耗尽时报错，不自动扩充。质量筛选后不能声称仍保留完整 Sobol 网的平衡性质。DIOL 每 1,024 组提交分片，生成的训练源集为 `data/NACA/data/m3_t2p5e-3/train.npz`，独立 FNO 池为同目录的 `fno_train.npz`。两者合计 **49,152 个成功的训练压力标签**；拒绝尝试另计。预检要求至少 25 GiB 可用磁盘，重跑同一协议可复用已提交产物和端点缓存。
 
-训练归档用 `training_layout="three_neighbors_without_base"` 和 `endpoint_roles=["neighbor_1","neighbor_2","neighbor_3"]` 明确标记含义。为兼容原训练、测试接口，训练文件仍使用 `center/minus/plus` 三个存储后缀，但它们在该训练布局中依次代表三个邻点，**`geometry_center` 不是 base**。`latent_base`、`amplitude_base` 仅是采样元数据。
+训练归档用 `training_layout="three_neighbors_without_base"` 和 `endpoint_roles=["neighbor_1","neighbor_2","neighbor_3"]` 明确标记含义。训练文件的 `center/minus/plus` 三个存储后缀在该训练布局中依次代表三个邻点，**`geometry_center` 不是 base**。`latent_base`、`amplitude_base` 仅是采样元数据。
 
 验证集和测试集**单独生成，不从训练源集截取**：512 个 `t=0.00125` 的局部 OU 三点（仍为 base＋两个邻点，中心 Sobol 种子 20261021）用于选模型；64 个 `t=0.005` 的中心对称三点（种子 20261022）用于测试。Cp/CD/CL 统计这 64 组三点的全部 192 个翼型，JVP 统计 64 个中心方向。两者各有独立候选计划和质量筛选，产物为 `data/NACA/data/m3_t2p5e-3/validation.npz` 与同目录的 `test.npz`。测试三点的正、负扰动构成对称差分，JVP 标签来自两端点 Cp 差分；生成器核对训练、验证、测试之间没有完全相同的翼型参数。`heldout_plan.json`、`manifest.json`、分片元数据和原始 SU2 尝试可用于检查协议、拒绝及哈希。验证/测试的 SU2 标签**不计入下表训练预算**。
 
@@ -79,7 +81,7 @@ python -m script.NACA.data_utility subsets `
 | x4 | 4,096 | 12,288 | 12,288 |
 | x8 | 8,192 | 24,576 | 24,576 |
 
-例如 x1 DIOL 用前 1,024 组三邻点，output 用独立 FNO 池的前 3,072 个单点。各方法内部的规模逐级包含，x1 的训练点也在 x2/x4/x8 中；FNO 与 DIOL 之间不共享 base 或训练标签；DIOL-chord 与 DIOL-DT 共用同一份三邻点数据，控制的是**每种方法的训练压力标签数量**。文件存于 `data/NACA/data/m3_t2p5e-3/subsets/x{1,2,4,8}/{diol,output}/`，每组都有 `train.npz`、同一份 `validation.npz`、`test.npz` 和配置；`subset_plan.json` 记录来源哈希、端点布局、顺序和重合检查。新的流程无需运行旧版的 `pool --source-triples` 中心池提取命令。
+例如 x1 DIOL 用前 1,024 组三邻点，output 用独立 FNO 池的前 3,072 个单点。各方法内部的规模逐级包含，x1 的训练点也在 x2/x4/x8 中；FNO 与 DIOL 之间不共享 base 或训练标签；DIOL-chord 与 DIOL-DT 共用同一份三邻点数据，控制的是**每种方法的训练压力标签数量**。文件存于 `data/NACA/data/m3_t2p5e-3/subsets/x{1,2,4,8}/{diol,output}/`，每组都有 `train.npz`、同一份 `validation.npz`、`test.npz` 和配置；`subset_plan.json` 记录来源哈希、端点布局、顺序和重合检查。
 
 ## 2. 训练三种 FNO
 
@@ -157,7 +159,7 @@ python -m script.NACA.plot_results --visualization_sample
 
 ### 神经算子误差展示图
 
-现有数据规模为 **x1、x2、x4、x8**。以每组五个独立网络各自的锁定测试误差为五个样本，绘制两个 **log-log** 面板：左图仅显示 Cp 相对 $L^1$ 与 $C_D$ 相对误差，右图仅显示 Cp 的 JVP 相对 $L^1$。FNO、DIOL-chord、DIOL-DT 使用不同颜色；左图 Cp 用实线、CD 用虚线，所有数据点均为圆圈。曲线点是五成员误差的算术均值，error bar 是五成员误差的样本标准差；样本方差（`ddof=1`）及五个原值另存 CSV。
+现有数据规模为 **x1、x2、x4、x8**。以每组五个独立网络各自的锁定测试误差为五个样本，绘制两个 **log-log** 面板：左图仅显示 Cp 相对 $L^1$ 与 $C_D$ 相对误差，右图仅显示 Cp 的 JVP 相对 $L^1$。图中仅比较红色 FNO 与蓝色 DIOL-DT（显示为 DIOL-FNO）；FNO 用实心圆，DIOL-FNO 用空心圆。左图 Cp 用实线、CD 用虚线，标题、图例、轴标签和刻度字号均为 12。曲线点是五成员误差的算术均值，error bar 是五成员误差的样本标准差；CSV 仍保存 FNO、DIOL-chord、DIOL-DT 三组的样本方差（`ddof=1`）、均值、标准差及五个原值。
 
 ```powershell
 python -m script.NACA.plot_results --test_error

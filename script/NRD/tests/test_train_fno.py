@@ -34,25 +34,24 @@ def tiny_config():
 
 
 @pytest.fixture
-def cache_bundle(tmp_path):
+def array_bundle(tmp_path):
     """Synthetic nodal pairs test training mechanics, not the forward solver."""
-    cache = tmp_path / "cache"
+    cache = tmp_path / "synthetic_arrays"
     cache.mkdir()
     rng = np.random.default_rng(41)
     nodes = np.linspace(0, 1, 5, dtype=np.float32)
     shape = (nodes*(1-nodes))[:, None] * (nodes*(1-nodes))[None, :]
-    for split, dimensions in (("centers", (9, 5, 5)), ("diol", (3, 3, 5, 5)),
+    for split, dimensions in (("independent", (9, 5, 5)), ("diol", (3, 3, 5, 5)),
                               ("validation", (2, 3, 5, 5)), ("test", (2, 3, 5, 5))):
         fields = rng.normal(scale=.2, size=dimensions).astype(np.float32)
         states = ((1 + .3*fields)*shape).astype(np.float32)
-        if split == "centers":
+        if split == "independent":
             fields[6:] += 1000
             states[6:] *= 1000
         elif split == "diol":
             fields[2:] += 2000
             states[2:] *= 2000
-        np.save(cache / f"{split}_fields.npy", fields)
-        np.save(cache / f"{split}_states.npy", states)
+        np.savez(cache / f"{split}.npz", fields=fields, states=states)
     fingerprint = {"protocol_hash": "synthetic-training-test-only", "manifest_sha256": "fixture"}
     physical = {"data": {"neighbors_per_center":3,"ou_time":.0025,"triple_dataset": {
         key:value for key,value in train_utility.M3_DATASET_CONTRACT.items()
@@ -60,19 +59,25 @@ def cache_bundle(tmp_path):
     return cache, fingerprint, physical
 
 
-def subset_reader_for_cache(config, cache):
-    """Adapt existing synthetic fixtures; production never reads legacy caches."""
+def fixture_arrays(root, split, count=None):
+    with np.load(root / f"{split}.npz", allow_pickle=False) as saved:
+        return tuple(np.array(saved[name][:count], dtype=np.float32, copy=True, order="C")
+                     for name in ("fields", "states"))
+
+
+def subset_reader_for_fixture(config, cache):
+    """Read synthetic arrays through the production subset-reader interface."""
     def read_subset(_root, scale, arm, split):
         if split == "train":
             count = scaled_triple_count(config["base_diol_triples"], scale) * (3 if arm == "output" else 1)
-            return data_utility.load_arrays(cache, "centers" if arm == "output" else "diol", count)
-        return data_utility.load_arrays(cache, split, config[f"{split}_triples"])
+            return fixture_arrays(cache, "independent" if arm == "output" else "diol", count)
+        return fixture_arrays(cache, split, config[f"{split}_triples"])
     return read_subset
 
 
 def call_job(config, bundle, output, arm, *, scale=1, **kwargs):
     cache, fingerprint, physical = bundle
-    with patch.object(train_utility, "load_subset_arrays", subset_reader_for_cache(config, cache)):
+    with patch.object(train_utility, "load_subset_arrays", subset_reader_for_fixture(config, cache)):
         return train_utility.run_job(config, cache, fingerprint, physical, output,
                                  scale=scale, arm=arm, seed=config["seeds"][0], device="cpu", **kwargs)
 
@@ -114,47 +119,21 @@ def real_dataset(tmp_path):
     return root
 
 
-def test_real_fem_cache_contains_exact_selected_labels_and_authenticates_source(real_dataset, tmp_path):
-    root = real_dataset
-    cache, fingerprint, physical = data_utility.prepare_cache(root, tmp_path / "training_cache")
-    assert fingerprint["manifest_sha256"] == file_sha256(root / "triples_manifest.json")
-    assert physical["pde"]["cells_per_axis"] == 4
-    with np.load(root / "train/00000000-00000002.npz") as original:
-        diol_fields, diol_states = data_utility.load_arrays(cache, "diol")
-        center_fields, center_states = data_utility.load_arrays(cache, "centers", 2)
-        np.testing.assert_array_equal(diol_fields, original["log_diffusivity"].astype(np.float32))
-        np.testing.assert_array_equal(diol_states, original["state"].astype(np.float32))
-        np.testing.assert_array_equal(center_fields, diol_fields[:, 0])
-        np.testing.assert_array_equal(center_states, diol_states[:, 0])
-    assert diol_fields.flags.c_contiguous and diol_fields.flags.writeable
-    for split in ("validation", "test"):
-        fields, states = data_utility.load_arrays(cache, split)
-        assert fields.shape == states.shape == (2, 3, 5, 5)
-        assert np.all(states[:, :, [0, -1], :] == 0)
-    commit = root / "train/00000000-00000002.json"
-    commit.write_text(commit.read_text(encoding="utf-8") + " ", encoding="utf-8")
-    with pytest.raises(ValueError, match="checksum"):
-        data_utility.prepare_cache(root, tmp_path / "new_cache_after_source_corruption")
-
-
-def test_completed_cache_corruption_is_rejected(real_dataset, tmp_path):
-    cache, _, _ = data_utility.prepare_cache(real_dataset, tmp_path / "training_cache")
-    (cache / "centers_states.npy").write_bytes(b"broken cached array")
-    with pytest.raises(ValueError, match="Corrupt training cache"):
-        data_utility.prepare_cache(real_dataset, cache)
-
-
-@pytest.mark.parametrize("arm,split", [("diol", "diol"), ("output", "centers")])
+@pytest.mark.parametrize("arm,split", [("diol", "diol"), ("output", "independent")])
 def test_quarter_real_fem_prefix_and_own_normalization(real_dataset, tmp_path, tiny_config, arm, split):
-    cache, fingerprint, physical = data_utility.prepare_cache(real_dataset, tmp_path / "training_cache")
     tiny_config.update(scales=[.25, .5], base_diol_triples=4)
+    subsets = tmp_path / "subsets"
+    build_subsets(real_dataset, subsets, scales=(.25, .5), base_diol_triples=4,
+                  validation_triples=2, test_triples=2)
+    _, physical, fingerprint = data_utility.authenticate_subsets(subsets, data_dir=real_dataset,
+        scales=(.25, .5), base_diol_triples=4, validation_triples=2, test_triples=2)
     output = tmp_path / "training"
-    bundle = cache, fingerprint, physical
     for scale in (.25, .5):
-        call_job(tiny_config, bundle, output, arm, scale=scale, max_new_epochs=0)
+        train_utility.run_job(tiny_config, subsets, fingerprint, physical, output, arm=arm,
+            scale=scale, seed=tiny_config["seeds"][0], device="cpu", max_new_epochs=0)
     quarter_count = 1 if arm == "diol" else 3
-    quarter = data_utility.load_arrays(cache, split, quarter_count)
-    half = data_utility.load_arrays(cache, split, 2*quarter_count)
+    quarter = data_utility.load_subset_arrays(subsets, .25, arm, "train")
+    half = data_utility.load_subset_arrays(subsets, .5, arm, "train")
     for actual, larger in zip(quarter, half):
         np.testing.assert_array_equal(actual, larger[:quarter_count])
     protocol = json.loads((job_dir(output, arm, .25) / "protocol.json").read_text())["protocol"]
@@ -165,30 +144,32 @@ def test_quarter_real_fem_prefix_and_own_normalization(real_dataset, tmp_path, t
 
 
 @pytest.mark.parametrize("arm,split,count,scale", [
-    ("diol", "diol", 2, 1), ("output", "centers", 6, 1),
-    ("diol", "diol", 1, .5), ("output", "centers", 3, .5),
-    ("diol", "diol", 1, .25), ("output", "centers", 3, .25),
+    ("diol", "diol", 2, 1), ("output", "independent", 6, 1),
+    ("diol", "diol", 1, .5), ("output", "independent", 3, .5),
+    ("diol", "diol", 1, .25), ("output", "independent", 3, .25),
 ])
 def test_normalization_uses_only_arm_training_prefix_and_never_heldout(
-    tmp_path, tiny_config, cache_bundle, arm, split, count, scale,
+    tmp_path, tiny_config, array_bundle, arm, split, count, scale,
 ):
     tiny_config["scales"] = [scale]
     if scale == .25:
         tiny_config["base_diol_triples"] = 4
     first_output = tmp_path / "first"
-    call_job(tiny_config, cache_bundle, first_output, arm, scale=scale, max_new_epochs=0)
+    call_job(tiny_config, array_bundle, first_output, arm, scale=scale, max_new_epochs=0)
     first = json.loads((job_dir(first_output, arm, scale) / "protocol.json").read_text())["protocol"]["normalization"]
-    cache = cache_bundle[0]
+    cache = array_bundle[0]
     for field_name, prefix in (("fields", "input"), ("states", "output")):
-        selected = np.load(cache / f"{split}_{field_name}.npy")[:count].astype(np.float64)
+        with np.load(cache / f"{split}.npz") as saved:
+            selected = saved[field_name][:count].astype(np.float64)
         assert first[f"{prefix}_mean"] == float(np.float32(selected.mean()))
         assert first[f"{prefix}_scale"] == pytest.approx(float(np.float32(max(selected.std(), 1e-6))), rel=2e-7)
     for heldout in ("validation", "test"):
-        for field_name in ("fields", "states"):
-            path = cache / f"{heldout}_{field_name}.npy"
-            np.save(path, np.load(path)*1e6 + 1e6)
+        path = cache / f"{heldout}.npz"
+        with np.load(path) as saved:
+            changed = {name: saved[name]*1e6 + 1e6 for name in ("fields", "states")}
+        np.savez(path, **changed)
     second_output = tmp_path / "changed_heldout"
-    call_job(tiny_config, cache_bundle, second_output, arm, scale=scale, max_new_epochs=0)
+    call_job(tiny_config, array_bundle, second_output, arm, scale=scale, max_new_epochs=0)
     second = json.loads((job_dir(second_output, arm, scale) / "protocol.json").read_text())["protocol"]["normalization"]
     assert first == second
 
@@ -196,16 +177,16 @@ def test_normalization_uses_only_arm_training_prefix_and_never_heldout(
 @pytest.mark.parametrize("arm", ["diol", "output"])
 @pytest.mark.parametrize("scale", [.25, .5, 1])
 def test_full_training_equals_epoch_capped_resume_and_completed_rerun_does_no_step(
-    tmp_path, tiny_config, cache_bundle, arm, scale, monkeypatch,
+    tmp_path, tiny_config, array_bundle, arm, scale, monkeypatch,
 ):
     tiny_config["scales"] = [scale]
     if scale == .25:
         tiny_config["base_diol_triples"] = 4
     full_root, resume_root = tmp_path / "full", tmp_path / "resume"
-    full = call_job(tiny_config, cache_bundle, full_root, arm, scale=scale)
-    partial = call_job(tiny_config, cache_bundle, resume_root, arm, scale=scale, max_new_epochs=1)
+    full = call_job(tiny_config, array_bundle, full_root, arm, scale=scale)
+    partial = call_job(tiny_config, array_bundle, resume_root, arm, scale=scale, max_new_epochs=1)
     assert partial["status"] == "training" and partial["completed_epochs"] == 1
-    resumed = call_job(tiny_config, cache_bundle, resume_root, arm, scale=scale)
+    resumed = call_job(tiny_config, array_bundle, resume_root, arm, scale=scale)
     assert full["status"] == resumed["status"] == "complete"
     assert full["completed_epochs"] == resumed["completed_epochs"] == 3
     assert full["best_epoch"] == resumed["best_epoch"]
@@ -228,14 +209,14 @@ def test_full_training_equals_epoch_capped_resume_and_completed_rerun_does_no_st
         raise AssertionError("An already complete model must not take optimizer steps")
 
     monkeypatch.setattr(torch.optim.Adam, "step", no_optimizer_step)
-    repeated = call_job(tiny_config, cache_bundle, resume_root, arm, scale=scale)
+    repeated = call_job(tiny_config, array_bundle, resume_root, arm, scale=scale)
     assert repeated == resumed
 
 
 @pytest.mark.parametrize("damage", ["history", "epoch", "checkpoint_protocol", "config", "disk_protocol"])
-def test_incompatible_or_corrupt_resume_is_rejected(tmp_path, tiny_config, cache_bundle, damage, monkeypatch):
+def test_incompatible_or_corrupt_resume_is_rejected(tmp_path, tiny_config, array_bundle, damage, monkeypatch):
     output = tmp_path / "run"
-    call_job(tiny_config, cache_bundle, output, "output", max_new_epochs=1)
+    call_job(tiny_config, array_bundle, output, "output", max_new_epochs=1)
     root = job_dir(output, "output")
     if damage == "config":
         tiny_config = deepcopy(tiny_config)
@@ -259,15 +240,15 @@ def test_incompatible_or_corrupt_resume_is_rejected(tmp_path, tiny_config, cache
 
     monkeypatch.setattr(torch.optim.Adam, "step", no_optimizer_step)
     with pytest.raises(ValueError, match="protocol|epoch/history"):
-        call_job(tiny_config, cache_bundle, output, "output")
+        call_job(tiny_config, array_bundle, output, "output")
 
 
 @pytest.mark.parametrize("arm", ["diol", "output"])
 def test_completed_last_checkpoint_recovers_missing_metrics_without_training(
-    tmp_path, tiny_config, cache_bundle, arm, monkeypatch,
+    tmp_path, tiny_config, array_bundle, arm, monkeypatch,
 ):
     output = tmp_path / "run"
-    expected = call_job(tiny_config, cache_bundle, output, arm)
+    expected = call_job(tiny_config, array_bundle, output, arm)
     root = job_dir(output, arm)
     saved_last = load_torch(root / "last.pt")
     (root / "metrics.json").unlink()
@@ -276,29 +257,13 @@ def test_completed_last_checkpoint_recovers_missing_metrics_without_training(
         raise AssertionError("All epochs are already committed; only final metrics need recovery")
 
     monkeypatch.setattr(torch.optim.Adam, "step", no_optimizer_step)
-    recovered = call_job(tiny_config, cache_bundle, output, arm)
+    recovered = call_job(tiny_config, array_bundle, output, arm)
     assert recovered["status"] == "complete"
     assert recovered["completed_epochs"] == tiny_config["epochs"]
     assert recovered["best_epoch"] == expected["best_epoch"]
     assert recovered["test"] == expected["test"]
     assert recovered["best_checkpoint_sha256"] == file_sha256(root / "best.pt")
     assert_nested_equal(load_torch(root / "last.pt"), saved_last)
-
-
-@pytest.mark.parametrize("scale,name,count", [
-    (.5, "training_nrd_x0_5.json", 512), (.25, "training_nrd_x0_25.json", 256),
-])
-def test_fractional_config_differs_only_in_selected_scale(scale, name, count):
-    original = json.loads(train_fno.DEFAULT_CONFIG.read_text(encoding="utf-8"))
-    fractional = json.loads(train_fno.DEFAULT_CONFIG.with_name(name).read_text(encoding="utf-8"))
-    expected = deepcopy(original)
-    expected["scales"] = [scale]
-    assert fractional == expected
-    validated = train_utility.validate_training_config(fractional)
-    assert scaled_triple_count(validated["base_diol_triples"], scale) == count
-    assert validated["epochs"] == 500
-    assert validated["validation_triples"] == 512 and validated["test_triples"] == 64
-    assert len(validated["seeds"]) == 5
 
 
 @pytest.mark.parametrize("value", [True, False, float("nan"), float("inf"), -float("inf"),
@@ -333,14 +298,14 @@ def test_scale_canonicalization_and_exact_integer_counts(tiny_config):
     assert type(tiny_config["scales"][0]) is float
 
 
-@pytest.mark.parametrize("arm,split", [("diol", "diol"), ("output", "centers")])
+@pytest.mark.parametrize("arm,split", [("diol", "diol"), ("output", "independent")])
 @pytest.mark.parametrize("scale,larger_scale,triples,steps", [(.25, .5, 256, 16), (.5, 1, 512, 32)])
 def test_fractional_uses_nested_prefix_integer_sizes_and_expected_steps(
-    tmp_path, tiny_config, cache_bundle, arm, split, monkeypatch, scale, larger_scale, triples, steps,
+    tmp_path, tiny_config, array_bundle, arm, split, monkeypatch, scale, larger_scale, triples, steps,
 ):
     config = deepcopy(tiny_config)
     config.update(scales=[scale, larger_scale], base_diol_triples=1024, batch_triples=16, batch_points=48)
-    original_load = data_utility.load_arrays
+    original_load = fixture_arrays
     observed = []
     rng = np.random.default_rng(12)
     dimensions = (3072, 5, 5) if arm == "output" else (1024, 3, 5, 5)
@@ -356,10 +321,10 @@ def test_fractional_uses_nested_prefix_integer_sizes_and_expected_steps(
             return fields[:count].copy(), states[:count].copy()
         return original_load(cache, selected_split, count)
 
-    monkeypatch.setattr(data_utility, "load_arrays", load_selected)
+    monkeypatch.setattr(sys.modules[__name__], "fixture_arrays", load_selected)
     root = tmp_path / "training"
-    call_job(config, cache_bundle, root, arm, scale=scale, max_new_epochs=0)
-    call_job(config, cache_bundle, root, arm, scale=float(larger_scale), max_new_epochs=0)
+    call_job(config, array_bundle, root, arm, scale=scale, max_new_epochs=0)
+    call_job(config, array_bundle, root, arm, scale=float(larger_scale), max_new_epochs=0)
     half = json.loads((job_dir(root, arm, scale) / "protocol.json").read_text())["protocol"]
     full = json.loads((job_dir(root, arm, larger_scale) / "protocol.json").read_text())["protocol"]
     assert half["training_samples"] == (3*triples if arm == "output" else triples)
@@ -400,10 +365,10 @@ def _older_frozen_source(root):
 
 
 def test_completed_old_source_reuse_is_read_only_and_preserves_provenance(
-    tmp_path, tiny_config, cache_bundle, monkeypatch,
+    tmp_path, tiny_config, array_bundle, monkeypatch,
 ):
     output = tmp_path / "completed"
-    call_job(tiny_config, cache_bundle, output, "diol")
+    call_job(tiny_config, array_bundle, output, "diol")
     root = job_dir(output, "diol")
     expected = _older_frozen_source(root)
     snapshot = {path.name: (path.read_bytes(), path.stat().st_mtime_ns) for path in root.iterdir()}
@@ -415,23 +380,23 @@ def test_completed_old_source_reuse_is_read_only_and_preserves_provenance(
     monkeypatch.setattr(train_utility, "atomic_write_json", forbidden)
     monkeypatch.setattr(train_utility, "atomic_torch_save", forbidden)
     monkeypatch.setattr(torch.optim.Adam, "step", forbidden)
-    assert call_job(tiny_config, cache_bundle, output, "diol", scale=1.) == expected
+    assert call_job(tiny_config, array_bundle, output, "diol", scale=1.) == expected
     assert {path.name: (path.read_bytes(), path.stat().st_mtime_ns) for path in root.iterdir()} == snapshot
 
 
 @pytest.mark.parametrize("change", ["config", "data", "environment", "envelope_hash", "best_bytes", "metrics", "history"])
 def test_completed_compatibility_rejects_non_source_changes(
-    tmp_path, tiny_config, cache_bundle, monkeypatch, change,
+    tmp_path, tiny_config, array_bundle, monkeypatch, change,
 ):
     output = tmp_path / "completed"
-    call_job(tiny_config, cache_bundle, output, "output")
+    call_job(tiny_config, array_bundle, output, "output")
     root = job_dir(output, "output")
     _older_frozen_source(root)
     if change == "config":
         tiny_config["optimizer"]["weight_decay"] *= 2
     elif change == "data":
-        cache, fingerprint, physical = cache_bundle
-        cache_bundle = (cache, {**fingerprint, "manifest_sha256": "changed"}, physical)
+        cache, fingerprint, physical = array_bundle
+        array_bundle = (cache, {**fingerprint, "manifest_sha256": "changed"}, physical)
     elif change == "environment":
         monkeypatch.setattr(train_utility.platform, "python_version", lambda: "different-version")
     elif change == "envelope_hash":
@@ -448,12 +413,12 @@ def test_completed_compatibility_rejects_non_source_changes(
         history = json.loads((root / "history.json").read_text())
         atomic_write_json(root / "history.json", history[:-1])
     with pytest.raises(ValueError, match="protocol|checksum|metadata|history"):
-        call_job(tiny_config, cache_bundle, output, "output")
+        call_job(tiny_config, array_bundle, output, "output")
 
 
-def test_partial_job_cannot_resume_across_source_hashes(tmp_path, tiny_config, cache_bundle, monkeypatch):
+def test_partial_job_cannot_resume_across_source_hashes(tmp_path, tiny_config, array_bundle, monkeypatch):
     output = tmp_path / "partial"
-    call_job(tiny_config, cache_bundle, output, "diol", max_new_epochs=1)
+    call_job(tiny_config, array_bundle, output, "diol", max_new_epochs=1)
     original_sha = train_utility.file_sha256
 
     def different_source(path):
@@ -461,11 +426,11 @@ def test_partial_job_cannot_resume_across_source_hashes(tmp_path, tiny_config, c
 
     monkeypatch.setattr(train_utility, "file_sha256", different_source)
     with pytest.raises(ValueError, match="protocol changed"):
-        call_job(tiny_config, cache_bundle, output, "diol")
+        call_job(tiny_config, array_bundle, output, "diol")
 
 
 @pytest.mark.parametrize("scale", [.25, .5])
-def test_fractional_status_does_not_overwrite_prior_summaries(tmp_path, tiny_config, cache_bundle, monkeypatch, scale):
+def test_fractional_status_does_not_overwrite_prior_summaries(tmp_path, tiny_config, array_bundle, monkeypatch, scale):
     tiny_config["scales"] = [scale]
     if scale == .25:
         tiny_config["base_diol_triples"] = 4
@@ -478,10 +443,10 @@ def test_fractional_status_does_not_overwrite_prior_summaries(tmp_path, tiny_con
     if scale == .25:
         half_summary.write_text('{"status":"complete","scope":"x0.5"}', encoding="utf-8")
         half_before = half_summary.read_bytes(), half_summary.stat().st_mtime_ns
-    cache, fingerprint, physical = cache_bundle
+    cache, fingerprint, physical = array_bundle
     monkeypatch.setattr(train_fno, "authenticate_subsets", lambda *a, **k:
                         ({"fixture": True, "plan_hash": "f" * 64}, physical, fingerprint))
-    monkeypatch.setattr(train_utility, "load_subset_arrays", subset_reader_for_cache(tiny_config, cache))
+    monkeypatch.setattr(train_utility, "load_subset_arrays", subset_reader_for_fixture(tiny_config, cache))
     result = train_fno.run_training(tiny_config, tmp_path / "ignored", output, device="cpu", max_new_epochs=0)
     assert result["status"] == "partial"
     assert (output / f"training_status_x{scale_label(scale)}.json").exists()
@@ -491,11 +456,9 @@ def test_fractional_status_does_not_overwrite_prior_summaries(tmp_path, tiny_con
 
 
 def test_cli_accepts_fractional_scales_and_canonicalizes_integer_float(capsys):
-    half = train_fno.DEFAULT_CONFIG.with_name("training_nrd_x0_5.json")
-    train_fno.main(["--config", str(half), "--all", "--scale", "0.5", "--dry-run"])
+    train_fno.main(["--all", "--scale", "0.5", "--dry-run"])
     assert json.loads(capsys.readouterr().out)["selection"]["scales"] == [.5]
-    quarter = train_fno.DEFAULT_CONFIG.with_name("training_nrd_x0_25.json")
-    train_fno.main(["--config", str(quarter), "--all", "--scale", "0.25", "--dry-run"])
+    train_fno.main(["--all", "--scale", "0.25", "--dry-run"])
     assert json.loads(capsys.readouterr().out)["selection"]["scales"] == [.25]
     train_fno.main(["--all", "--scale", "1.0", "--dry-run"])
     selection = json.loads(capsys.readouterr().out)["selection"]["scales"]
@@ -507,30 +470,31 @@ def test_cli_accepts_fractional_scales_and_canonicalizes_integer_float(capsys):
 
 
 def test_default_subset_config_preserves_mathematics_and_selects_four_finished_scales():
-    original = json.loads(train_fno.DEFAULT_CONFIG.with_name("training_nrd.json").read_text())
-    expected = {**original, "scales": [.25, .5, 1, 2]}
-    assert json.loads(train_fno.DEFAULT_CONFIG.read_text()) == expected
+    current = json.loads(train_fno.DEFAULT_CONFIG.read_text())
+    assert current["scales"] == [.25, .5, 1, 2]
+    assert current["epochs"] == 500 and len(current["seeds"]) == 5
+    assert current["training_dataset_contract"] == train_utility.M3_DATASET_CONTRACT
 
 
-def test_completed_schedule_change_reuses_identical_job_without_writing(tmp_path, tiny_config, cache_bundle, monkeypatch):
+def test_completed_schedule_change_reuses_identical_job_without_writing(tmp_path, tiny_config, array_bundle, monkeypatch):
     output = tmp_path / "complete_schedule"
-    expected = call_job(tiny_config, cache_bundle, output, "diol")
+    expected = call_job(tiny_config, array_bundle, output, "diol")
     root = job_dir(output, "diol")
     before = {path.name: path.read_bytes() for path in root.iterdir()}
     expanded = deepcopy(tiny_config)
     expanded["scales"] = [.5, 1]
     monkeypatch.setattr(torch.optim.Adam, "step", lambda *a, **k: pytest.fail("Completed job cannot retrain"))
     monkeypatch.setattr(train_utility, "atomic_write_json", lambda *a, **k: pytest.fail("Completed job cannot rewrite metadata"))
-    assert call_job(expanded, cache_bundle, output, "diol") == expected
+    assert call_job(expanded, array_bundle, output, "diol") == expected
     assert {path.name: path.read_bytes() for path in root.iterdir()} == before
     expanded["scales"] = [.5]
     with pytest.raises(ValueError, match="not part"):
-        call_job(expanded, cache_bundle, output, "diol", scale=1)
+        call_job(expanded, array_bundle, output, "diol", scale=1)
 
 
-def test_completed_schedule_must_contain_saved_actual_scale(tmp_path, tiny_config, cache_bundle):
+def test_completed_schedule_must_contain_saved_actual_scale(tmp_path, tiny_config, array_bundle):
     output = tmp_path / "invalid_saved_schedule"
-    call_job(tiny_config, cache_bundle, output, "diol")
+    call_job(tiny_config, array_bundle, output, "diol")
     root = job_dir(output, "diol")
     envelope = json.loads((root / "protocol.json").read_text())
     expected = deepcopy(envelope["protocol"])
@@ -545,7 +509,6 @@ def test_materialized_subsets_train_both_arms_and_resume_without_cache(real_data
     from script.NRD import data_utility
     subsets = tmp_path / "explicit_subsets"
     build_subsets(real_dataset, subsets, scales=(1,), base_diol_triples=2, validation_triples=2, test_triples=2)
-    monkeypatch.setattr(data_utility, "prepare_cache", lambda *a, **k: pytest.fail("Training cannot create or read a cache"))
     output = tmp_path / "trained"
     first = train_fno.run_training(tiny_config, real_dataset, output, device="cpu", subsets_dir=subsets, max_new_epochs=1)
     assert first["status"] == "partial"
@@ -575,24 +538,21 @@ def test_missing_materialized_subsets_fail_before_job_or_output(tmp_path, tiny_c
     assert not output.exists()
 
 
-def test_completed_cache_training_reuses_materialized_subsets_without_rewriting_jobs(real_dataset, tmp_path, tiny_config, monkeypatch):
-    from script.NRD import data_utility
-    cache, fingerprint, physical = data_utility.prepare_cache(real_dataset, tmp_path / "old_cache")
-    output = tmp_path / "legacy_complete"
+def test_completed_source_change_reuses_materialized_subsets_without_rewriting_jobs(real_dataset, tmp_path, tiny_config, monkeypatch):
+    subsets = tmp_path / "saved_subsets"
+    build_subsets(real_dataset, subsets, scales=(.5, 1), base_diol_triples=2, validation_triples=2, test_triples=2)
+    output = tmp_path / "complete"
+    train_fno.run_training(tiny_config, real_dataset, output, device="cpu", subsets_dir=subsets)
     for arm in ("diol", "output"):
-        call_job(tiny_config, (cache, fingerprint, physical), output, arm)
         _older_frozen_source(job_dir(output, arm))
     snapshot = {str(path): (path.read_bytes(), path.stat().st_mtime_ns)
                 for path in (output / "x1").rglob("*") if path.is_file()}
-    subsets = tmp_path / "saved_subsets"
-    build_subsets(real_dataset, subsets, scales=(.5, 1), base_diol_triples=2, validation_triples=2, test_triples=2)
     expanded = deepcopy(tiny_config)
     expanded["scales"] = [.5, 1]
-    monkeypatch.setattr(data_utility, "prepare_cache", lambda *a, **k: pytest.fail("Subsets must not use the old cache"))
-    monkeypatch.setattr(torch.optim.Adam, "step", lambda *a, **k: pytest.fail("Legacy completed jobs cannot retrain"))
+    monkeypatch.setattr(torch.optim.Adam, "step", lambda *a, **k: pytest.fail("Completed jobs cannot retrain"))
     result = train_fno.run_training(expanded, real_dataset, output, device="cpu", scales=[1], subsets_dir=subsets)
     assert result["status"] == "complete"
-    assert result["dataset_fingerprint"] == fingerprint
+    assert result["dataset_fingerprint"] == data_utility.authenticate_dataset(real_dataset)[2]
     assert snapshot == {path: (Path(path).read_bytes(), Path(path).stat().st_mtime_ns) for path in snapshot}
 
 

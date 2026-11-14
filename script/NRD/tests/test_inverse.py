@@ -82,15 +82,12 @@ def test_tiny_real_map_gradient_cache_and_optimization_decrease(tiny_config):
                   objective.value_and_grad(xi-h*direction)[0])/(2*h)
     assert gradient @ direction == pytest.approx(difference, rel=2e-7, abs=1e-7)
     initial_cost = objective.value_and_grad(np.zeros(prior.dimension))[0]
-    selected, report = inverse.solve_map(objective, master_seed=5, starts=1, maxiter=20)
-    final_cost, final_gradient = objective.value_and_grad(selected)
+    result = inverse.minimize_newton_cg(objective, np.zeros(prior.dimension), maxiter=20)
+    final_cost, final_gradient = objective.value_and_grad(result.x)
     assert final_cost < 0.5*initial_cost
     assert np.isfinite(final_gradient).all()
-    assert report["optimization_settings"]["starts"] == 1
-    assert report["optimization_settings"]["initialization"] == "zero_then_keyed_standard_normal"
-    assert report["global_optimum_certified"] is False
-    assert report["starts"][0]["objective"] == pytest.approx(final_cost)
-    assert report["total_forward_calls"] == objective.forward_calls
+    assert result.fun == pytest.approx(final_cost)
+    assert result.nfev <= objective.forward_calls
 
 
 @pytest.mark.parametrize("sigma", [0.0, -0.1, np.nan, np.inf, 1e-200, 1e200])
@@ -109,14 +106,11 @@ def test_map_rejects_inconsistent_or_nonfinite_observation_matrix():
         inverse.MAPObjective(None, prior, sparse.eye(3), [0, np.nan, 0], 0.1)
 
 
-@pytest.mark.parametrize("kwargs", [dict(starts=0), dict(starts=1.5), dict(maxiter=0),
-                                    dict(gtol=0), dict(gtol=np.nan), dict(master_seed=-1)])
-def test_map_settings_rejected_before_objective_evaluation(kwargs):
+@pytest.mark.parametrize("settings", [dict(maxiter=0), dict(maxiter=1.5), dict(gtol=0), dict(gtol=np.nan)])
+def test_map_settings_rejected_before_objective_evaluation(settings):
     objective = SimpleNamespace(prior=SimpleNamespace(dimension=3))
-    settings = dict(master_seed=2, starts=1, maxiter=5)
-    settings.update(kwargs)
     with pytest.raises(ValueError):
-        inverse.solve_map(objective, **settings)
+        inverse.minimize_newton_cg(objective, np.zeros(3), **settings)
 
 
 def test_forward_failure_aborts_without_selecting_an_alternative():
@@ -127,7 +121,7 @@ def test_forward_failure_aborts_without_selecting_an_alternative():
     prior = SimpleNamespace(dimension=3, decode=lambda xi: xi)
     objective = inverse.MAPObjective(FailingSolver(), prior, sparse.eye(3), np.ones(3), 0.1)
     with pytest.raises(RuntimeError, match="Injected Newton failure"):
-        inverse.solve_map(objective, master_seed=5, starts=2, maxiter=2)
+        inverse.minimize_newton_cg(objective, np.zeros(prior.dimension), maxiter=2)
     assert objective.forward_calls == 1
     assert objective._xi is None
 
@@ -143,23 +137,20 @@ def test_inverse_bundle_authenticates_protocol_and_all_scientific_fields(tmp_pat
 
 
 def test_tiny_generated_inverse_passes_reference_cli_with_configured_iteration_limit(tmp_path, tiny_config):
-    from script.NRD.generate_data import run_generation
+    from script.NRD.generate_data import generate_inverse_observations
 
-    config = tiny_config
-    config["data"].update(center_pool_size=2, centers_with_neighbors=1,
-                          validation_triples=1, test_centers=1, shard_size=1,
-                          training_forward_labels=4)
+    config = inverse.configure_inverse(tiny_config)
     config["inverse"]["maxiter"] = 2
     root, output = tmp_path / "generated", tmp_path / "map"
-    generated = run_generation(config, root, stages=["inverse"])
+    generated = generate_inverse_observations(config, root)
     assert generated["new_forward_solves"] == 1
-    inverse._inverse_main(["--data-dir", str(root), "--output-dir", str(output)])
-    report = json.loads((output / "report.json").read_text())
-    assert report["generation_protocol_hash"] == generated["protocol_hash"]
+    report = inverse.main(["reference", "--data-dir", str(root), "--output-dir", str(output), "--quiet"])
+    protocol = json.loads((output / "protocol.json").read_text())["protocol"]
+    assert protocol["inverse_data"]["generation_protocol_hash"] == generated["protocol_hash"]
     assert report["optimization_settings"]["maxiter"] == 2
-    assert report["optimization_settings"]["starts"] == 1
-    assert report["planned_comparison_starts"] == 8
-    assert report["matches_planned_start_count"] is False
+    assert report["optimization_settings"]["starts"] == 8
+    assert report["completed_starts"] == 8
+    assert report["new_observation_forward_calls"] == 0
     with np.load(output / "map.npz", allow_pickle=False) as result:
         assert result["xi"].shape == (25,)
         assert result["state"].shape == (5, 5)
@@ -193,7 +184,7 @@ def test_inverse_cli_rejects_bad_provenance_before_constructing_solver(
 
     monkeypatch.setattr(inverse, "make_solver", forbidden_solver)
     with pytest.raises(ValueError):
-        inverse._inverse_main(["--data-dir", str(root), "--output-dir", str(output)])
+        inverse.main(["reference", "--data-dir", str(root), "--output-dir", str(output), "--quiet"])
     assert not output.exists()
 
 

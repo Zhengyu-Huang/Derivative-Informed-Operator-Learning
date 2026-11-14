@@ -331,134 +331,19 @@ def test_ensemble_problem_uses_sample_standard_deviations(
     np.testing.assert_allclose(problem.constraints(design), expected_constraints, rtol=1e-5)
 
 
-def test_variant_starts_and_fingerprint(tmp_path: Path) -> None:
-    settings = optimize_risk.SearchSettings(risk_multiplier=2.0)
+def test_registered_starts_and_fingerprint(tmp_path: Path) -> None:
     np.testing.assert_array_equal(optimize_risk.starts(7), optimize_risk.starts())
     inputs = replace(_dummy_inputs(tmp_path),
                      train_sha256={(1, "diol"): "train"},
                      checkpoint_sha256={(1, "diol"): ("weight",) * 5})
-    original = optimize_risk._fingerprint(inputs, 1, "diol")
-    variant = optimize_risk._fingerprint(inputs, 1, "diol", settings)
-    assert original["starts"] == 8 and original["risk_multiplier"] == 3.0
-    assert original["constraints"].startswith("mean(CL)-3*sample_std(CL)")
-    assert variant["starts"] == 8 and variant["risk_multiplier"] == 2.0
-    assert variant["constraints"].startswith("mean(CL)-2*sample_std(CL)")
+    fingerprint = optimize_risk._fingerprint(inputs, 1, "diol")
+    assert fingerprint["starts"] == 8 and fingerprint["risk_multiplier"] == 3.0
+    assert fingerprint["constraints"].startswith("mean(CL)-3*sample_std(CL)")
     with pytest.raises(ValueError, match="sobol_starts"):
         optimize_risk.SearchSettings(sobol_starts=64)
-    with pytest.raises(ValueError, match="risk_multiplier"):
-        optimize_risk.SearchSettings(risk_multiplier=float("nan"))
-
-
-def _frozen_imported_eight(root: Path) -> tuple[Path, optimize_risk.Inputs]:
-    """Make an eight-start 2σ freeze whose recorded old source does not exist."""
-    destination = root / "eight_2sigma"
-    settings = optimize_risk.SearchSettings(risk_multiplier=2.0)
-    inputs = replace(
-        _dummy_inputs(root),
-        train_sha256={(scale, arm): f"train-{scale}-{arm}"
-                      for scale in optimize_risk.SCALES for arm in optimize_risk.ARMS},
-        checkpoint_sha256={(scale, arm): (f"weight-{scale}-{arm}",) * 5
-                           for scale in optimize_risk.SCALES for arm in optimize_risk.ARMS},
-    )
-    rows = [_record(index, objective=0.2, feasible=True, converged=True)
-            for index in range(8)]
-    for row in rows:
-        drag = 0.02
-        lift = 0.4
-        moment = 0.03
-        std = 1.0e-8  # The numerical floor for identical members.
-        robust_drag = drag + 2 * std
-        conservative_lift = lift - 2 * std
-        conservative_moment = moment - 2 * std
-        row["surrogate"].update({
-            "member_drag": [drag] * 5, "member_lift": [lift] * 5,
-            "member_moment_z": [moment] * 5,
-            "mean_drag": drag, "std_drag": std, "robust_drag": robust_drag,
-            "mean_lift": lift, "std_lift": std,
-            "conservative_lift": conservative_lift,
-            "mean_moment_z": moment, "std_moment_z": std,
-            "conservative_moment_z": conservative_moment,
-            "maximum_thickness": 0.13,
-            "cp_surface_relative_l1_disagreement": 0.01,
-            "objective": robust_drag / optimize_risk.DRAG_SCALE,
-            "scaled_margins": [
-                (conservative_lift - 0.327) / 0.327,
-                conservative_moment / 0.03,
-                (0.13 - 0.12) / 0.12,
-            ],
-        })
-    for scale in optimize_risk.SCALES:
-        for arm in optimize_risk.ARMS:
-            document = {
-                "fingerprint": optimize_risk._fingerprint(inputs, scale, arm, settings),
-                "strategy": "mean_std",
-                "objective": "mean(CD)+2*sample_std(CD)",
-                "su2_calls_during_search": 0,
-                "nearest_training_data_queries_during_search": 0,
-                "selected_start_index": optimize_risk.select_record(rows),
-                "records": deepcopy(rows),
-                "imported_prefix": {
-                    "source_root": str(root / "deleted_old_source"),
-                    "source_global_freeze_sha256": "a" * 64,
-                    "source_search_sha256": (f"{scale}{int(arm == 'output')}" * 32),
-                    "source_starts": 65,
-                    "imported_start_indices": list(range(8)),
-                },
-            }
-            optimize_risk._write_json_atomic(
-                optimize_risk._group_dir(destination, scale, arm) / "search.json", document)
-    optimize_risk._write_json_atomic(
-        destination / "frozen_searches.json",
-        optimize_risk._expected_freeze(destination, inputs, settings),
-    )
-    return destination, inputs
-
-
-def test_imported_eight_freeze_validates_without_historical_source(tmp_path: Path) -> None:
-    destination, inputs = _frozen_imported_eight(tmp_path)
-    settings = optimize_risk.SearchSettings(risk_multiplier=2.0)
-    assert not (tmp_path / "deleted_old_source").exists()
-    frozen = optimize_risk._load_frozen(destination, inputs, settings)
-    assert frozen == optimize_risk._load_frozen(destination, inputs, settings)
-    assert frozen["sobol_starts"] == 7 and frozen["risk_multiplier"] == 2.0
-    assert len(frozen["searches"]) == 4
-    recorded = {
-        (scale, arm): optimize_risk._read_json(
-            optimize_risk._group_dir(destination, scale, arm) / "search.json")
-        for scale in optimize_risk.SCALES for arm in optimize_risk.ARMS
-    }
-    provenance = optimize_risk._validate_import_provenance(recorded, settings)
-    assert provenance is not None
-    assert provenance["source_files_required"] is False
-    assert provenance["source_starts_recorded"] == 65
-    with pytest.raises(ValueError, match="Search does not match"):
-        optimize_risk._load_frozen(destination, inputs,
-                                   optimize_risk.SearchSettings(risk_multiplier=3.0))
-
-
-def test_imported_eight_rejects_changed_embedded_statistics(tmp_path: Path) -> None:
-    destination, inputs = _frozen_imported_eight(tmp_path)
-    search_path = optimize_risk._group_dir(destination, 1, "diol") / "search.json"
-    document = optimize_risk._read_json(search_path)
-    document["records"][0]["surrogate"]["robust_drag"] += 0.01
-    optimize_risk._write_json_atomic(search_path, document)
-    with pytest.raises(ValueError, match="ensemble statistics"):
-        optimize_risk._load_frozen(destination, inputs,
-                                   optimize_risk.SearchSettings(risk_multiplier=2.0))
-
-
-def test_imported_eight_rejects_changed_provenance_even_with_rewritten_search_hash(
-    tmp_path: Path,
-) -> None:
-    destination, inputs = _frozen_imported_eight(tmp_path)
-    changed = optimize_risk._group_dir(destination, 1, "diol") / "search.json"
-    document = optimize_risk._read_json(changed)
-    document["imported_prefix"]["source_global_freeze_sha256"] = "b" * 64
-    optimize_risk._write_json_atomic(changed, document)
-    with pytest.raises(ValueError, match="inconsistent historical source"):
-        optimize_risk._expected_freeze(
-            destination, inputs, optimize_risk.SearchSettings(risk_multiplier=2.0)
-        )
+    for multiplier in (2., float("nan")):
+        with pytest.raises(ValueError, match="risk_multiplier"):
+            optimize_risk.SearchSettings(risk_multiplier=multiplier)
 
 
 def test_global_freeze_detects_one_changed_search(tmp_path: Path,
@@ -488,130 +373,6 @@ def test_global_freeze_detects_one_changed_search(tmp_path: Path,
         optimize_risk._load_frozen(tmp_path, inputs)
 
 
-def test_verify_requires_complete_freeze_before_su2(tmp_path: Path,
-                                                    monkeypatch: pytest.MonkeyPatch) -> None:
-    """A verify request without frozen searches cannot instantiate SU2."""
-    from script.NACA import data_utility
-
-    calls: list[object] = []
-    monkeypatch.setattr(data_utility, "SU2EndpointRunner",
-                        lambda *args, **kwargs: calls.append((args, kwargs)))
-    with pytest.raises(FileNotFoundError, match="freeze all twelve"):
-        optimize_risk.verify(tmp_path, _dummy_inputs(tmp_path))
-    assert calls == []
-
-
-def test_verify_rejects_su2_assets_changed_since_generation(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from script.NACA import data_utility
-
-    assets = {}
-    for name in ("template", "mesh", "SU2_DEF", "SU2_CFD"):
-        path = tmp_path / name
-        path.write_bytes(name.encode())
-        assets[name] = path
-    inputs = replace(_dummy_inputs(tmp_path), config={"su2": {}},
-                     generation_source_hashes={name: "0" * 64 for name in assets})
-    frozen = {"searches": {str(scale): {
-        arm: {"selected_candidate": ({"start_index": 0} if scale == 1 and arm == "diol"
-                                     else None)} for arm in optimize_risk.ARMS
-    } for scale in optimize_risk.SCALES}}
-    optimize_risk._write_json_atomic(tmp_path / "optimization_risk/frozen_searches.json", frozen)
-    monkeypatch.setattr(optimize_risk, "_load_frozen", lambda *_: frozen)
-    monkeypatch.setattr(data_utility, "SU2EndpointRunner", lambda *_: type("Runner", (), {
-        "template_path": assets["template"], "mesh_path": assets["mesh"],
-        "su2_def": assets["SU2_DEF"], "su2_cfd": assets["SU2_CFD"],
-    })())
-    monkeypatch.setattr(optimize_risk, "_verify_group",
-                        lambda *_: pytest.fail("Changed SU2 assets reached selected candidate"))
-    with pytest.raises(ValueError, match="differ from generation protocol"):
-        optimize_risk.verify(tmp_path / "optimization_risk", inputs)
-
-
-def test_quality_failure_is_recorded_without_replacement(tmp_path: Path) -> None:
-    """Rerunning verification must retain the one frozen failed candidate."""
-    inputs = _dummy_inputs(tmp_path)
-    candidate = {"start_index": 0, "physical_design_variables": [0.0] * 38}
-    directory = optimize_risk._group_dir(tmp_path, 1, "diol")
-    search_path = directory / "search.json"
-    optimize_risk._write_json_atomic(search_path, {
-        "selected_start_index": 0, "records": [candidate],
-    })
-    frozen = {"searches": {"1": {"diol": {
-        "search_sha256": optimize_risk._sha256(search_path),
-        "selected_candidate": candidate,
-    }}}}
-    optimize_risk._write_json_atomic(tmp_path / "frozen_searches.json", frozen)
-
-    class FailedRunner:
-        def __init__(self) -> None:
-            self.calls = 0
-
-        def run(self, design: np.ndarray, raw: Path) -> None:
-            self.calls += 1
-            np.testing.assert_array_equal(design, np.zeros(38))
-            raw.mkdir(parents=True)
-            raise RuntimeError("Flow residual -6 exceeds acceptance limit -8")
-
-    runner = FailedRunner()
-    first = optimize_risk._verify_group(tmp_path, inputs, frozen, 1, "diol",
-                                        lambda: runner)
-    second = optimize_risk._verify_group(tmp_path, inputs, frozen, 1, "diol",
-                                         lambda: pytest.fail("quality failure was retried"))
-    assert runner.calls == 1
-    assert first == second
-    assert first["result"]["verification_status"] == "quality_failed"
-    assert first["result"]["su2"]["residual_log10"] == -6.0
-    assert first["raw_attempt_directories"] == 1
-    assert (directory / "raw" / "attempt_000").is_dir()
-    with pytest.raises(ValueError, match="different inputs"):
-        optimize_risk._verify_group(
-            tmp_path, inputs, frozen, 1, "diol",
-            lambda: pytest.fail("changed asset retried SU2"),
-            {"mesh": "changed"},
-        )
-
-
-def test_solver_fault_remains_retryable_for_same_frozen_candidate(tmp_path: Path) -> None:
-    inputs = _dummy_inputs(tmp_path)
-    directory = optimize_risk._group_dir(tmp_path, 1, "diol")
-    candidate = {"start_index": 0, "physical_design_variables": [0.0] * 38}
-    search_path = directory / "search.json"
-    optimize_risk._write_json_atomic(search_path, {
-        "selected_start_index": 0, "records": [candidate],
-    })
-    frozen = {"searches": {"1": {"diol": {
-        "search_sha256": optimize_risk._sha256(search_path),
-        "selected_candidate": candidate,
-    }}}}
-    optimize_risk._write_json_atomic(tmp_path / "frozen_searches.json", frozen)
-
-    class FaultThenQualityFailure:
-        def __init__(self) -> None:
-            self.calls = 0
-
-        def run(self, design: np.ndarray, raw: Path) -> None:
-            self.calls += 1
-            raw.mkdir(parents=True)
-            if self.calls == 1:
-                raise RuntimeError("Command failed (1): SU2_CFD.exe; see flow.log")
-            raise RuntimeError(f"Invalid mesh cell area in {raw}")
-
-    runner = FaultThenQualityFailure()
-    with pytest.raises(RuntimeError, match="Command failed"):
-        optimize_risk._verify_group(tmp_path, inputs, frozen, 1, "diol", lambda: runner)
-    assert not (directory / "verification.json").exists()
-    assert not (directory / "verification_progress.json").exists()
-    assert (directory / "raw/attempt_000").is_dir()
-
-    completed = optimize_risk._verify_group(tmp_path, inputs, frozen, 1, "diol", lambda: runner)
-    assert runner.calls == 2
-    assert completed["result"]["verification_status"] == "quality_failed"
-    assert completed["result"]["start_index"] == 0
-    assert (directory / "raw/attempt_001").is_dir()
-
-
 def test_cli_dry_run_does_not_load_models_or_write_outputs(tmp_path: Path,
                                                           monkeypatch: pytest.MonkeyPatch,
                                                           capsys: pytest.CaptureFixture[str]) -> None:
@@ -634,8 +395,15 @@ def test_cli_dry_run_does_not_load_models_or_write_outputs(tmp_path: Path,
 @pytest.mark.parametrize("obsolete", [
     ["--sobol-starts", "64"],
     ["--import-prefix-from", "old_run"],
+    ["--risk-multiplier", "2"],
 ])
 def test_cli_rejects_removed_large_search_and_import_modes(obsolete: list[str]) -> None:
     with pytest.raises(SystemExit) as stopped:
         optimize_risk.build_parser().parse_args(["search", *obsolete])
+    assert stopped.value.code == 2
+
+
+def test_single_endpoint_verification_cli_is_removed():
+    with pytest.raises(SystemExit) as stopped:
+        optimize_risk.build_parser().parse_args(["verify"])
     assert stopped.value.code == 2

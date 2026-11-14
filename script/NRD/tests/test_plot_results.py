@@ -2,7 +2,6 @@
 import json
 import csv
 from pathlib import Path
-import shutil
 
 import numpy as np
 import pytest
@@ -94,196 +93,11 @@ def saved_results(tmp_path, monkeypatch):
     return make_saved_results(tmp_path, monkeypatch)
 
 
-def test_pde_only_inversion_still_works_and_surrogate_panels_require_frozen_hashes(saved_results, tmp_path):
-    reference, surrogate, _ = saved_results
-    original = plotting.inversion(reference, tmp_path / "pde_only", dpi=50)
-    assert [row["available"] for row in original["panels"]] == [True, True, False, False]
-    combined = plotting.inversion(reference, tmp_path / "combined", surrogate_results_dir=surrogate, scale=1, dpi=50)
-    assert all(row["available"] for row in combined["panels"])
-    assert combined["surrogate"]["scale"] == 1
-    for filename in combined["files"].values():
-        assert Path(filename).is_file()
-    with (surrogate / "x1/output/map.npz").open("ab") as stream:
-        stream.write(b"altered")
-    with pytest.raises(ValueError):
-        plotting.inversion(reference, tmp_path / "bad", surrogate_results_dir=surrogate, scale=1)
-
-
 def test_missing_comparison_products_are_reported_without_fabricating_figures(tmp_path):
     result = plotting.comparison(tmp_path / "no_data", tmp_path / "figures", scales=(1,), dpi=50)
     assert result["status"] == "partial" and result["files"] == {} and result["missing"]
     assert result["pde_solves"] == 0
     assert not list((tmp_path / "figures").glob("*.png"))
-
-
-def test_default_inversion_discovers_frozen_surrogates_and_never_hides_corruption(saved_results, tmp_path):
-    reference, surrogate, _ = saved_results
-    inferred = reference.parent / "optimization_map_8starts"
-    shutil.copytree(surrogate, inferred)
-    result = plotting.inversion(reference, tmp_path / "automatic", scale=1, dpi=40)
-    assert all(panel["available"] for panel in result["panels"])
-    assert result["surrogate"]["mode"] == "smoke"
-    with (inferred / "x1/diol/map.npz").open("ab") as stream:
-        stream.write(b"damaged")
-    with pytest.raises(ValueError):
-        plotting.inversion(reference, tmp_path / "automatic_bad", scale=1, dpi=40)
-
-
-@pytest.fixture
-def memberwise_inverse_results(tmp_path, monkeypatch):
-    """Authenticated-reader boundary fixture with unequal, cancelling field errors."""
-    from script.NRD import optimize_risk as optimization
-    reference, _, _ = make_saved_results(tmp_path, monkeypatch, scale=2, formal=True)
-    config = json.loads((reference / "protocol.json").read_text())["protocol"]["config"]
-    solver = plotting.make_solver(config)
-    nodes = solver.nodes
-    truth = np.broadcast_to(-4 + 6*nodes[:, None], (5, 5)).copy()
-    pde = 1 + .5*(nodes[:, None] + nodes[None, :])
-    perturbation = np.zeros((5, 5))
-    perturbation[0, 0], perturbation[2, 2] = 12., 1.
-    atomic_write_npz(reference / "observations.npz", log_diffusivity=truth)
-    atomic_write_npz(reference / "map.npz", log_diffusivity=pde, selected_start=np.asarray(0))
-    report = json.loads((reference / "report.json").read_text())
-    report["map_sha256"] = file_sha256(reference / "map.npz")
-    report["inputs"]["observations"]["sha256"] = file_sha256(reference / "observations.npz")
-    atomic_write_json(reference / "report.json", report)
-    identity = {key: file_sha256(reference / name) for name, key in
-                (("report.json", "pde_report_sha256"), ("protocol.json", "pde_protocol_sha256"),
-                 ("map.npz", "pde_map_sha256"))}
-    protocol = {"formal_experiment": True, "risk": 0, "reference": identity}
-    root = tmp_path / "memberwise"
-    frozen, validation = {"groups": {}}, {"status": "complete", "groups": {}}
-    vectors = {}
-    norm = lambda field: np.sqrt(float(field.ravel() @ (solver.mass_matrix @ field.ravel())))
-    for arm, offsets in (("output", [-2., -1., 0., 1., 2.]), ("diol", [-.4, -.2, .2, .4, .5])):
-        group = f"x2/{arm}"
-        seeds, starts = np.arange(20260920, 20260925), np.arange(5)
-        member_fields = pde + np.asarray(offsets)[:, None, None]*perturbation
-        mean = member_fields.mean(axis=0)
-        path = root / group / "mean_map.npz"
-        atomic_write_npz(path, log_diffusivity=mean, selected_log_diffusivity=member_fields,
-                         seeds=seeds, selected_starts=starts)
-        selections = [{"seed": int(seed), "selected_start": int(start), "converged": True}
-                      for seed, start in zip(seeds, starts)]
-        frozen["groups"][group] = {"members": selections, "mean_map_file": f"{group}/mean_map.npz",
-                                     "mean_map_sha256": file_sha256(path)}
-        errors = [float(norm(field-pde)/norm(pde)) for field in member_fields]
-        members = [{**selected, "relative_parameter_l2_to_PDE_MAP": error}
-                   for selected, error in zip(selections, errors)]
-        validation["groups"][group] = {"status": "verified", "members": members,
-            **optimization._member_error_statistics(members),
-            "relative_parameter_l2_to_PDE_MAP": float(norm(mean-pde)/norm(pde))}
-        vectors[arm] = errors
-    calls = []
-    def read_frozen(path):
-        assert Path(path) == root
-        calls.append("frozen")
-        return protocol, frozen, "fixture-freeze-hash"
-    def read_validation(path):
-        assert Path(path) == root
-        calls.append("validation")
-        return validation
-    monkeypatch.setattr(optimization, "read_frozen_member_candidates", read_frozen)
-    monkeypatch.setattr(optimization, "read_member_true_validation", read_validation)
-    for name in ("search_members", "verify_members", "run_members", "_load_models"):
-        monkeypatch.setattr(optimization, name, lambda *a, **k: pytest.fail("Plotting ran search/PDE/models"))
-    monkeypatch.setattr(plotting, "_map_comparisons", lambda *a, **k: pytest.fail("Read ensemble instead of member fields"))
-    return root, reference, frozen, validation, vectors, calls
-
-
-def test_memberwise_inversion_draws_five_field_means_and_separate_error_statistics(
-        memberwise_inverse_results, tmp_path, monkeypatch):
-    root, reference, frozen, validation, vectors, calls = memberwise_inverse_results
-    output = tmp_path / "figures"
-    monkeypatch.setattr(plotting, "DEFAULT_OUTPUT", output)
-    captured = []
-    draw_panel = plotting._draw_panel
-    def draw(*args, **kwargs):
-        captured.append({"field": args[3].copy(), "title": args[4], **kwargs})
-        return draw_panel(*args, **kwargs)
-    monkeypatch.setattr(plotting, "_draw_panel", draw)
-    initial = {str(path): file_sha256(path) for directory in (root, reference)
-               for path in directory.rglob("*") if path.is_file()}
-    figures_before = plotting.plt.get_fignums()
-    result = plotting.memberwise_inversion(root, reference, output, scale=2, dpi=40)
-    assert calls == ["frozen", "validation"]
-    assert result["pde_solves"] == result["optimization_runs"] == 0
-    assert result["error_reference"] == "PDE_MAP"
-    assert set(path.name for path in output.iterdir()) == {"NRD_memberwise_inversion_x2.png", "NRD_memberwise_inversion_errors_x2.csv"}
-    assert plotting.plt.get_fignums() == figures_before
-    assert len(captured) == 4
-    assert "True" in captured[0]["title"] and "MAP Reference" in captured[1]["title"]
-    assert all("Mean of 5 MAP Fields" in entry["title"] for entry in captured[2:])
-    assert all(entry["color_limits"] == tuple(result["color_limits"]) for entry in captured)
-    assert captured[0]["colorbar_ticks"] == [-4., -3., -2., -1., 0., 1., 2.]
-    assert result["color_limits"][1] > 2.  # The DIOL mean overshoots +2; retain the full range.
-    for arm, panel in zip(("output", "diol"), captured[2:]):
-        with np.load(root / frozen["groups"][f"x2/{arm}"]["mean_map_file"]) as arrays:
-            np.testing.assert_array_equal(panel["field"], arrays["log_diffusivity"])
-    with Path(result["files"]["csv"]).open(newline="") as stream:
-        rows = list(csv.DictReader(stream))
-    assert len(rows) == 12 and not any("truth" in key for key in rows[0])
-    for arm in ("output", "diol"):
-        members = [row for row in rows if row["arm"] == arm and row["row_type"] == "member"]
-        summary = next(row for row in rows if row["arm"] == arm and row["row_type"] == "summary")
-        assert [int(row["seed"]) for row in members] == list(range(20260920, 20260925))
-        assert [int(row["selected_start"]) for row in members] == list(range(5))
-        assert all(row["converged"] == "True" for row in members)
-        np.testing.assert_allclose([float(row["relative_parameter_l2_to_PDE_MAP"]) for row in members], vectors[arm])
-        assert summary["count"] == "5" and summary["ddof"] == "1"
-        assert float(summary["member_relative_l2_error_mean"]) == pytest.approx(np.mean(vectors[arm]))
-        assert float(summary["member_relative_l2_error_variance"]) == pytest.approx(np.var(vectors[arm], ddof=1))
-        assert float(summary["sample_variance_percentage_points_squared"]) == pytest.approx(10000*np.var(vectors[arm], ddof=1))
-        assert float(summary["sample_std_percentage_points"]) == pytest.approx(100*np.std(vectors[arm], ddof=1))
-    output_summary = next(row for row in rows if row["arm"] == "output" and row["row_type"] == "summary")
-    assert float(output_summary["member_relative_l2_error_mean"]) > 0
-    assert float(output_summary["mean_field_relative_parameter_l2_to_PDE_MAP"]) < 1e-14
-    assert initial == {path: file_sha256(path) for path in initial}
-
-
-@pytest.mark.parametrize("corruption", ["checksum", "member_error", "missing_member", "mean_field", "seed_order"])
-def test_memberwise_inversion_rejects_inconsistent_fields_and_metrics_before_output(
-        memberwise_inverse_results, tmp_path, corruption):
-    from script.NRD import optimize_risk as optimization
-    root, reference, frozen, validation, _, _ = memberwise_inverse_results
-    group = "x2/output"
-    path = root / frozen["groups"][group]["mean_map_file"]
-    record = validation["groups"][group]
-    if corruption == "checksum":
-        with path.open("ab") as stream:
-            stream.write(b"changed")
-    elif corruption == "member_error":
-        record["members"][0]["relative_parameter_l2_to_PDE_MAP"] += .1
-        record.update(optimization._member_error_statistics(record["members"]))
-    elif corruption == "missing_member":
-        record["members"].pop()
-    else:
-        with np.load(path) as saved:
-            arrays = {key: saved[key].copy() for key in saved.files}
-        if corruption == "mean_field":
-            arrays["log_diffusivity"] += .2
-        else:
-            arrays["seeds"] = arrays["seeds"][::-1]
-        atomic_write_npz(path, **arrays)
-        frozen["groups"][group]["mean_map_sha256"] = file_sha256(path)
-    output = tmp_path / "invalid"
-    with pytest.raises(ValueError):
-        plotting.memberwise_inversion(root, reference, output, scale=2, dpi=40)
-    assert not output.exists()
-
-
-def test_inversion_cli_memberwise_dispatch_is_separate_from_ensemble(tmp_path, monkeypatch):
-    recorded = []
-    def memberwise(root, reference, output, *, scale, dpi):
-        recorded.append((root, reference, output, scale, dpi))
-        return {"status": "complete", "mode": "formal", "scale": scale, "files": {}, "summaries": []}
-    monkeypatch.setattr(plotting, "memberwise_inversion", memberwise)
-    monkeypatch.setattr(plotting, "inversion", lambda *a, **k: pytest.fail("Selected ensemble branch"))
-    plotting.main(["--inversion", "--memberwise-results-dir", str(tmp_path), "--scale", "2"])
-    assert recorded == [(tmp_path, plotting.DEFAULT_RESULTS, plotting.DEFAULT_OUTPUT, 2., 250)]
-    with pytest.raises(SystemExit):
-        plotting.main(["--inversion", "--memberwise-results-dir", str(tmp_path),
-                       "--surrogate-results-dir", str(tmp_path), "--scale", "2"])
 
 
 @pytest.fixture
@@ -396,9 +210,8 @@ def ensemble_inverse_results(tmp_path, monkeypatch):
     monkeypatch.setattr(optimization, "read_frozen_candidates", frozen_reader)
     monkeypatch.setattr(optimization, "read_true_validation", validation_reader)
     monkeypatch.setattr(optimization, "read_member_predictions", prediction_reader)
-    for name in ("_load_models", "search", "verify", "search_members", "verify_members", "run_members", "minimize_newton_cg"):
+    for name in ("_load_models", "search", "verify", "minimize_newton_cg"):
         monkeypatch.setattr(optimization, name, lambda *a, **k: pytest.fail("Inversion plot ran optimization/PDE/models"))
-    monkeypatch.setattr(plotting, "memberwise_inversion", lambda *a, **k: pytest.fail("Averaged independently optimized fields"))
     return reference, roots, prediction_root, protocols, freezes, specification, prediction_report, validations, expected, calls
 
 
@@ -422,7 +235,7 @@ def test_ensemble_inversion_plots_x2_and_exports_all_eight_errors_and_seventeen_
     assert result["scale"] == 2 and result["scales"] == [.25, .5, 1, 2]
     assert {path.name for path in output.iterdir()} == {"NRD_inversion_x2.png", "NRD_inversion_errors_x2.csv",
                                                        "NRD_inversion_objectives_x2.csv"}
-    assert len(captured) == 4 and all("Ensemble MAP" in panel["title"] for panel in captured[2:])
+    assert len(captured) == 4 and all("ensemble map" in panel["title"].lower() for panel in captured[2:])
     for arm, panel in zip(("output", "diol"), captured[2:]):
         np.testing.assert_array_equal(panel["field"], expected[f"x2/{arm}"]["field"])
     assert all(panel["color_limits"] == pytest.approx((-4., 2.4)) for panel in captured)
@@ -531,8 +344,6 @@ def test_existing_inversion_cli_keeps_x2_figure_and_defaults_to_four_scale_table
         return {"status": "complete", "mode": "formal", "scale": scale, "scales": list(scales),
                 "files": {}, "errors": [], "objectives": []}
     monkeypatch.setattr(plotting, "ensemble_inversion", ensemble)
-    monkeypatch.setattr(plotting, "memberwise_inversion", lambda *a, **k: pytest.fail("Default cannot average member MAP fields"))
-    monkeypatch.setattr(plotting, "inversion", lambda *a, **k: pytest.fail("Default cannot use historical partial panels"))
     plotting.main(["--inversion", "--scale", "2", "--surrogate-results-dir", str(tmp_path / "maps"),
                    "--member-predictions-dir", str(tmp_path / "predictions"),
                    "--results-dir", str(tmp_path / "PDE"), "--output-dir", str(tmp_path / "figures")])
@@ -891,177 +702,6 @@ def test_invalid_mean_or_disagreement_is_not_exported_as_zero(block, key, value)
         plotting._ensemble_test_rows({"results": [entry]}, [1])
 
 
-def reseal_risk_fixture(root, protocol, *, starts=True):
-    """Rebind synthetic frozen metadata after an intentional fixture change."""
-    digest = write_envelope(root / "protocol.json", protocol)
-    frozen = json.loads((root / "all_candidates_frozen.json").read_text())["freeze"]
-    frozen["protocol_hash"] = digest
-    if "risk" in protocol:
-        frozen["risk"] = protocol["risk"]
-    if starts:
-        for group, selected in frozen["groups"].items():
-            path = root / group / "report.json"
-            attempts = [{"id": index, "strictly_converged": index < 6,
-                         "status": "converged" if index < 6 else "not_converged" if index == 6 else "failed"}
-                        for index in range(8)]
-            atomic_write_json(path, {"status": "complete", "protocol_hash": digest,
-                "group": group, "selected_start": selected["selected_start"], "starts": attempts,
-                "completed_starts": 8, "converged_starts": 6, "failed_starts": 1})
-            selected["files"][f"{group}/report.json"] = file_sha256(path)
-    else:
-        for group, selected in frozen["groups"].items():
-            selected["files"].pop(f"{group}/report.json", None)
-    freeze_hash = canonical_hash(frozen)
-    atomic_write_json(root / "all_candidates_frozen.json", {"freeze": frozen, "freeze_hash": freeze_hash})
-    validation = root / "true_validation"
-    check = json.loads((validation / "protocol.json").read_text())["protocol"]
-    check.update(freeze_hash=freeze_hash, reference=protocol["reference"])
-    if "risk" in protocol:
-        check["risk"] = protocol["risk"]
-    check_hash = write_envelope(validation / "protocol.json", check)
-    report = json.loads((validation / "report.json").read_text())
-    report.update(protocol_hash=check_hash, freeze_hash=freeze_hash)
-    for group, row in report["groups"].items():
-        row["protocol_hash"] = check_hash
-        atomic_write_json(validation / group / "metrics.json", row)
-    atomic_write_json(validation / "report.json", report)
-
-
-@pytest.fixture
-def risk_pair(tmp_path, monkeypatch):
-    from script.NRD import optimize_risk
-    monkeypatch.setattr(optimize_risk, "search", lambda *a, **k: pytest.fail("Risk plots cannot optimize"))
-    monkeypatch.setattr(optimize_risk, "verify", lambda *a, **k: pytest.fail("Risk plots cannot solve PDEs"))
-    reference, zero, _ = make_saved_results(tmp_path / "risk_zero", monkeypatch, formal=True)
-    initial = reference / "initial_points.npz"
-    atomic_write_npz(initial, xi=np.zeros((8, 25)))
-    pde = json.loads((reference / "report.json").read_text())
-    pde["inputs"]["initial_points"] = {"file": initial.name, "sha256": file_sha256(initial)}
-    atomic_write_json(reference / "report.json", pde)
-    protocol = json.loads((zero / "protocol.json").read_text())["protocol"]
-    protocol["reference"].update(pde_report_sha256=file_sha256(reference / "report.json"),
-        inverse_data_sha256=file_sha256(reference / "observations.npz"), initial_points_sha256=file_sha256(initial))
-    reseal_risk_fixture(zero, protocol)
-    three = tmp_path / "risk_three"
-    shutil.copytree(zero, three)
-    protocol = json.loads((three / "protocol.json").read_text())["protocol"]
-    protocol["risk"] = 3
-    protocol["optimization_settings"] = {"risk": 3}
-    reseal_risk_fixture(three, protocol)
-    report = json.loads((three / "true_validation/report.json").read_text())
-    for group, row in report["groups"].items():
-        row.update(true_objective=11.5 if group.endswith("output") else 13.,
-                   true_objective_minus_PDE_MAP=-.5 if group.endswith("output") else 1.,
-                   relative_parameter_l2_to_PDE_MAP=.06)
-        atomic_write_json(three / "true_validation" / group / "metrics.json", row)
-    atomic_write_json(three / "true_validation/report.json", report)
-    return reference, zero, three
-
-
-def test_risk_comparison_reads_one_budget_two_arms_without_changing_sources(risk_pair, tmp_path, monkeypatch):
-    reference, zero, three = risk_pair
-    before = {str(path): file_sha256(path) for root in (reference, zero, three)
-              for path in root.rglob("*") if path.is_file()}
-    captured = {}
-    original = plotting._save_figure
-
-    def inspect(figure, stem, dpi):
-        if stem.name == "risk_comparison":
-            captured["axes"] = len(figure.axes)
-            captured["lines"] = [(ax.get_title(), [line.get_ydata().tolist() if hasattr(line.get_ydata(), "tolist")
-                                                   else line.get_ydata() for line in ax.lines]) for ax in figure.axes]
-            captured["limits"] = [ax.get_ylim() for ax in figure.axes]
-        return original(figure, stem, dpi)
-
-    monkeypatch.setattr(plotting, "_save_figure", inspect)
-    report = plotting.risk_comparison([zero], [three], data_dir=tmp_path, results_dir=reference,
-                                       output_dir=tmp_path / "figures", scales=[1], dpi=40)
-    assert report["status"] == "complete" and report["risks"] == [0, 3]
-    assert report["pde_solves"] == report["optimization_runs"] == 0
-    assert not report["selection_changed"] and len(report["paired_input_checks"]) == 2
-    assert captured["axes"] == 4
-    assert [title for title, _ in captured["lines"]] == ["FNO", "FNO", "DIOL-FNO", "DIOL-FNO"]
-    np.testing.assert_allclose(captured["lines"][0][1][:2], [[12.], [6.]])
-    np.testing.assert_allclose(captured["lines"][1][1][:2], [[3.], [-.5]])
-    assert captured["limits"][1][0] < -.5
-    with Path(report["files"]["csv"]).open(newline="") as stream:
-        rows = list(csv.DictReader(stream))
-    assert len(rows) == 4 and {row["training_forward_labels"] for row in rows} == {"3072"}
-    assert all(row["completed_starts"] == "8" and row["strictly_converged_starts"] == "6"
-               and row["failed_starts"] == "1" for row in rows)
-    assert not any("truth" in column or column == "selected_objective" for column in rows[0])
-    assert all(Path(path).is_file() for path in report["files"].values())
-    assert {path: file_sha256(path) for path in before} == before
-
-
-@pytest.mark.parametrize("problem", ["wrong_risk", "checkpoint", "initials", "observations", "dataset"])
-def test_risk_comparison_rejects_different_paired_inputs(risk_pair, tmp_path, problem):
-    reference, zero, three = risk_pair
-    protocol = json.loads((three / "protocol.json").read_text())["protocol"]
-    if problem == "wrong_risk":
-        protocol["risk"] = 0
-        protocol["optimization_settings"]["risk"] = 0
-    elif problem == "checkpoint":
-        member = protocol["members"]["x1/output"][0]
-        replacement = tmp_path / "other-checkpoint.pt"
-        replacement.write_bytes(b"different scientific model")
-        member.update(file=str(replacement), sha256=file_sha256(replacement))
-    elif problem in ("initials", "observations"):
-        protocol["reference"]["initial_points_sha256" if problem == "initials" else "inverse_data_sha256"] = "0"*64
-    else:
-        protocol["dataset_fingerprint"] = {"protocol_hash": "another dataset"}
-    reseal_risk_fixture(three, protocol)
-    output = tmp_path / "rejected"
-    with pytest.raises(ValueError):
-        plotting.risk_comparison([zero], [three], data_dir=tmp_path, results_dir=reference,
-                                  output_dir=output, scales=[1], dpi=40)
-    assert not output.exists()
-
-
-def test_risk_comparison_rejects_missing_or_duplicate_selected_groups(risk_pair, tmp_path):
-    reference, zero, three = risk_pair
-    for zeros, threes, scales in (([zero], [three], [1, 2]), ([zero, zero], [three], [1]),
-                                  ([zero], [], [1]), ([zero], [tmp_path / "missing"], [1])):
-        with pytest.raises(ValueError):
-            plotting.risk_comparison(zeros, threes, data_dir=tmp_path, results_dir=reference,
-                                      output_dir=tmp_path / "absent", scales=scales, dpi=40)
-    assert not (tmp_path / "absent").exists()
-
-
-def test_risk_comparison_default_output_and_repeatable_cli(tmp_path, monkeypatch):
-    recorded = {}
-
-    def compare(zero, three, **kwargs):
-        recorded.update(zero=zero, three=three, **kwargs)
-        return {"status": "complete", "mode": "formal", "files": {}}
-
-    monkeypatch.setattr(plotting, "risk_comparison", compare)
-    plotting.main(["--risk-comparison", "--scales", "1", "--risk-zero-results-dir", str(tmp_path / "zero"),
-                   "--risk-zero-results-dir", str(tmp_path / "zero-extra"),
-                   "--risk-three-results-dir", str(tmp_path / "three")])
-    assert recorded["zero"] == [tmp_path / "zero", tmp_path / "zero-extra"]
-    assert recorded["three"] == [tmp_path / "three"] and recorded["scales"] == [1.]
-    assert recorded["output_dir"] == plotting.DEFAULT_OUTPUT
-    with pytest.raises(SystemExit):
-        plotting.main(["--risk-comparison", "--scales", "1"])
-
-
-def test_risk_comparison_default_output_is_separate_and_missing_counts_stay_blank(risk_pair, tmp_path, monkeypatch):
-    reference, zero, three = risk_pair
-    for root in (zero, three):
-        protocol = json.loads((root / "protocol.json").read_text())["protocol"]
-        reseal_risk_fixture(root, protocol, starts=False)
-    output = tmp_path / "standard-figures"
-    monkeypatch.setattr(plotting, "DEFAULT_OUTPUT", output)
-    report = plotting.risk_comparison([zero], [three], data_dir=tmp_path, results_dir=reference, scales=[1], dpi=40)
-    assert Path(report["files"]["json"]) == output / "risk0_vs_risk3/x1/risk_comparison.json"
-    with Path(report["files"]["csv"]).open(newline="") as stream:
-        rows = list(csv.DictReader(stream))
-    assert all(row["completed_starts"] == row["strictly_converged_starts"] == row["failed_starts"] == ""
-               for row in rows)
-    assert all(row["completed_starts"] is None for row in report["rows"])
-
-
 def test_combined_half_and_x1_plots_authenticate_independent_formal_cohorts(tmp_path, monkeypatch):
     reference, half, fingerprint = make_saved_results(tmp_path / "half", monkeypatch, scale=.5, formal=True)
     _, full, _ = make_saved_results(tmp_path / "full", monkeypatch, formal=True, reference=reference)
@@ -1086,8 +726,6 @@ def test_combined_half_and_x1_plots_authenticate_independent_formal_cohorts(tmp_
     assert len({row["source_directory"] for row in rows}) == 2
     assert file_sha256(previous) == previous_hash
     assert "data_utility.py" in report["code_sha256"] and "scale_utility.py" not in report["code_sha256"]
-    inversion = plotting.inversion(reference, tmp_path / "half_inversion", surrogate_results_dir=half, scale=.5, dpi=40)
-    assert all(panel["available"] for panel in inversion["panels"])
     with pytest.raises(ValueError, match="different scale cohort"):
         plotting.comparison(data, tmp_path / "combined", scales=(1,))
     with (full / "x1/output/map.npz").open("ab") as stream:
@@ -1160,9 +798,6 @@ def test_quarter_joint_comparison_reads_four_frozen_cohorts_without_changing_bas
     assert len(rows) == 8 and {int(row["training_forward_labels"]) for row in rows} == {768, 1536, 3072, 6144}
     assert len({row["freeze_hash"] for row in rows}) == 4
     assert baseline_hashes == {path: file_sha256(path) for path in baseline_hashes}
-    inversion = plotting.inversion(reference, tmp_path / "quarter_inversion", surrogate_results_dir=quarter, scale=.25, dpi=40)
-    assert all(row["available"] for row in inversion["panels"])
-    assert inversion["surrogate"]["scale"] == .25
 
 
 def test_map_plot_uses_pde_reference_differences_preserves_negative_delta_and_zero(saved_results, tmp_path, monkeypatch):

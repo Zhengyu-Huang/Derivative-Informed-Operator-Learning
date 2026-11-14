@@ -16,7 +16,7 @@ from script.NRD.data_utility import load_config, load_npz, make_solver
 
 @pytest.fixture
 def config():
-    result = generation.smoke_config(load_config())
+    result = load_config()
     result["pde"]["cells_per_axis"] = 3
     result["inverse"]["parameter_dimension"] = 16
     return result
@@ -24,72 +24,56 @@ def config():
 
 def test_default_dry_run_creates_nothing(tmp_path, capsys):
     out = tmp_path / "absent"
-    result = generation.main(["--output-dir", str(out), "--smoke", "--dry-run"])
-    assert result["mode"] == "dry_run"
-    assert result["total_forward_solves"] == 19
+    result = generation.main(["--output-dir", str(out), "--dry-run"])
+    assert result["mode"] == "plan"
+    assert result["splits"]["train"]["member_order"] == ["OU_neighbor_1", "OU_neighbor_2", "OU_neighbor_3"]
     assert not out.exists()
     capsys.readouterr()
 
 
-def test_resume_matches_full_and_training_reuses_center(config, tmp_path):
-    full, resumed = tmp_path / "full", tmp_path / "resumed"
-    expected = generation.run_generation(config, full)
-    partial = generation.run_generation(config, resumed, max_new_shards=1)
-    assert partial["status"] == "incomplete"
-    assert partial["new_forward_solves"] == 2
-    assert partial["next_stage"] == "centers" and partial["next_start"] == 2
-    actual = generation.run_generation(config, resumed)
-    assert actual["status"] == expected["status"] == "complete"
-    assert actual["forward_solves_committed"] == expected["forward_solves_committed"] == 19
-    assert actual["new_forward_solves"] == 17
-    assert json.loads((resumed / "config.input.json").read_text()) == config
-    attempts = [json.loads(line) for line in (resumed / "solver_attempts.jsonl").read_text().splitlines()]
-    assert sum(record["event"] == "succeeded" for record in attempts) == 19
-    for record in actual["shards"]:
-        left, right = load_npz(full/record["file"]), load_npz(resumed/record["file"])
-        assert left.keys() == right.keys()
-        for key in left:
-            np.testing.assert_array_equal(left[key], right[key])
-    center = load_npz(full / "centers/00000000-00000002.npz")
-    train = load_npz(full / "train/00000000-00000002.npz")
-    np.testing.assert_array_equal(train["log_diffusivity"][:, 0], center["log_diffusivity"])
-    np.testing.assert_array_equal(train["state"][:, 0], center["state"])
-    again = generation.run_generation(config, resumed)
+def test_inverse_observations_are_deterministic_and_reused(config, tmp_path):
+    root = tmp_path / "inverse"
+    result = generation.generate_inverse_observations(config, root)
+    assert result["status"] == "complete" and result["new_forward_solves"] == 1
+    saved = load_npz(root / "inverse.npz")
+    again = generation.generate_inverse_observations(config, root)
     assert again["new_forward_solves"] == again["new_shards"] == 0
-    inverse = load_npz(full / "inverse.npz")
-    np.testing.assert_array_equal(inverse["observations"], inverse["clean_observations"]+inverse["noise"])
-    assert inverse["noise_std"] == pytest.approx(.01*np.max(np.abs(inverse["clean_observations"])))
+    np.testing.assert_array_equal(saved["observations"], saved["clean_observations"] + saved["noise"])
+    assert saved["noise_std"] == pytest.approx(.01*np.max(np.abs(saved["clean_observations"])))
+    other = tmp_path / "other"
+    generation.generate_inverse_observations(config, other)
+    for name, value in load_npz(other / "inverse.npz").items():
+        np.testing.assert_array_equal(value, saved[name])
 
 
-def test_configuration_and_code_hash_mismatch_are_rejected(config, tmp_path):
-    generation.run_generation(config, tmp_path, max_new_shards=1)
+def test_inverse_configuration_and_hash_mismatch_are_rejected(config, tmp_path):
+    generation.generate_inverse_observations(config, tmp_path)
     changed = copy.deepcopy(config)
     changed["seed"] += 1
     with pytest.raises(ValueError, match="protocol mismatch"):
-        generation.run_generation(changed, tmp_path)
+        generation.generate_inverse_observations(changed, tmp_path)
     protocol = tmp_path / "protocol.json"
     content = json.loads(protocol.read_text())
     content["protocol"]["code_sha256"]["fem_solver.py"] = "different"
     protocol.write_text(json.dumps(content))
     with pytest.raises(ValueError, match="protocol mismatch"):
-        generation.run_generation(config, tmp_path)
+        generation.generate_inverse_observations(config, tmp_path)
 
 
-def test_rejects_legacy_directory_and_corrupt_shard(config, tmp_path):
-    legacy = tmp_path / "legacy"
-    legacy.mkdir()
-    (legacy / "old.npy").write_bytes(b"foreign data")
-    with pytest.raises(ValueError, match="legacy or foreign"):
-        generation.run_generation(config, legacy)
-    assert (legacy / "old.npy").read_bytes() == b"foreign data"
+def test_inverse_foreign_directory_and_corrupt_state_are_rejected(config, tmp_path):
+    foreign = tmp_path / "foreign"
+    foreign.mkdir()
+    (foreign / "unowned.npy").write_bytes(b"foreign data")
+    with pytest.raises(ValueError, match="foreign data"):
+        generation.generate_inverse_observations(config, foreign)
     root = tmp_path / "new"
-    generation.run_generation(config, root, max_new_shards=1)
-    (root / "centers/00000000-00000002.npz").write_bytes(b"corrupted")
+    generation.generate_inverse_observations(config, root)
+    (root / "inverse.npz").write_bytes(b"corrupted")
     with pytest.raises(ValueError, match="checksum mismatch"):
-        generation.run_generation(config, root)
+        generation.generate_inverse_observations(config, root)
 
 
-def test_failure_records_original_sample_and_resume_retries_it(config, tmp_path):
+def test_inverse_failure_retries_the_same_truth(config, tmp_path):
     solver = make_solver(config)
     original = solver.solve
     calls = []
@@ -100,16 +84,11 @@ def test_failure_records_original_sample_and_resume_retries_it(config, tmp_path)
         return original(field)
     solver.solve = fail
     with pytest.raises(RuntimeError, match="injected failure"):
-        generation.run_generation(config, tmp_path, solver_factory=lambda _: solver)
+        generation.generate_inverse_observations(config, tmp_path, solver_factory=lambda _: solver)
     errors = [json.loads(line) for line in (tmp_path / "errors.jsonl").read_text().splitlines()]
-    assert errors[0]["stage"] == "centers" and errors[0]["sample_id"] == 0
-    generation.run_generation(config, tmp_path, max_new_shards=1, solver_factory=lambda _: solver)
+    assert errors[0]["stage"] == "inverse" and errors[0]["sample_id"] == 0
+    generation.generate_inverse_observations(config, tmp_path, solver_factory=lambda _: solver)
     np.testing.assert_array_equal(calls[0], calls[1])
-
-
-def test_training_requires_committed_centers(config, tmp_path):
-    with pytest.raises(ValueError, match="Generate center shard"):
-        generation.run_generation(config, tmp_path, stages=["train"])
 
 
 @pytest.mark.parametrize("flags", [

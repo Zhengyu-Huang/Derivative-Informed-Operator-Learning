@@ -1,7 +1,7 @@
 """Deterministic, resumable NRD labels and independent dataset verification.
 
 An NPZ followed by its JSON checksum record is a committed shard. Interrupted
-uncommitted shards reuse identical RNG keys. Training reuses saved center labels.
+uncommitted shards reuse identical RNG keys. Training contains only three OU neighbors.
 """
 from __future__ import annotations
 
@@ -25,293 +25,148 @@ if __package__ in (None, ""):
 
 from .data_utility import (
     DEFAULT_CONFIG, GaussianFEMPrior, _exclusive_lock, atomic_write_json, atomic_write_npz,
-    canonical_hash, file_sha256, inclusion_truth, load_config, load_npz,
-    make_solver, observation_matrix, ou_triple, ou_neighbors, uses_neighbor_only_training,
+    canonical_hash, file_sha256, inclusion_truth, load_config,
+    make_solver, observation_matrix, ou_triple, ou_neighbors,
     sensor_coordinates, standard_normal, validate_config,
 )
 
-STAGES = ("centers", "train", "validation", "test", "inverse")
-STREAMS = {"centers": 10, "train": [10, 11, 12],
-           "validation": [20, 21, 22], "test": 30, "noise": 41}
+# Keep the frozen inverse-observation protocol fields stable for existing results.
+_INVERSE_PROTOCOL_STREAMS = {"centers": 10, "train": [10, 11, 12],
+                             "validation": [20, 21, 22], "test": 30, "noise": 41}
+_INVERSE_SAMPLE_COUNTS = {"centers": 0, "train": 0, "validation": 0, "test": 0, "inverse": 1}
 
 
-def smoke_config(config):
-    config = copy.deepcopy(config)
-    config["pde"]["cells_per_axis"] = 8
-    config["inverse"]["parameter_dimension"] = 81
-    config["data"].update(center_pool_size=6, centers_with_neighbors=2,
-                          validation_triples=2, test_centers=2, shard_size=2,
-                          training_forward_labels=10)
-    config["output_dir"] = "data/NRD/smoke"
-    config["smoke_test"] = True
-    return config
-
-
-def counts(config):
-    data = config["data"]
-    result = dict(zip(STAGES, (data["center_pool_size"], data["centers_with_neighbors"],
-                               data["validation_triples"], data["test_centers"], 1)))
-    for key, value in {**result, "shard_size": data["shard_size"]}.items():
-        if isinstance(value, bool) or not isinstance(value, int) or value < (1 if key == "shard_size" else 0):
-            raise ValueError(f"Invalid count: {key}")
-    if result["train"] > result["centers"]:
-        raise ValueError("Training triples require a corresponding independent center")
-    return result
-
-
-def generation_plan(config, stages=STAGES):
-    if uses_neighbor_only_training(config) and tuple(stages) != ("inverse",):
-        raise ValueError("Neighbor-only training requires --triples; non-triple generation is the legacy base-plus-two protocol")
-    number = counts(config)
-    if not stages or any(stage not in STAGES for stage in stages) or len(set(stages)) != len(stages):
-        raise ValueError("Choose unique generation stages from " + ", ".join(STAGES))
-    cost = dict(zip(STAGES, (number["centers"], 2*number["train"],
-                             3*number["validation"], number["test"], 1)))
-    return {"mode": "dry_run", "stages": list(stages), "samples": number,
-            "parameter_dimension": (config["pde"]["cells_per_axis"] + 1)**2,
-            "forward_solves": {stage: cost[stage] for stage in stages},
-            "total_forward_solves": sum(cost[stage] for stage in stages),
-            "streams": STREAMS, "shard_size": config["data"]["shard_size"],
-            "output_dir": config["output_dir"]}
-
-
-def _read_json(path):
-    return json.loads(Path(path).read_text(encoding="utf-8"))
-
-
-def _paths(root, stage, start, stop):
-    base = root / ("inverse" if stage == "inverse" else f"{stage}/{start:08d}-{stop:08d}")
-    return base.with_suffix(".npz"), base.with_suffix(".json")
-
-
-def _verified_record(root, stage, start, stop, protocol_hash):
-    data_path, record_path = _paths(root, stage, start, stop)
+def _verified_inverse_record(root, protocol_hash):
+    data_path, record_path = root / "inverse.npz", root / "inverse.json"
     if not record_path.exists():
         return None
-    record = _read_json(record_path)
-    if (record.get("protocol_hash") != protocol_hash or record.get("stage") != stage
-            or record.get("start") != start or record.get("stop") != stop
-            or record.get("file") != data_path.relative_to(root).as_posix()):
-        raise ValueError(f"Invalid shard commit record: {record_path}")
+    record = json.loads(record_path.read_text(encoding="utf-8"))
+    if (record.get("protocol_hash") != protocol_hash or record.get("stage") != "inverse"
+            or record.get("start") != 0 or record.get("stop") != 1
+            or record.get("file") != "inverse.npz"):
+        raise ValueError(f"Invalid inverse commit record: {record_path}")
     if not data_path.is_file() or file_sha256(data_path) != record["sha256"]:
-        raise ValueError(f"Shard checksum mismatch: {data_path}")
+        raise ValueError(f"Inverse checksum mismatch: {data_path}")
     return record
 
 
-def run_generation(config, output_dir, *, stages=STAGES, max_new_shards=None,
-                   solver_factory=make_solver):
-    """Explicit generation API. CLI callers must opt in with ``--generate``."""
+def generate_inverse_observations(config, output_dir, *, solver_factory=make_solver):
+    """Generate the fixed noisy inverse observations, independently of training labels.
+
+    The inverse files remain at the dataset root. A completed triple cohort must
+    authenticate before inverse observations can be added to that directory.
+    """
     validate_config(config)
-    generation_plan(config, stages)
-    if max_new_shards is not None and (isinstance(max_new_shards, bool)
-            or not isinstance(max_new_shards, int) or max_new_shards < 0):
-        raise ValueError("max_new_shards must be a nonnegative integer")
     root = Path(output_dir)
     if (root.exists() and not (root / "protocol.json").exists()
-            and not (tuple(stages) == ("inverse",) and (root / "triples_protocol.json").exists())
+            and not (root / "triples_protocol.json").exists()
             and any(path.name != ".generation.lock" for path in root.iterdir())):
-        raise ValueError("Nonempty output directory has no NRD protocol; refusing legacy or foreign data")
+        raise ValueError("Nonempty output directory has no NRD protocol; refusing foreign data")
     with _exclusive_lock(root):
-        # Adding inverse observations is the sole permitted legacy operation
-        # inside a complete triple cohort. Authenticate its exact scientific
-        # config and every committed shard before constructing a solver.
-        inverse_cohort = tuple(stages) == ("inverse",) and (root / "triples_protocol.json").exists()
+        inverse_cohort = (root / "triples_protocol.json").exists()
         triple_source = None
         if inverse_cohort:
             cohort = authenticate_completed_triples(root, config=config)
             triple_source = {"protocol_hash": cohort["protocol_hash"],
                              "manifest_sha256": file_sha256(root / "triples_manifest.json")}
-        if not (root / "protocol.json").exists():
+        protocol_path = root / "protocol.json"
+        if not protocol_path.exists():
             if inverse_cohort:
                 reserved = ("config.input.json", "manifest.json", "inverse.npz", "inverse.json",
                             "solver_attempts.jsonl", "errors.jsonl")
                 if any((root / name).exists() for name in reserved):
                     raise ValueError("Unowned inverse artifacts exist without an inverse generation protocol")
             elif any(path.name != ".generation.lock" for path in root.iterdir()):
-                raise ValueError("Nonempty output directory has no NRD protocol; refusing legacy or foreign data")
+                raise ValueError("Nonempty output directory has no NRD protocol; refusing foreign data")
         solver = solver_factory(config)
         source_dir = Path(__file__).parent
-        protocol = {"schema_version": 1, "config": config, "streams": STREAMS,
+        protocol = {"schema_version": 1, "config": config, "streams": _INVERSE_PROTOCOL_STREAMS,
                     "solver": solver.metadata(),
                     "versions": {"python": platform.python_version(), "numpy": np.__version__,
                                  "scipy": scipy.__version__},
                     "code_sha256": {name: file_sha256(source_dir / name) for name in
-                                    ("generate_data.py", "data_utility.py", "fem_solver.py")}}
+                                    ("generate_data.py", "data_utility.py", "fem_solver.py")},
+                    "generation_scope": "inverse_observations_only"}
         if triple_source is not None:
             protocol["inverse_triple_source"] = triple_source
-        inverse_only = tuple(stages) == ("inverse",) and (inverse_cohort or uses_neighbor_only_training(config))
-        if inverse_only:
-            protocol["generation_scope"] = "inverse_observations_only"
         protocol_hash = canonical_hash(protocol)
-        protocol_path = root / "protocol.json"
         if protocol_path.exists():
-            old = _read_json(protocol_path)
+            old = json.loads(protocol_path.read_text(encoding="utf-8"))
             if old.get("protocol_hash") != protocol_hash or old.get("protocol") != protocol:
                 raise ValueError("Configuration, implementation, or solver protocol mismatch")
             config_path = root / "config.input.json"
-            if config_path.exists() and _read_json(config_path) != config:
+            if config_path.exists() and json.loads(config_path.read_text(encoding="utf-8")) != config:
                 raise ValueError("Saved input configuration disagrees with protocol")
         else:
-            if not inverse_cohort and any(path.name != ".generation.lock" for path in root.iterdir()):
-                raise ValueError("Nonempty output directory has no NRD protocol")
             atomic_write_json(protocol_path, {"protocol_hash": protocol_hash, "protocol": protocol})
-        # A crash after protocol creation but before this write is recoverable.
         if not (root / "config.input.json").exists():
             atomic_write_json(root / "config.input.json", config)
-        prior = GaussianFEMPrior(solver, config)
-        n_samples, shard_size = counts(config), config["data"]["shard_size"]
-        if inverse_only:
-            # Triple train/validation paths overlap legacy shard names; their
-            # commits belong exclusively to triples_manifest.json.
-            n_samples = {stage: int(stage == "inverse") for stage in STAGES}
-        seed, ou_time = config["seed"], config["data"]["ou_time"]
-        new_shards = new_solves = 0
-        center_cache = {}
-        committed = {}
 
-        def solve(field, stage, sample_id, member=0):
-            nonlocal new_solves
-            attempt = {"protocol_hash": protocol_hash, "stage": stage,
-                       "sample_id": sample_id, "member": member}
-            def log_attempt(record):
-                with (root / "solver_attempts.jsonl").open("a", encoding="utf-8") as ledger:
-                    ledger.write(json.dumps(record, allow_nan=False) + "\n")
-                    ledger.flush()
-            log_attempt({**attempt, "event": "started"})
-            try:
-                state, quality = solver.solve(field)
-                if not np.isfinite(state).all() or quality.get("converged") is False:
-                    raise RuntimeError("Solver returned a nonfinite or unconverged label")
-                new_solves += 1
-                log_attempt({**attempt, "event": "succeeded", "quality": quality})
-                return state, quality
-            except Exception as error:
-                failure = {**attempt, "event": "failed", "error": type(error).__name__, "message": str(error)}
-                log_attempt(failure)
-                with (root / "errors.jsonl").open("a", encoding="utf-8") as ledger:
-                    ledger.write(json.dumps(failure) + "\n")
-                raise
-
-        def center(sample_id):
-            start = sample_id // shard_size * shard_size
-            stop = min(start + shard_size, n_samples["centers"])
-            if start not in center_cache:
-                if _verified_record(root, "centers", start, stop, protocol_hash) is None:
-                    raise ValueError(f"Generate center shard [{start}, {stop}) before its training neighbors")
-                center_cache.clear()
-                center_cache[start] = load_npz(_paths(root, "centers", start, stop)[0])
-            arrays = center_cache[start]
-            offset = sample_id-start
-            if arrays["ids"][offset] != sample_id:
-                raise ValueError("Center shard sample ordering mismatch")
-            return arrays["log_diffusivity"][offset], arrays["state"][offset]
-
-        def make_shard(stage, start, stop):
-            quality, fields, states, innovations = [], [], [], []
-            if stage == "inverse":
-                field = inclusion_truth(solver.nodes, config)
-                state, diagnostics = solve(field, stage, 0)
-                coordinates = sensor_coordinates(config)
-                clean = observation_matrix(solver.nodes, coordinates) @ state.reshape(-1)
-                noise_std = float(config["observation"]["noise_fraction"] * np.max(np.abs(clean)))
-                if noise_std <= 0 or not np.isfinite(noise_std):
-                    raise ValueError("Inverse noise standard deviation must be positive")
-                noise = noise_std * standard_normal(seed, STREAMS["noise"], 0, len(clean))
-                return {"log_diffusivity": field, "state": state, "observation_coordinates": coordinates,
-                        "observations": clean+noise, "clean_observations": clean,
-                        "noise": noise, "noise_std": noise_std}, [diagnostics]
-            for sample_id in range(start, stop):
-                if stage in ("train", "validation"):
-                    triple, innovation = ou_triple(prior, seed, STREAMS[stage], sample_id, ou_time)
-                    innovations.append(innovation)
-                    labels, first = [], 0
-                    if stage == "train":
-                        saved_field, saved_state = center(sample_id)
-                        if not np.array_equal(triple[0], saved_field):
-                            raise ValueError("Deterministic training center disagrees with stored center")
-                        labels.append(saved_state)
-                        first = 1
-                    for member in range(first, 3):
-                        state, diagnostics = solve(triple[member], stage, sample_id, member)
-                        labels.append(state)
-                        quality.append(diagnostics)
-                    fields.append(triple)
-                    states.append(labels)
-                else:
-                    field = prior.sample(seed, STREAMS[stage], sample_id)
-                    state, diagnostics = solve(field, stage, sample_id)
-                    fields.append(field)
-                    states.append(state)
-                    quality.append(diagnostics)
-            arrays = {"ids": np.arange(start, stop), "log_diffusivity": np.asarray(fields),
-                      "state": np.asarray(states)}
-            if innovations:
-                arrays["innovations"] = np.asarray(innovations)
-            return arrays, quality
-
-        def manifest():
-            records = [{key: record[key] for key in
-                        ("stage", "start", "stop", "file", "sha256", "forward_solves")}
-                       for record in committed.values()]
-            completed = {stage: sum(r["stop"]-r["start"] for r in records if r["stage"] == stage)
-                         for stage in STAGES}
-            result = {"protocol_hash": protocol_hash, "status": "complete" if completed == n_samples else "incomplete",
-                      "samples_completed": completed, "samples_expected": n_samples,
-                      "forward_solves_committed": sum(r["forward_solves"] for r in records),
-                      "shards": records}
+        def manifest(record):
+            records = [] if record is None else [{key: record[key] for key in
+                ("stage", "start", "stop", "file", "sha256", "forward_solves")}]
+            completed = {key: int(key == "inverse" and record is not None) for key in _INVERSE_SAMPLE_COUNTS}
+            result = {"protocol_hash": protocol_hash, "status": "complete" if record is not None else "incomplete",
+                      "samples_completed": completed, "samples_expected": _INVERSE_SAMPLE_COUNTS,
+                      "forward_solves_committed": sum(row["forward_solves"] for row in records), "shards": records}
             atomic_write_json(root / "manifest.json", result)
             return result
 
-        # Check every committed byte once per invocation, not after every new shard.
-        for stage in STAGES:
-            for start in range(0, n_samples[stage], shard_size):
-                stop = min(start+shard_size, n_samples[stage])
-                record = _verified_record(root, stage, start, stop, protocol_hash)
-                if record is not None:
-                    committed[stage, start] = record
-        result = manifest()
-        for stage in STAGES:
-            if stage not in stages:
-                continue
-            for start in range(0, n_samples[stage], shard_size):
-                stop = min(start+shard_size, n_samples[stage])
-                if (stage, start) in committed:
-                    continue
-                if max_new_shards is not None and new_shards >= max_new_shards:
-                    return {**result, "new_shards": new_shards, "new_forward_solves": new_solves,
-                            "next_stage": stage, "next_start": start}
-                arrays, quality = make_shard(stage, start, stop)
-                data_path, record_path = _paths(root, stage, start, stop)
-                atomic_write_npz(data_path, **arrays)
-                record = {"protocol_hash": protocol_hash, "stage": stage, "start": start, "stop": stop,
-                          "file": data_path.relative_to(root).as_posix(), "sha256": file_sha256(data_path),
-                          "arrays": {key: {"shape": list(np.shape(value)), "dtype": str(np.asarray(value).dtype)}
-                                     for key, value in arrays.items()},
-                          "forward_solves": len(quality), "quality": quality}
-                atomic_write_json(record_path, record)
-                committed[stage, start] = record
-                new_shards += 1
-                result = manifest()
-        return {**result, "new_shards": new_shards, "new_forward_solves": new_solves}
+        record = _verified_inverse_record(root, protocol_hash)
+        if record is not None:
+            return {**manifest(record), "new_shards": 0, "new_forward_solves": 0}
+        manifest(None)
+        field = inclusion_truth(solver.nodes, config)
+        attempt = {"protocol_hash": protocol_hash, "stage": "inverse", "sample_id": 0, "member": 0}
+
+        def log_attempt(record):
+            with (root / "solver_attempts.jsonl").open("a", encoding="utf-8") as ledger:
+                ledger.write(json.dumps(record, allow_nan=False) + "\n")
+                ledger.flush()
+
+        log_attempt({**attempt, "event": "started"})
+        try:
+            state, quality = solver.solve(field)
+            if not np.isfinite(state).all() or quality.get("converged") is False:
+                raise RuntimeError("Solver returned a nonfinite or unconverged label")
+            log_attempt({**attempt, "event": "succeeded", "quality": quality})
+        except Exception as error:
+            failure = {**attempt, "event": "failed", "error": type(error).__name__, "message": str(error)}
+            log_attempt(failure)
+            with (root / "errors.jsonl").open("a", encoding="utf-8") as ledger:
+                ledger.write(json.dumps(failure) + "\n")
+            raise
+        coordinates = sensor_coordinates(config)
+        clean = observation_matrix(solver.nodes, coordinates) @ state.reshape(-1)
+        noise_std = float(config["observation"]["noise_fraction"] * np.max(np.abs(clean)))
+        if noise_std <= 0 or not np.isfinite(noise_std):
+            raise ValueError("Inverse noise standard deviation must be positive")
+        noise = noise_std * standard_normal(config["seed"], _INVERSE_PROTOCOL_STREAMS["noise"], 0, len(clean))
+        arrays = {"log_diffusivity": field, "state": state, "observation_coordinates": coordinates,
+                  "observations": clean+noise, "clean_observations": clean, "noise": noise, "noise_std": noise_std}
+        atomic_write_npz(root / "inverse.npz", **arrays)
+        record = {"protocol_hash": protocol_hash, "stage": "inverse", "start": 0, "stop": 1,
+                  "file": "inverse.npz", "sha256": file_sha256(root / "inverse.npz"),
+                  "arrays": {key: {"shape": list(np.shape(value)), "dtype": str(np.asarray(value).dtype)}
+                             for key, value in arrays.items()}, "forward_solves": 1, "quality": [quality]}
+        atomic_write_json(root / "inverse.json", record)
+        return {**manifest(record), "new_shards": 1, "new_forward_solves": 1}
 
 
 _TRIPLE_SPLITS = ("train", "validation", "test")
-_TRIPLE_STREAMS = {"train": [10, 11, 12], "validation": [20, 21, 22], "test": [30, 31]}
+_TRIPLE_STREAMS = {"train": [10, 11, 12, 13], "validation": [20, 21, 22], "test": [30, 31]}
 _TRIPLE_QUALITY_POLICY = "require_all_three_converged_residual_and_finite"
 _TRIPLE_WORKER = None
 
 
 def triple_streams(config):
-    streams = copy.deepcopy(_TRIPLE_STREAMS)
-    if uses_neighbor_only_training(config):
-        streams["train"].append(13)
-    return streams
+    return copy.deepcopy(_TRIPLE_STREAMS)
 
 
 def triple_member_order(config, split):
     if split == "test":
         return ["center", "minus", "plus"]
-    if split == "train" and uses_neighbor_only_training(config):
+    if split == "train":
         return ["OU_neighbor_1", "OU_neighbor_2", "OU_neighbor_3"]
     return ["center", "OU_neighbor_1", "OU_neighbor_2"]
 
@@ -319,7 +174,7 @@ def triple_member_order(config, split):
 def triple_sampling_kind(config, split):
     if split == "test":
         return "centered_symmetric"
-    if split == "train" and uses_neighbor_only_training(config):
+    if split == "train":
         return "stationary_OU_three_neighbors_without_base"
     return "stationary_OU_two_neighbors"
 
@@ -354,10 +209,9 @@ def plan_triples(config):
         splits[split] = {"triples": count, "time": float(t),
                          "shards": (count + shard_size - 1) // shard_size,
                          "minimum_forward_solves": 3 * count}
-        if uses_neighbor_only_training(config):
-            splits[split].update(member_order=triple_member_order(config, split),
-                                 sampling_kind=triple_sampling_kind(config, split),
-                                 base_has_label=split != "train")
+        splits[split].update(member_order=triple_member_order(config, split),
+                             sampling_kind=triple_sampling_kind(config, split),
+                             base_has_label=split != "train")
     return {"mode": "plan", "splits": splits, "shard_size": shard_size,
             "total_triples": sum(s["triples"] for s in splits.values()),
             "minimum_forward_solves": sum(s["minimum_forward_solves"] for s in splits.values()),
@@ -474,7 +328,7 @@ def _triple_initialize_worker(config, root, protocol_hash):
 def _triple_sample_candidate(prior, config, split, candidate_id, *, with_base=False):
     data = config["data"]["triple_dataset"]
     t = float(data[f"{split}_time"])
-    if split == "train" and uses_neighbor_only_training(config):
+    if split == "train":
         fields, innovations, base = ou_neighbors(prior, config["seed"], triple_streams(config)[split], candidate_id, t)
         return (fields, innovations, base) if with_base else (fields, innovations)
     if split != "test":
@@ -565,7 +419,7 @@ def _triple_generate_shard(task):
               "innovations": np.asarray(innovations, dtype=np.float64),
               "ids": np.arange(start, stop, dtype=np.int64),
               "candidate_ids": np.asarray(candidate_ids, dtype=np.int64)}
-    if split == "train" and uses_neighbor_only_training(config):
+    if split == "train":
         arrays["base_log_diffusivity"] = np.asarray(bases, dtype=np.float64)
     atomic_write_npz(data_path, **arrays)
     t = float(config["data"]["triple_dataset"][f"{split}_time"])
@@ -613,27 +467,22 @@ def _triple_protocol(config):
     plan = plan_triples(config)
     solver = make_solver(config)
     source_dir = Path(__file__).parent
-    protocol = {"schema_version": 1, "kind": "quality_filtered_NRD_triples",
+    protocol = {"schema_version": 2, "kind": "quality_filtered_NRD_triples",
                 "config": config, "plan": plan, "solver": solver.metadata(),
                 "versions": {"python": platform.python_version(), "numpy": np.__version__, "scipy": scipy.__version__},
                 "code_sha256": {name: file_sha256(source_dir / name) for name in
                                 ("generate_data.py", "data_utility.py", "fem_solver.py")},
                 "candidate_key": "candidate_id = slot_id + retry * split_total; retry=0..max_attempts_per_slot-1",
-                "train_validation_order": ["center", "OU_neighbor_1", "OU_neighbor_2"],
-                "train_validation_formula": "[a, exp(-t)*a+beta*z1, exp(-t)*a+beta*z2]",
                 "test_order": ["center", "minus", "plus"],
                 "test_formula": "[a, a-beta*z/2, a+beta*z/2]; no OU drift of the center",
                 "beta": "sqrt(-expm1(-2*t))", "array_order": "C, axes [sample,point,x,y]",
                 "quality_gate": "all three finite states with exact zero boundary, converged=True, 0<=absolute_residual<=max(atol,rtol*norm(load[interior]))"}
-    if uses_neighbor_only_training(config):
-        protocol.pop("train_validation_order")
-        protocol.pop("train_validation_formula")
-        protocol.update(schema_version=2, training_construction=config["data"]["triple_dataset"]["training_construction"],
-            split_member_order={split: triple_member_order(config, split) for split in _TRIPLE_SPLITS},
-            train_formula="[exp(-t)*base+beta*z1, exp(-t)*base+beta*z2, exp(-t)*base+beta*z3]",
-            validation_formula="[a, exp(-t)*a+beta*z1, exp(-t)*a+beta*z2]",
-            training_base="base_log_diffusivity metadata only; no state label or PDE solve",
-            fno_selection="first endpoint of first 3N accepted independent groups; shared with DIOL first N groups")
+    protocol.update(training_construction=config["data"]["triple_dataset"]["training_construction"],
+        split_member_order={split: triple_member_order(config, split) for split in _TRIPLE_SPLITS},
+        train_formula="[exp(-t)*base+beta*z1, exp(-t)*base+beta*z2, exp(-t)*base+beta*z3]",
+        validation_formula="[a, exp(-t)*a+beta*z1, exp(-t)*a+beta*z2]",
+        training_base="base_log_diffusivity metadata only; no state label or PDE solve",
+        fno_selection="first endpoint of first 3N accepted independent groups; shared with DIOL first N groups")
     return protocol
 
 
@@ -743,15 +592,14 @@ def run_triples(config, output_dir, *, workers=1, max_new_shards=None):
             if config_path.exists() or manifest_path.exists() or any(
                     (root / split).exists() and any((root / split).iterdir()) for split in _TRIPLE_SPLITS):
                 raise ValueError("Existing triple files have no matching triples_protocol.json; refusing to overwrite")
-            legacy_path = root / "protocol.json"
-            if legacy_path.exists():
-                legacy = _triple_read_json(legacy_path)
-                old_protocol = legacy.get("protocol", {})
-                old_config = old_protocol.get("config", {})
-                if (canonical_hash(old_protocol) != legacy.get("protocol_hash")
-                        or old_config.get("problem") != config["problem"]
-                        or any(old_config.get(key) != config[key] for key in ("pde", "prior"))):
-                    raise ValueError("Existing NRD root has a different PDE/prior or invalid protocol")
+            inverse_path = root / "protocol.json"
+            if inverse_path.exists():
+                inverse = _triple_read_json(inverse_path)
+                inverse_protocol = inverse.get("protocol", {})
+                if (canonical_hash(inverse_protocol) != inverse.get("protocol_hash")
+                        or inverse_protocol.get("config") != config
+                        or inverse_protocol.get("generation_scope") != "inverse_observations_only"):
+                    raise ValueError("Existing NRD root does not contain matching inverse observations")
             elif any(path.name != ".generation.lock" for path in root.iterdir()):
                 raise ValueError("Nonempty output root has no recognizable NRD protocol")
             atomic_write_json(protocol_path, {"protocol": protocol, "protocol_hash": protocol_hash})
@@ -858,7 +706,7 @@ def run_triples(config, output_dir, *, workers=1, max_new_shards=None):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--config", type=Path, help="Defaults to nrd_triples.json with --triples, otherwise paper_nrd.json")
+    parser.add_argument("--config", type=Path, help="Physical protocol (default: nrd_triples.json)")
     parser.add_argument("--output-dir", type=Path, help="Destination dataset or, with --subsets, subset root")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--triples", action="store_true", help="Generate quality-controlled training/validation/centered-test triples")
@@ -871,14 +719,12 @@ def main(argv=None):
     action = parser.add_mutually_exclusive_group()
     action.add_argument("--generate", action="store_true", help="Explicitly write labels or materialize saved-data subsets")
     action.add_argument("--dry-run", action="store_true", help="Print the plan without creating files (default for generation and subsets; opt-in for verification)")
-    parser.add_argument("--smoke", action="store_true", help="Use a separate tiny 8-cell legacy dataset")
-    parser.add_argument("--stages", nargs="+", choices=STAGES)
     parser.add_argument("--max-new-shards", type=int)
     args = parser.parse_args(argv)
     if args.verify:
         if (args.generate or args.config is not None or args.scales is not None or args.workers is not None
-                or args.stages is not None or args.smoke or args.max_new_shards is not None or args.output_dir is not None):
-            parser.error("--verify does not use --generate/--config/--scales/--workers/--stages/--smoke/--max-new-shards/--output-dir")
+                or args.max_new_shards is not None or args.output_dir is not None):
+            parser.error("--verify does not use --generate/--config/--scales/--workers/--max-new-shards/--output-dir")
         from .data_utility import DEFAULT_VERIFY_DATA, DEFAULT_VERIFY_OUTPUT, verify_triples
         data_dir, output = args.data_dir or DEFAULT_VERIFY_DATA, args.output or DEFAULT_VERIFY_OUTPUT
         if args.dry_run:
@@ -895,9 +741,8 @@ def main(argv=None):
     if args.output is not None:
         parser.error("--output requires --verify")
     if args.subsets:
-        if (args.config is not None or args.smoke or args.stages is not None
-                or args.workers is not None or args.max_new_shards is not None):
-            parser.error("--subsets uses saved source configuration; --config/--smoke/--stages/--workers/--max-new-shards do not apply")
+        if args.config is not None or args.workers is not None or args.max_new_shards is not None:
+            parser.error("--subsets uses saved source configuration; --config/--workers/--max-new-shards do not apply")
         from .data_utility import build_subsets, plan_subsets
         data_dir = args.data_dir or Path(__file__).resolve().parents[2] / "data/NRD/data/m3_t2p5e-3"
         scales = args.scales if args.scales is not None else (0.25, 0.5, 1, 2)
@@ -909,33 +754,18 @@ def main(argv=None):
         parser.error("--data-dir and --scales require --subsets; --data-dir also accepts --verify")
     if args.workers is not None and not args.triples:
         parser.error("--workers requires --triples")
-    config_path = args.config or (DEFAULT_CONFIG.with_name("nrd_triples.json") if args.triples else DEFAULT_CONFIG)
-    config = load_config(config_path)
-    if args.triples:
-        if args.smoke or args.stages is not None:
-            parser.error("--triples uses its own split counts; use a small --config instead of --smoke/--stages")
-        output_dir = args.output_dir or Path(config["output_dir"])
-        if args.generate:
-            result = run_triples(config, output_dir,
-                                 workers=args.workers if args.workers is not None else 4,
-                                 max_new_shards=args.max_new_shards)
-        else:
-            if args.workers is not None:
-                _triple_integer(args.workers, "workers", 1)
-            if args.max_new_shards is not None:
-                _triple_integer(args.max_new_shards, "max_new_shards")
-            result = plan_triples(config)
-            result["output_dir"] = str(output_dir)
-        print(json.dumps(result, indent=2, allow_nan=False))
-        return result
-    if args.smoke:
-        config = smoke_config(config)
+    config = load_config(args.config or DEFAULT_CONFIG)
     output_dir = args.output_dir or Path(config["output_dir"])
-    stages = args.stages if args.stages is not None else STAGES
     if args.generate:
-        result = run_generation(config, output_dir, stages=stages, max_new_shards=args.max_new_shards)
+        result = run_triples(config, output_dir,
+                             workers=args.workers if args.workers is not None else 4,
+                             max_new_shards=args.max_new_shards)
     else:
-        result = generation_plan(config, stages)
+        if args.workers is not None:
+            _triple_integer(args.workers, "workers", 1)
+        if args.max_new_shards is not None:
+            _triple_integer(args.max_new_shards, "max_new_shards")
+        result = plan_triples(config)
         result["output_dir"] = str(output_dir)
     print(json.dumps(result, indent=2, allow_nan=False))
     return result
