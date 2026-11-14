@@ -97,6 +97,25 @@ def file_sha256(path):
     return digest.hexdigest()
 
 
+def _replace_with_retry(source, destination):
+    """Commit atomically, briefly retrying Windows access/sharing/lock errors.
+
+    Readers can temporarily prevent replacement on Windows. Keep both the
+    complete temporary file and the previous destination intact until the
+    replacement succeeds, with at most 50 attempts and 4.65 seconds of sleep.
+    """
+    delay = 0.01
+    for attempt in range(50):
+        try:
+            os.replace(source, destination)
+            return
+        except OSError as error:
+            if getattr(error, "winerror", None) not in (5, 32, 33) or attempt == 49:
+                raise
+            time.sleep(delay)
+            delay = min(2 * delay, 0.1)
+
+
 def atomic_write_json(path, value):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -105,7 +124,7 @@ def atomic_write_json(path, value):
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             json.dump(value, handle, indent=2, sort_keys=True, allow_nan=False)
             handle.write("\n")
-        os.replace(temporary, path)
+        _replace_with_retry(temporary, path)
     finally:
         if os.path.exists(temporary):
             os.unlink(temporary)
@@ -124,7 +143,7 @@ def atomic_write_npz(path, **arrays):
     try:
         with os.fdopen(fd, "wb") as handle:
             np.savez_compressed(handle, **arrays)
-        os.replace(temporary, path)
+        _replace_with_retry(temporary, path)
     finally:
         if os.path.exists(temporary):
             os.unlink(temporary)

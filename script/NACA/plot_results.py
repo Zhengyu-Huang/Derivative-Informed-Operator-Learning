@@ -24,7 +24,7 @@ from pathlib import Path
 import tempfile
 from typing import Any
 from matplotlib.text import Text
-
+from matplotlib.ticker import FuncFormatter
 # Keep Matplotlib's font cache in a writable location on managed compute
 # nodes.  Honor MPLCONFIGDIR when a caller has configured one explicitly.
 _mpl_cache = Path(tempfile.gettempdir()) / "dino-naca-matplotlib"
@@ -194,13 +194,14 @@ def _test_error_rows(
 
 def _plot_test_error(rows: list[dict[str, Any]], output: Path) -> None:
     """Log-log panels for Cp L1/CD and JVP L1, with member-error SD bars."""
+    font_size = 12
     indexed = {(int(row["scale"]), row["training"], row["metric"]): row for row in rows}
     figure, axes = plt.subplots(1, 2, figsize=(9, 3.5), constrained_layout=True)
     try:
         for arm, model_label, color in (("output", "FNO", "#d62728"),
                                          ("diol_dt", "DIOL-FNO", "#1f77b4")):
-            for name, metric_label, linestyle in (("cp_l1", "Cp", "-"),
-                                                   ("cd", "Cd", "--"),
+            for name, metric_label, linestyle in (("cp_l1", "$C_p$", "-"),
+                                                   ("cd", "$C_d$", "--"),
                                                    ("jvp_l1", None, "-")):
                 axis = axes[1] if name == "jvp_l1" else axes[0]
                 selected = [indexed[(scale, arm, name)] for scale in SCALES]
@@ -218,6 +219,8 @@ def _plot_test_error(rows: list[dict[str, Any]], output: Path) -> None:
                            else f"{model_label} ({metric_label})"),
                     color=color, linestyle=linestyle,
                     marker="o", linewidth=1.5,
+                    markerfacecolor="none" if arm == "diol_dt" else color,
+                    markeredgecolor=color,
                     markersize=4.5, capsize=3, elinewidth=1.0,
                 )
         for axis, title, ylabel in zip(
@@ -225,18 +228,21 @@ def _plot_test_error(rows: list[dict[str, Any]], output: Path) -> None:
             ("Solution error", "Jacobian-vector product error"),
             ("Relative error (%)", "Relative $L_1$ error (%)"),
         ):
-            axis.set(title=title, xlabel="Training data size ($N$)",
-                     ylabel=ylabel)
+            axis.set_title(title, fontsize=font_size)
+            axis.set_xlabel("Training data size ($NM$)", fontsize=font_size)
+            axis.set_ylabel(ylabel, fontsize=font_size)
             axis.set_xscale("log", base=2)
             axis.set_yscale("log")
+            axis.yaxis.set_major_formatter(FuncFormatter(lambda y, _: f"{y:g}"))
+            axis.yaxis.set_minor_formatter(FuncFormatter(lambda y, _: f"{y:g}"))
             axis.set_xticks([3072 * scale for scale in SCALES],
                             [f"{3072 * scale:,}" for scale in SCALES])
+            axis.tick_params(axis="both", which="both", labelsize=font_size)
             axis.grid(alpha=0.25)
-            axis.margins(y=0.12)
         axes[0].legend(frameon=True, ncol=2,
-                       loc="upper right")
+                       loc="upper right", fontsize=font_size)
         axes[1].legend(frameon=True, ncol=2,
-                       loc="upper right")
+                       loc="upper right", fontsize=font_size)
         figure.savefig(output, dpi=250, facecolor="white", bbox_inches="tight")
     finally:
         plt.close(figure)
@@ -753,13 +759,14 @@ def visualization_sample(
             axis.plot(x, geometry[0], color="black", linewidth=0.8, zorder=4)
             axis.plot(x, geometry[1], color="black", linewidth=0.8, zorder=4)
             axis.set(title=f"({chr(99 + order)}) Pressure: {sample['label']}",
-                     xlabel="$x$", ylabel="$y$", xlim=x_limits, ylim=y_limits)
+                     xlabel=None, ylabel=None, xlim=x_limits, ylim=y_limits)
             axis.set_aspect("equal", adjustable="box")
-        axes[0, 0].set(title="(a) Two airfoils", xlabel="$x$", ylabel="$y$",
-                       xlim=(-0.05, 1.05), ylim=(-0.25, 0.25))
+        # axes[0, 0].set(title="(a) Two airfoils", xlabel="$x$", ylabel="$y$", xlim=(-0.05, 1.05), ylim=(-0.25, 0.25))
+        axes[0, 0].set(title="(a) Two airfoils", xlabel=None, ylabel=None, xlim=(-0.05, 1.05), ylim=(-0.25, 0.25))
         axes[0, 0].set_aspect("equal", adjustable="box")
         axes[0, 0].legend(frameon=True, loc="upper right", fontsize=18, ncol=2)
-        axes[0, 1].set(title="(b) Surface $C_p$", xlabel="$x$", ylabel="$C_p$")
+        # axes[0, 1].set(title="(b) Surface $C_p$", xlabel="$x$", ylabel="$C_p$")
+        axes[0, 1].set(title="(b) Surface $C_p$", xlabel=None, ylabel="$C_p$")
         axes[0, 1].set_box_aspect(0.5)
         axes[0, 1].invert_yaxis()
         axes[0, 1].legend(title="Solid: upper;   dashed: lower", frameon=True,
@@ -1266,11 +1273,11 @@ def optimization(
             axes[0, 0].plot(x, geometry[1], linestyle="--", color=color, linewidth=1.7)
             axes[0, 1].plot(x, case["cp"][0], color=color, linewidth=1.5, label=label)
             axes[0, 1].plot(x, case["cp"][1], color=color, linewidth=1.5, linestyle="--")
-        axes[0, 0].set(title="(a) Optimized airfoils", xlabel="$x$", ylabel="$y$",
+        axes[0, 0].set(title="(a) Optimized airfoils", xlabel=None, ylabel=None,
                        xlim=(-0.05, 1.05), ylim=(-0.25, 0.25))
         axes[0, 0].set_aspect("equal", adjustable="box")
         axes[0, 0].legend(frameon=True, loc="upper right", fontsize=15, ncol=2)
-        axes[0, 1].set(title="(b) Surface $C_p$", xlabel="$x$", ylabel="$C_p$")
+        axes[0, 1].set(title="(b) Surface $C_p$", xlabel=None, ylabel="$C_p$")
         axes[0, 1].set_box_aspect(0.5)
         axes[0, 1].invert_yaxis()
         if cases:
@@ -1299,7 +1306,7 @@ def optimization(
             axis.fill_between(x, geometry[1], geometry[0], color="white", zorder=3)
             axis.plot(x, geometry[0], color="black", linewidth=0.8, zorder=4)
             axis.plot(x, geometry[1], color="black", linewidth=0.8, zorder=4)
-            axis.set(title=title, xlabel="$x$", ylabel="$y$",
+            axis.set(title=title, xlabel=None, ylabel=None,
                      xlim=x_limits, ylim=y_limits)
             axis.set_aspect("equal", adjustable="box")
         if pressure_artist is not None:

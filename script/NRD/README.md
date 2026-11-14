@@ -2,9 +2,7 @@
 
 本实验参考 [Derivative-Informed Fourier Neural Operator，arXiv v2，第 6.1–6.2 节](https://arxiv.org/pdf/2512.14086v2#page=26)。学习非线性扩散–反应方程的解算子，再由稀疏状态观测反演完整的 log-diffusivity 场。
 
-以下命令均在仓库根目录 `Derivative-Informed-Operator-Learning` 用 PowerShell 运行。本 README 的当前协议是 **M=3 个 OU 邻点、训练时间 `t=dt=0.0025`、不使用 base 训练标签**。`dt` 指 OU 扰动时间，不是 PDE 时间步长。新实验的数据、划分、模型和反演结果统一使用 Git 忽略的独立目录 `data/NRD/data/m3_t2p5e-3/`。按第 1–5 步顺序运行，得到 x0.25/x0.5/x1/x2 比较。
-
-旧协议的默认目录是 `data/NRD/data/`，对应 **base 加两个邻点、训练 `t=0.00125`**。如果本地保留了该协议的数据、模型或结果，它们不属于本次 M=3 实验，不移动、不覆盖，也不能当作新实验已完成的证据。下面的规模和标签数是新协议的计划值；生成、训练和反演是否完成，应以新目录中的已认证记录为准。
+以下命令均在仓库根目录 `Derivative-Informed-Operator-Learning` 用 PowerShell 运行。本实验使用 **M=3 个 OU 邻点、训练时间 `t=dt=0.0025`**。`dt` 指 OU 扰动时间。数据、划分、模型和反演结果统一存于 Git 忽略的目录 `data/NRD/data/m3_t2p5e-3/`。按第 1–5 步顺序运行，得到 x0.25/x0.5/x1/x2 比较。
 
 
 ## 0. 环境和反问题
@@ -15,10 +13,10 @@ NRD 与 NACA 共用仓库根目录的 [requirements.txt](../../requirements.txt)
 
 ```powershell
 python -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+python -m pip install -r requirements.txt
 ```
 
-本工作区已经使用上一级 `DINO/.venv` 作为共享环境，直接使用 `..\.venv\Scripts\python.exe` 即可，无需另建环境。下文若命令写为 `.\.venv\Scripts\python.exe`，在当前工作区将其替换为 `..\.venv\Scripts\python.exe`。
+本工作区已经使用上一级 `DINO/.venv` 作为共享环境，直接使用 `python` 即可，无需另建环境。下文若命令写为 `python`，在当前工作区将其替换为 `python`。
 
 有限元求解器基于 NumPy/SciPy，在 CPU 上以 `float64` 运行，不依赖 Firedrake、FEniCS 或 WSL；FNO 训练使用同一环境中的 PyTorch。
 
@@ -171,7 +169,7 @@ print("tangent relative residual:", tangent_quality["relative_residual"])
 print("dQ via tangent:", float(g_u @ w.ravel(order="C")))
 print("dQ via adjoint:", float(g_a.ravel(order="C") @ z.ravel(order="C")))
 print("solve counts:", solver.counters)
-'@ | ..\.venv\Scripts\python.exe -
+'@ | python -
 ```
 
 最后两个方向导数应在数值误差内一致。`adjoint` 接收的是目标函数对状态节点值的 Euclidean 导数：例如上述 FE 能量需传入 `M @ u`，MAP 观测误差则传入 `H_h.T @ ((H_h @ u.ravel()-y)/gamma**2)`。其输出尚未包含先验梯度，也尚未转换为白化坐标的梯度。
@@ -201,11 +199,11 @@ a_r=\rho a_0+\beta z_r,\qquad
 \qquad t=0.0025.
 \]
 
-计算 `beta` 使用 `sqrt(-expm1(-2*t))`。每个训练组**只对三个邻点求解 PDE**，按 `[OU_neighbor_1,OU_neighbor_2,OU_neighbor_3]` 保存输入和状态；不计算、不保存 `F_h(a₀)`，base 不进入 output 或 derivative 监督。每组仍有三个状态标签，而不是四个。筛选前每个邻点保持同一离散先验，三个邻点在给定 base 后独立；不同组相互独立。标签不添加观测噪声。
+计算 `beta` 使用 `sqrt(-expm1(-2*t))`。每个训练组**只对三个邻点求解 PDE**，按 `[OU_neighbor_1,OU_neighbor_2,OU_neighbor_3]` 保存输入和状态。筛选前每个邻点保持同一离散先验，三个邻点在给定 base 后独立；不同组相互独立。标签不添加观测噪声。
 
-`base_log_diffusivity` 和三个 `innovations` 只作为重建/核验元数据保存，不作为训练端点。保留已有 base、前两个创新的随机流 `10,11,12`，为第三创新增加流 `13`；改变训练时间意味着即使前两个创新不变，邻点位置与状态标签也改变，必须使用新的数据 cohort。
+`base_log_diffusivity` 和三个 `innovations` 只作为重建/核验元数据保存，不作为训练端点。base 使用随机流 `10`，三个创新分别使用随机流 `11,12,13`。
 
-**Validation 设置保持原样**：512 组，`t_val=0.00125`，每组仍为 `[center,OU_neighbor_1,OU_neighbor_2]`，求解三个状态；其随机流不变。这里的中心继续用于验证损失，不能与“不使用训练 base 标签”混淆。
+**Validation 设置**：512 组，`t_val=0.00125`，每组为 `[center,OU_neighbor_1,OU_neighbor_2]`，求解三个状态。验证损失使用中心和两个邻点。
 
 测试使用独立的 `a₀,z~N(0,C_h)` 和 `t_test=0.005`，令 `beta_test=sqrt(-expm1(-2*t_test))`，按 `[center,minus,plus]` 保存中心对称三点：
 
@@ -216,16 +214,16 @@ a_+=a_0+\frac{\beta_{test}}2z.
 
 测试差商 `(F_h(a_+)-F_h(a_-))/beta_test` 作为中心处 `DF_h(a₀)[z]` 的近似参考。测试三点没有 OU 漂移，两侧点共用一个创新，其边缘分布与训练 OU 邻点不同。精确离散 tangent 仅用于额外检查，不作为这批训练标签。
 
-新数据池计划包含 **24,576 个训练邻点三点组、512 个验证三点组、64 个测试三点组**，对应 73,728、1,536、192 个状态标签，总计 **75,456 个标签、197 个分片**。这个预算不包含任何训练 base 的 PDE 解。训练、验证、测试使用独立随机流；每组三个状态均通过有限值、零边界和非线性残量检查后才接收，失败时记录并按确定性候选顺序重试整组。实际完成数、失败数及重试成本以新 cohort 的 manifest 和 [核验报告](../../data/NRD/checks/m3_t2p5e-3/triples_verification.json) 为准。候选编号、随机流及重试规则由 [generate_data.py](generate_data.py) 和 [nrd_triples.json](configs/nrd_triples.json) 定义。
+数据池包含 **24,576 个训练邻点三点组、512 个验证三点组、64 个测试三点组**，对应 73,728、1,536、192 个状态标签，总计 **75,456 个标签、197 个分片**。这个预算不包含任何训练 base 的 PDE 解。训练、验证、测试使用独立随机流；每组三个状态均通过有限值、零边界和非线性残量检查后才接收，失败时记录并按确定性候选顺序重试整组。实际完成数、失败数及重试成本以数据目录的 manifest 和 [核验报告](../../data/NRD/checks/m3_t2p5e-3/triples_verification.json) 为准。候选编号、随机流及重试规则由 [generate_data.py](generate_data.py) 和 [nrd_triples.json](configs/nrd_triples.json) 定义。
 
-生成使用 [configs/nrd_triples.json](configs/nrd_triples.json)，其中 `triple_dataset.training_construction="three_OU_neighbors_without_base"`、`train_time=0.0025`。以下 `--triples` 命令使用新的独立数据目录；未带 `--triples` 的旧 `paper_nrd.json` 生成流程是历史兼容入口，不用于本次实验。在仓库根目录运行：
+生成使用 [configs/nrd_triples.json](configs/nrd_triples.json)，其中 `triple_dataset.training_construction="three_OU_neighbors_without_base"`、`train_time=0.0025`。以下 `--triples` 命令将数据保存到 `data/NRD/data/m3_t2p5e-3/`。在仓库根目录运行：
 
 ```powershell
 # 查看生成计划
-..\.venv\Scripts\python.exe -m script.NRD.generate_data --triples --dry-run
+python -m script.NRD.generate_data --triples --dry-run
 
 # 按配置生成；已有完整数据时校验并复用已提交分片
-..\.venv\Scripts\python.exe -m script.NRD.generate_data --triples --generate --workers 4
+python -m script.NRD.generate_data --triples --generate --workers 4
 ```
 
 上述配置生成完整数据池。下面四档划分只提取各自需要的前缀，其余已生成样本不参与这四档训练。
@@ -236,11 +234,11 @@ a_+=a_0+\frac{\beta_{test}}2z.
 
 ```powershell
 # 查看核验输入和报告位置，不写文件
-..\.venv\Scripts\python.exe -m script.NRD.generate_data --verify --dry-run `
+python -m script.NRD.generate_data --verify --dry-run `
   --data-dir data/NRD/data/m3_t2p5e-3
 
 # 核验完整数据池；报告写在数据目录之外
-..\.venv\Scripts\python.exe -m script.NRD.generate_data --verify `
+python -m script.NRD.generate_data --verify `
   --data-dir data/NRD/data/m3_t2p5e-3 `
   --output data/NRD/checks/m3_t2p5e-3/triples_verification.json
 ```
@@ -284,11 +282,11 @@ a_+=a_0+\frac{\beta_{test}}2z.
 
 ```powershell
 # 查看划分计划，只读
-..\.venv\Scripts\python.exe -m script.NRD.generate_data --subsets --dry-run `
+python -m script.NRD.generate_data --subsets --dry-run `
   --data-dir data/NRD/data/m3_t2p5e-3 --scales 0.25 0.5 1 2
 
 # 写出 train.npz、validation.npz、test.npz、config.json 和 subset_plan.json
-..\.venv\Scripts\python.exe -m script.NRD.generate_data --subsets --generate `
+python -m script.NRD.generate_data --subsets --generate `
   --data-dir data/NRD/data/m3_t2p5e-3 --scales 0.25 0.5 1 2
 ```
 
@@ -303,8 +301,6 @@ build_subsets("data/NRD/data/m3_t2p5e-3", scales=(0.25, 0.5, 1, 2))
 a, u = load_subset_arrays("data/NRD/data/m3_t2p5e-3/subsets", 1, "diol", "train")
 # a.shape == u.shape == (1024, 3, 65, 65)
 ```
-
-此次修改改变训练端点构造和时间，旧训练标签、旧子集及旧模型不能复用为新结果。保留旧随机流并增加第三创新流，同时保持四档前缀规则和验证/测试设置不变。历史协议及源码哈希按生成时记录保留；新任务只恢复同一新 cohort 内、协议一致的已提交分片或 epoch。
 
 ### 数据与划分存放位置
 
@@ -351,7 +347,7 @@ data/NRD/data/m3_t2p5e-3/subsets/
 
 例如 `subsets/x1/diol/train.npz` 包含 ID `0–1023` 的完整三点，`subsets/x1/output/train.npz` 包含 ID `0–3071` 各组的第一个邻点。前者 `log_diffusivity[:,0]` 与后者 `log_diffusivity[:1024]` 逐项相同，`state` 也相同。所有目录中的 `validation.npz` 和 `test.npz` 分别保持字节一致。
 
-每组 `config.json` 记录规模、方法、训练样本数、标签数、公共验证/测试数量、数据精度及来源配置。根目录的 [subset_plan.json](../../data/NRD/data/m3_t2p5e-3/subsets/subset_plan.json) 记录来源协议与分片哈希、各组文件哈希、样本顺序、共享第一个邻点检查和四档嵌套检查。训练通过这些记录认证数据，再直接读取对应 NPZ；已有 `training_cache/` 不再是正式训练的数据入口。模型及其训练协议保存到 `data/NRD/data/m3_t2p5e-3/training/x{scale}/{diol,output}/seed{seed}/`。
+每组 `config.json` 记录规模、方法、训练样本数、标签数、公共验证/测试数量、数据精度及来源配置。根目录的 [subset_plan.json](../../data/NRD/data/m3_t2p5e-3/subsets/subset_plan.json) 记录来源协议与分片哈希、各组文件哈希、样本顺序、共享第一个邻点检查和四档嵌套检查。训练通过这些记录认证数据，再直接读取对应 NPZ。模型及其训练协议保存到 `data/NRD/data/m3_t2p5e-3/training/x{scale}/{diol,output}/seed{seed}/`。
 
 ## 2. 训练两种 FNO
 
@@ -367,19 +363,19 @@ data/NRD/data/m3_t2p5e-3/subsets/
 如果只试 x1 的各一个模型，`diol` 对应 DIOL-FNO，`output` 对应仅使用输出损失的 FNO：
 
 ```powershell
-.\.venv\Scripts\python.exe -m script.NRD.train_fno --data-dir data/NRD/data/m3_t2p5e-3 --scale 1 --arm diol --seed 20260920 --device cuda
-.\.venv\Scripts\python.exe -m script.NRD.train_fno --data-dir data/NRD/data/m3_t2p5e-3 --scale 1 --arm output --seed 20260920 --device cuda
+python -m script.NRD.train_fno --data-dir data/NRD/data/m3_t2p5e-3 --scale 1 --arm diol --seed 20260920 --device cuda
+python -m script.NRD.train_fno --data-dir data/NRD/data/m3_t2p5e-3 --scale 1 --arm output --seed 20260920 --device cuda
 ```
 
 完整实验直接串行运行全部 **4 规模 × 2 方法 × 5 种子，共 40 个模型**；无需先执行上面两条示例：
 
 ```powershell
-.\.venv\Scripts\python.exe -m script.NRD.train_fno --data-dir data/NRD/data/m3_t2p5e-3 --all --device cuda
+python -m script.NRD.train_fno --data-dir data/NRD/data/m3_t2p5e-3 --all --device cuda
 ```
 
-当前工作区共用上一级 `DINO/.venv`，将以上命令的 `.\.venv` 替换为 `..\.venv` 即可。`--data-dir` 默认是新的 `data/NRD/data/m3_t2p5e-3`，未指定 `--output-root` 时输出跟随所选数据目录的 `training/`。`--all` 会补齐未指定的选择项，例如 `--all --scale 1` 只运行 x1 的 10 个模型。任一命令加 `--dry-run` 可查看模型列表和输入、输出路径，不执行训练。
+当前工作区共用上一级 `DINO/.venv`，将以上命令的 `.\.venv` 替换为 `..\.venv` 即可。`--data-dir` 默认是 `data/NRD/data/m3_t2p5e-3`，未指定 `--output-root` 时输出跟随所选数据目录的 `training/`。`--all` 会补齐未指定的选择项，例如 `--all --scale 1` 只运行 x1 的 10 个模型。任一命令加 `--dry-run` 可查看模型列表和输入、输出路径，不执行训练。
 
-当前协议按用户要求沿用 NACA 的损失组织、网络规模和训练设置，将其中相对 `L1` 换成相对有限元 `L2`。两臂共用二维 FNO：4 个 Fourier 层、64 通道、每轴 32 个 Fourier 模式、每轴 padding 16、投影层宽度 128，并加入坐标通道。输入为完整参数场，输出为完整状态场；反归一化后的状态边界再次强制为零，参数边界保持原值。
+两臂共用二维 FNO：4 个 Fourier 层、64 通道、每轴 32 个 Fourier 模式、每轴 padding 16、投影层宽度 128，并加入坐标通道。输入为完整参数场，输出为完整状态场；反归一化后的状态边界再次强制为零，参数边界保持原值。
 
 每个规模和每个臂仅从**自身实际使用的训练输入与标签**计算四个标量：输入/输出的均值与总体标准差，标准差下限为 `1e-6`。验证、测试和训练预算外的标签不参与统计。两臂不共享输出能量归一化；输入缩放、输出反缩放与零边界投影均包含在物理代理映射 `Gθ` 内，JVP 对这个完整映射求导。
 
@@ -412,7 +408,7 @@ L_{DF}=\frac1{3N}\sum_{i=1}^N\sum_{(j,k)\in E}
 \qquad L=L_{out}+L_{DF}.
 \]
 
-因此导数权重固定为 `lambda_df=1`，方向使用实际邻点差，不单位化，也不替换成单个 OU innovation。FNO 的 `output` 臂仅在自己的 `3N` 个独立邻点上最小化相同的逐样本相对 output 损失。数组下标仍为 `0,1,2`，在新训练数据中分别对应数学上的邻点 `1,2,3`；验证数据的数组下标 `0` 仍对应验证中心。两个 split 都对各自存储的三端点取全部三条边。
+因此导数权重固定为 `lambda_df=1`，方向使用实际邻点差，不单位化，也不替换成单个 OU innovation。FNO 的 `output` 臂仅在自己的 `3N` 个独立邻点上最小化相同的逐样本相对 output 损失。训练数据的数组下标 `0,1,2` 分别对应数学上的邻点 `1,2,3`；验证数据的数组下标 `0` 对应验证中心。两个 split 都对各自存储的三端点取全部三条边。
 
 训练组任意两邻点的协方差均为 `e^(-2t) C_h`，所以三条边共用自然尺度 `h=sqrt(2*(1-exp(-2*t)))`。当前损失使用未除以 `h` 的实际位移与输出差；若把 JVP 方向和目标同时除以 `h`，在分母保护未触发时，相对误差保持相同。这里不把未归一化的位移误称为 Gaussian 创新。
 
@@ -425,7 +421,7 @@ DT\!\left(\frac{\eta_j+\eta_k}{2}\right)[\eta_k-\eta_j]
 =T(\eta_k-\eta_j)=a_k-a_j.
 \]
 
-因此在这个 Gaussian NRD 问题中，经 `DT` 推送的 latent 方向与实际端点差完全相同，中点评价点也相同；继续使用 `diol` 与 `output` 两个臂即可，无需增加重复的 `DT` 对照臂。此等价性依赖本问题的线性 `T`，不扩展到一般非线性 transport。新邻点三点必须按第 1 节重新生成；中点和输出割线在训练时计算。
+因此在这个 Gaussian NRD 问题中，经 `DT` 推送的 latent 方向与实际端点差完全相同，中点评价点也相同；实验使用 `diol` 与 `output` 两个臂。此等价性依赖本问题的线性 `T`，不扩展到一般非线性 transport。邻点三点按第 1 节生成，中点和输出割线在训练时计算。
 
 两臂均训练 **500 epochs**，使用 Adam，`max_lr=1e-3`、`weight_decay=1e-4`，OneCycleLR 的 `pct_start=0.2`、`div_factor=2`、`final_div_factor=100`，每个 optimizer step 更新学习率。DIOL-FNO batch 为 16 三点，FNO batch 为 48 独立邻点；x`s` 每臂每 epoch 有 `64*s` 次更新，**x0.25、x0.5、x1、x2 分别为 16、32、64、128 次**。五个种子为 `20260920–20260924`，配对网络初始权重；每档包含 10 个模型。训练使用 float32 并关闭 TF32；训练时间、显存及 JVP 开销单独报告。
 
@@ -433,7 +429,7 @@ DT\!\left(\frac{\eta_j+\eta_k}{2}\right)[\eta_k-\eta_j]
 
 模型输出到 `data/NRD/data/m3_t2p5e-3/training/x{scale}/{arm}/seed{seed}/`，其中 `{arm}` 为 `output` 或 `diol`。`protocol.json` 绑定配置、数据、归一化、代码和运行环境；`best.pt` 用于评估，`last.pt` 每 epoch 保存模型、Adam、OneCycle、随机数状态、历史及当前 best，`history.json` 保存曲线，`metrics.json` 保存进度和完成后的测试结果。
 
-未完成模型从最后提交的 epoch 恢复，严格校验代码和协议。已完成模型在冻结协议、权重及历史校验通过，且实际规模、训练数据、归一化、网络、优化及运行环境一致时只读复用；允许源码整理或配置中待运行规模列表变化，不重写原协议、指标或权重。这里的复用仅限同一训练构造、时间和数据 cohort。历史 base 加两个邻点的模型不满足新协议，必须在新 cohort 上重新训练；不能把旧模型复制到新目录继续使用。
+未完成模型从最后提交的 epoch 恢复，严格校验代码和协议。同一实验中已完成的模型经协议、权重、训练记录和运行设置校验后直接复用。
 
 
 ## 3. 评估测试误差
@@ -452,19 +448,17 @@ s_e^2=\frac14\sum_{m=1}^{5}(e_m-\mu_e)^2.
 
 状态误差使用全部 **192 个测试端点**，JVP 误差使用 **64 个中心输入**。统计单位是网络：每组得到五个 `e_m`，并报告均值、样本方差（`ddof=1`）和标准差。作图使用均值曲线与 `±s_e` 误差条；均值、方差和标准差同时保存到 CSV，不除以 `sqrt(5)`。
 
-每个已完成模型的 `training/x{scale}/{arm}/seed{seed}/metrics.json` 中，`test.state_sample_relative_l2_mean` 和 `test.jvp_sample_relative_l2_mean` 就是这两个 `e_m`。`evaluate_ensembles.py` 的 `member_test_error_statistics` 读取并认证这些记录后汇总，第 5 节的 `--test-errors` 调用它作图。同一新 cohort 内已有完成记录无需再次训练或推理；历史 cohort 的误差不能混入这次统计。
+每个已完成模型的 `training/x{scale}/{arm}/seed{seed}/metrics.json` 中，`test.state_sample_relative_l2_mean` 和 `test.jvp_sample_relative_l2_mean` 就是这两个 `e_m`。`evaluate_ensembles.py` 的 `member_test_error_statistics` 读取并认证这些记录后汇总，第 5 节的 `--test-errors` 调用它作图。汇总已保存的测试记录无需再次训练或推理。
 
 ### 五成员均值预测与预测分歧（辅助指标）
 
 评估代码集中在 [evaluate_ensembles.py](evaluate_ensembles.py)。完成第 2 节的 40 个模型后运行：
 
 ```powershell
-.\.venv\Scripts\python.exe -m script.NRD.evaluate_ensembles --data-dir data/NRD/data/m3_t2p5e-3 --device cuda
+python -m script.NRD.evaluate_ensembles --data-dir data/NRD/data/m3_t2p5e-3 --device cuda
 ```
 
 当前工作区共用上一级 `DINO/.venv`，将 `.\.venv` 替换为 `..\.venv`。评估器读取 x0.25、x0.5、x1、x2 的八组测试子集和 **40 个 `best.pt`**，要求八组 `test.npz` 的文件哈希一致，并核对训练子集、配置、训练协议与权重的哈希及对应关系。各模型必须完成 500 epochs；默认输出为 **`data/NRD/data/m3_t2p5e-3/ensemble_metrics_x0.25_x0.5_x1_x2.json`**。评估只读取已有数据和模型，不调用 PDE 求解器。
-
-评估必须读取新 cohort 的数据、子集与权重。旧模型的兼容认证仅供显式访问历史 cohort 时使用；它不会将旧 base 加两邻点的训练数据认证为当前三邻点训练数据，也不改写旧 checkpoint 的来源记录。
 
 每个规模、每种方法分别组成五成员 ensemble。对同一个输入，先在物理单位下计算均值预测，再计算相对误差。报告每组只保存以下两类指标：
 
@@ -522,7 +516,7 @@ J_{\mathrm{MAP}}(\xi;y)=
 
 每个规模的 FNO、DIOL-FNO 各从与 PDE-MAP 参考相同的 **8 个固定初值**开始：第 0 个为全零 `xi`，其余 7 个为配置种子和 `start_stream=42` 决定的独立 standard-normal 样本。
 
-**PDE-MAP、FNO-MAP 和 DIOL-FNO-MAP 使用同一个 `minimize_newton_cg` 优化器，并共用优化设置。** 计算使用 float64，每个起点默认 `maxiter=300`、`gtol=1e-6`，以白化参数梯度的无穷范数不超过 `gtol` 为停止条件。三者的前 5 次迭代均使用 Gauss–Newton 近似，随后使用完整 Hessian-vector product；内部 CG 最多 100 步，遇到非正曲率时截断。Armijo 系数为 `1e-4`，回溯每次将步长乘以 `0.5`，最多回溯 40 次。这些优化设置沿用原有 NRD 协议；新训练 cohort 的代理 MAP 结果需在新模型完成后重新计算。
+**PDE-MAP、FNO-MAP 和 DIOL-FNO-MAP 使用同一个 `minimize_newton_cg` 优化器，并共用优化设置。** 计算使用 float64，每个起点默认 `maxiter=300`、`gtol=1e-6`，以白化参数梯度的无穷范数不超过 `gtol` 为停止条件。三者的前 5 次迭代均使用 Gauss–Newton 近似，随后使用完整 Hessian-vector product；内部 CG 最多 100 步，遇到非正曲率时截断。Armijo 系数为 `1e-4`，回溯每次将步长乘以 `0.5`，最多回溯 40 次。
 
 二者共用优化器，但前向映射及其导数的计算方式不同：PDE-MAP 通过离散 PDE 的切线、伴随及增量方程计算梯度和 Hessian-vector product；代理 MAP 通过神经网络自动微分计算它们。Gauss–Newton 都省略观测残差加权的前向映射二阶导数项，初始阶段的 Hessian 为 `JᵀJ/gamma² + I`（`J` 为观测对 `xi` 的 Jacobian）；之后恢复这些二阶项。这个切换用于先获得较稳健的下降方向，再使用完整曲率求精。
 
@@ -535,28 +529,28 @@ J_{\mathrm{MAP}}(\xi;y)=
 首次运行先求解或复用真实 PDE 的八初值 MAP 参考：
 
 ```powershell
-.\.venv\Scripts\python.exe -m script.NRD.optimize_risk reference `
+python -m script.NRD.optimize_risk reference `
   --data-dir data/NRD/data/m3_t2p5e-3 `
   --output-root data/NRD/data/m3_t2p5e-3/optimize_risk_newton_cg_8starts
 ```
 
-`reference` 使用固定真值圆弧 `−4`、方块 `+2`、背景 `−2`，仅生成或复用该反问题的带噪观测，不生成训练集。配置优先读取所选数据目录已保存的 `config.input.json` 或 `triples_config.input.json`，尚未保存时使用新的 `nrd_triples.json`；物理问题及观测设置不变。结果默认保存在 `data/NRD/data/m3_t2p5e-3/optimize_risk_newton_cg_8starts/`，包含 `protocol.json`、`observations.npz/json`、`initial_points.npz/json`、八个起点记录、`map.npz` 和 `report.json`。已有完成参考通过校验后只读复用，源码整理不改写历史来源哈希。PDE 求解失败的试探步由线搜索拒绝并回溯。
+`reference` 使用固定真值圆弧 `−4`、方块 `+2`、背景 `−2`，仅生成或复用该反问题的带噪观测，不生成训练集。配置读取数据目录的 `triples_config.input.json`，尚未保存时使用 `nrd_triples.json`。结果默认保存在 `data/NRD/data/m3_t2p5e-3/optimize_risk_newton_cg_8starts/`，包含 `protocol.json`、`observations.npz/json`、`initial_points.npz/json`、八个起点记录、`map.npz` 和 `report.json`。已完成的参考结果通过校验后复用。PDE 求解失败的试探步由线搜索拒绝并回溯。
 
 ### 代理 MAP 搜索与 PDE 验证
 
-下面对四档规模的两种方法运行完整搜索，共 8 组 ensemble、64 个固定初值任务。先做 **纯代理搜索**，每种方法每个规模 8 个初值；`search` 不调用 PDE，也不查询最近训练样本。选定范围的两种方法全部完成并冻结后，再运行 `verify`。以下命令读取新 cohort 的模型并写入其独立结果目录；仅当该新目录已有协议一致的完成结果时才复用：
+下面对四档规模的两种方法运行完整搜索，共 8 组 ensemble、64 个固定初值任务。先做 **纯代理搜索**，每种方法每个规模 8 个初值；`search` 不调用 PDE，也不查询最近训练样本。选定范围的两种方法全部完成并冻结后，再运行 `verify`。以下命令读取本实验的模型并写入指定结果目录；该目录中已有协议一致的完成结果时直接复用：
 
 ```powershell
-.\.venv\Scripts\python.exe -m script.NRD.optimize_risk search `
+python -m script.NRD.optimize_risk search `
   --data-dir data/NRD/data/m3_t2p5e-3 `
   --reference-dir data/NRD/data/m3_t2p5e-3/optimize_risk_newton_cg_8starts `
   --scales 0.25 0.5 1 2 --device cuda `
   --output-root data/NRD/data/m3_t2p5e-3/optimization_map_x0.25_x0.5_x1_x2_8starts
-.\.venv\Scripts\python.exe -m script.NRD.optimize_risk verify `
+python -m script.NRD.optimize_risk verify `
   --output-root data/NRD/data/m3_t2p5e-3/optimization_map_x0.25_x0.5_x1_x2_8starts
 ```
 
-当前工作区共用上一级 `DINO/.venv`，将命令中的 `.\.venv` 替换为 `..\.venv`。不指定 `--scales` 时也搜索完整四档，默认结果目录为 `data/NRD/data/m3_t2p5e-3/optimization_map_x0.25_x0.5_x1_x2_8starts/`。只运行 x1 时同时使用 `--scales 1` 与独立目录 `--output-root data/NRD/data/m3_t2p5e-3/optimization_map_x1_8starts`，后续成员预测与作图也必须选择对应规模及目录。已有标准 MAP 结果通过校验后复用，不重写其历史协议或权重来源。
+当前工作区共用上一级 `DINO/.venv`，将命令中的 `.\.venv` 替换为 `..\.venv`。不指定 `--scales` 时也搜索完整四档，默认结果目录为 `data/NRD/data/m3_t2p5e-3/optimization_map_x0.25_x0.5_x1_x2_8starts/`。只运行 x1 时同时使用 `--scales 1` 与独立目录 `--output-root data/NRD/data/m3_t2p5e-3/optimization_map_x1_8starts`，后续成员预测与作图也必须选择对应规模及目录。
 
 `search` 保存逐组八初值记录和全局 `all_candidates_frozen.json`；`verify` 每组只对**已冻结选中的一个候选**作真实 PDE 验证，结果存于 `true_validation/report.json`。PDE 失败保持失败，不替换候选。未完成搜索须使用完全一致的代码和协议恢复；修改优化设置须使用新的结果目录。
 
@@ -567,7 +561,7 @@ FNO 与 DIOL-FNO 的主要比较指标是相对于**同一个 PDE-MAP 参考**�
 对每组已选中的 ensemble MAP 参数场 `a*`，分别重新计算 `u_m=G_m(a*)` 和观测预测 `q_m=H_h u_m`。五个网络使用**同一个输入参数场**；这些数组用于查看成员预测差异，不是五次独立反演得到的参数场。已完成 `search` 和 `verify` 后运行：
 
 ```powershell
-.\.venv\Scripts\python.exe -m script.NRD.optimize_risk predict-members `
+python -m script.NRD.optimize_risk predict-members `
   --results-dirs data/NRD/data/m3_t2p5e-3/optimization_map_x0.25_x0.5_x1_x2_8starts `
   --output-root data/NRD/data/m3_t2p5e-3/member_predictions_at_ensemble_map_x0.25_x0.5_x1_x2 --device cuda
 ```
@@ -595,19 +589,19 @@ s_u(x)=\sqrt{\frac14\sum_{m=1}^{5}(u_m(x)-\bar u(x))^2},
 在仓库根目录 `Derivative-Informed-Operator-Learning` 执行：
 
 ```powershell
-.\.venv\Scripts\python.exe -m script.NRD.plot_results --visualization_sample
+python -m script.NRD.plot_results --visualization_sample
 ```
 
 本工作区使用上一级共享环境 `DINO/.venv` 时，命令为：
 
 ```powershell
-..\.venv\Scripts\python.exe -m script.NRD.plot_results --visualization_sample
+python -m script.NRD.plot_results --visualization_sample
 ```
 
 默认使用配置中的种子 `20261004`、独立随机 stream `50` 和样本编号 `0`。加上 `--seed` 可以换一个可复现的随机样本，例如：
 
 ```powershell
-..\.venv\Scripts\python.exe -m script.NRD.plot_results --visualization_sample --seed 123
+python -m script.NRD.plot_results --visualization_sample --seed 123
 ```
 
 输出默认保存在 `data/NRD/data/m3_t2p5e-3/figures/`：
@@ -630,7 +624,7 @@ s_u(x)=\sqrt{\frac14\sum_{m=1}^{5}(u_m(x)-\bar u(x))^2},
 
 ```powershell
 # 读取并核验已有 40 个模型的测试误差，汇总后作图；无需 GPU
-..\.venv\Scripts\python.exe -m script.NRD.plot_results --test-errors `
+python -m script.NRD.plot_results --test-errors `
   --data-dir data/NRD/data/m3_t2p5e-3 `
   --scales 0.25 0.5 1 2 `
   --ensemble-metrics data/NRD/data/m3_t2p5e-3/ensemble_metrics_x0.25_x0.5_x1_x2.json `
@@ -657,7 +651,7 @@ s_u(x)=\sqrt{\frac14\sum_{m=1}^{5}(u_m(x)-\bar u(x))^2},
 在仓库根目录使用共享 Python 环境运行：
 
 ```powershell
-..\.venv\Scripts\python.exe -m script.NRD.plot_results --inversion `
+python -m script.NRD.plot_results --inversion `
   --data-dir data/NRD/data/m3_t2p5e-3 `
   --scale 2 `
   --surrogate-results-dir data/NRD/data/m3_t2p5e-3/optimization_map_x0.25_x0.5_x1_x2_8starts `
@@ -691,13 +685,11 @@ e_a=\frac{\|a(\xi^*)-a_{\mathrm{PDE\text{-}MAP}}\|_M}
 | DIOL-FNO 同输入真实 PDE 目标 | `Phi(G(a_DIOL), xi_DIOL*)` |
 | PDE-MAP 参考目标 | `Phi(G(a_ref), xi_ref)` |
 
-旧 README 中的 x2 数值属于历史 base 加两个邻点的训练 cohort，不作为本次 M=3 的结果展示。新数值由以下新目录中的完整结果导出。
-
 四个数据量共用同一个 PDE-MAP 参考值。输出直接存于 `data/NRD/data/m3_t2p5e-3/figures/`：
 
 | 文件 | 内容 |
 | --- | --- |
-| `NRD_inversion_x2.png` | 四联图；后两个面板标注 Ensemble MAP；四个面板使用同一色阶，覆盖所有显示场的范围，并标出 `-4、-3、-2、-1、0、1、2` 刻度。 |
+| `NRD_inversion_x2.png` | 四联图；后两个面板标注 Ensemble MAP；四个面板使用同一色阶，覆盖所有显示场的范围，共用最右侧一个 colorbar，标出 `-4、-3、-2、-1、0、1、2` 刻度。 |
 | `NRD_inversion_errors_x2.csv` | 四个规模 × 两种方法，共 8 行；记录规模、训练标签数、选中初值、收敛状态、参数场相对 FE L2 误差及其百分数。 |
 | `NRD_inversion_objectives_x2.csv` | 1 行 PDE-MAP 参考、8 行平均预测目标、8 行同输入真实 PDE 目标，共 17 行；记录规模、方法、目标类型、分项、总值和相对参考的有符号差值。 |
 
@@ -706,7 +698,7 @@ e_a=\frac{\|a(\xi^*)-a_{\mathrm{PDE\text{-}MAP}}\|_M}
 `NRD_inversion_objectives_x2.csv`  使用长表：每个规模保存前 4 项（FNO 平均预测目标 `Phi(u_bar_FNO(a_FNO), xi_FNO*)` , FNO 同输入真实 PDE 目标 `Phi(G(a_FNO), xi_FNO*)`,
 DIOL-FNO 平均预测目标  `Phi(u_bar_DIOL(a_DIOL), xi_DIOL*)` , DIOL-FNO 同输入真实 PDE 目标   `Phi(G(a_DIOL), xi_DIOL*)`）对应的观测误差项 (data misfit), 先验项 (prior penalty), 总目标值 (objective), 以及PDE的到的 PDE-MAP 参考值对应的总目标值。
 
-每行都保存观测误差项、先验项、总目标值及其与 PDE-MAP 参考目标的有符号差值。每组的平均预测行和真实 PDE 行使用相同的 `xi*`、参数场和先验项，区别仅在状态预测。PDE-MAP 参考行使用参考解自己的参数场。目标表不再逐成员列出 `G_i` 的目标值。
+每行都保存观测误差项、先验项、总目标值及其与 PDE-MAP 参考目标的有符号差值。每组的平均预测行和真实 PDE 行使用相同的 `xi*`、参数场和先验项，区别仅在状态预测。PDE-MAP 参考行使用参考解自己的参数场。
 
 真值只用于第一幅展示图；相对误差参考均为 PDE-MAP。此命令只读取并核验已有数组，不重新训练、推理、优化或求解 PDE。缺少任一请求规模、方法、成员预测或同输入 PDE 验证时停止，不用部分结果替代完整汇总。
 

@@ -24,7 +24,7 @@ from torch.func import jvp
 
 from src.fno2d import FNO2d
 from .data_utility import (
-    _exclusive_lock, atomic_write_json, canonical_hash, file_sha256,
+    _exclusive_lock, _replace_with_retry, atomic_write_json, canonical_hash, file_sha256,
     load_subset_arrays, normalization_statistics, normalize_scale, normalize_scales,
     read_json, scale_label, scaled_triple_count,
 )
@@ -251,7 +251,7 @@ def atomic_torch_save(path, value):
             torch.save(value, handle)
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(name, path)
+        _replace_with_retry(name, path)
     finally:
         if os.path.exists(name):
             os.unlink(name)

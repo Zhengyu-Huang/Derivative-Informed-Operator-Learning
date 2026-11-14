@@ -49,7 +49,8 @@ VISUALIZATION_STREAM = 50  # Independent of training, held-out data, and noise.
 
 
 def _draw_panel(figure, axes, triangulation, values, title, *, cax=None,
-                contours=True, title_size=15, colorbar_ticks=None, color_limits=None):
+                contours=True, title_size=15, colorbar_ticks=None, color_limits=None,
+                show_colorbar=True, colorbar_axes=None, title_pad=13):
     values = np.asarray(values).ravel()
     low, high = ((float(values.min()), float(values.max())) if color_limits is None
                  else color_limits)
@@ -65,14 +66,18 @@ def _draw_panel(figure, axes, triangulation, values, title, *, cax=None,
                         colors="white", linewidths=0.28, alpha=0.38)
     axes.set(xlim=(0., 1.), ylim=(0., 1.), aspect="equal")
     axes.set_axis_off()
-    axes.set_title(title, fontsize=title_size, pad=13)
-    colorbar = figure.colorbar(filled, ax=axes, cax=cax, fraction=0.046, pad=0.035,
-                              ticks=(ticker.MaxNLocator(nbins=5) if colorbar_ticks is None
-                                     else colorbar_ticks))
-    colorbar.ax.tick_params(labelsize=10, width=0.5, length=3)
-    colorbar.outline.set_linewidth(0.5)
-    colorbar.formatter = ticker.ScalarFormatter(useOffset=False)
-    colorbar.update_ticks()
+    axes.set_title(title, fontsize=title_size, pad=title_pad)
+    if show_colorbar:
+        shared = colorbar_axes is not None
+        colorbar = figure.colorbar(filled, ax=colorbar_axes if shared else axes, cax=cax,
+                                  fraction=0.02 if shared else 0.046,
+                                  pad=0.015 if shared else 0.035,
+                                  ticks=(ticker.MaxNLocator(nbins=5) if colorbar_ticks is None
+                                         else colorbar_ticks))
+        colorbar.ax.tick_params(labelsize=15, width=0.5, length=3)
+        colorbar.outline.set_linewidth(0.5)
+        colorbar.formatter = ticker.ScalarFormatter(useOffset=False)
+        colorbar.update_ticks()
 
 
 def visualization_sample(config, output_dir=DEFAULT_OUTPUT, *, seed=None, sample_id=0, dpi=250):
@@ -101,8 +106,8 @@ def visualization_sample(config, output_dir=DEFAULT_OUTPUT, *, seed=None, sample
     stem = output_dir / "NRD_visualization_sample"
     files = {extension: str(stem.with_suffix("." + extension))
              for extension in ("png", "svg", "json")}
-    with plt.rc_context({"font.family": "serif", "font.serif": ["DejaVu Serif"],
-                         "mathtext.fontset": "dejavuserif", "text.usetex": False,
+    with plt.rc_context({"font.family": "DejaVu Sans",
+                         "mathtext.fontset": "dejavusans", "text.usetex": False,
                          "svg.fonttype": "none", "figure.facecolor": "white"}):
         figure, axes = plt.subplots(1, 3, figsize=(12, 4.0), layout="constrained")
         try:
@@ -230,8 +235,8 @@ def inversion(results_dir=DEFAULT_RESULTS, output_dir=DEFAULT_OUTPUT, *, dpi=250
     stem = output_dir / "inversion"
     files = {extension: str(stem.with_suffix("." + extension))
              for extension in ("png", "svg", "json")}
-    with plt.rc_context({"font.family": "serif", "font.serif": ["DejaVu Serif"],
-                         "mathtext.fontset": "dejavuserif", "text.usetex": False,
+    with plt.rc_context({"font.family": "DejaVu Sans", 
+                         "mathtext.fontset": "dejavusans", "text.usetex": False,
                          "svg.fonttype": "none", "figure.facecolor": "white"}):
         figure = plt.figure(figsize=(16.0, 4.3))
         # Fixed square panels leave room for two-line titles and colorbar labels.
@@ -973,19 +978,20 @@ def ensemble_inversion(results_dir=DEFAULT_RESULTS, output_dir=DEFAULT_OUTPUT, *
               max(2., *(float(field.max()) for field in fields.values())))
     colorbar_ticks = [-4., -3., -2., -1., 0., 1., 2.]
     triangulation = tri.Triangulation(solver.coordinates[:, 0], solver.coordinates[:, 1], triangles=solver.triangles)
-    titles = ("Data-Generating\nInput Field (True)", "Inverse Solution\nby PDE (MAP Reference)",
-              "Inverse Solution by FNO\nEnsemble MAP", "Inverse Solution by DIOL-FNO\nEnsemble MAP")
+    titles = ("Data-generating\ninput field (true)", "Inverse solution\nby PDE (MAP reference)",
+              "Inverse solution by FNO\nensemble MAP", "Inverse solution by DIOL-FNO\nensemble MAP")
     output.mkdir(parents=True, exist_ok=True)
     files = {"png": str(output / f"NRD_inversion_x{scale_label(scale)}.png"),
              "errors_csv": str(output / f"NRD_inversion_errors_x{scale_label(scale)}.csv"),
              "objectives_csv": str(output / f"NRD_inversion_objectives_x{scale_label(scale)}.csv")}
-    with plt.rc_context({"font.family": "serif", "font.serif": ["DejaVu Serif"],
-                         "mathtext.fontset": "dejavuserif", "text.usetex": False, "figure.facecolor": "white"}):
-        figure, axes = plt.subplots(1, 4, figsize=(17., 4.4), layout="constrained")
+    with plt.rc_context({"font.family": "DejaVu Sans",
+                         "mathtext.fontset": "dejavusans", "text.usetex": False, "figure.facecolor": "white"}):
+        figure, axes = plt.subplots(1, 4, figsize=(14., 4.0), layout="constrained")
         try:
             for index, (key, title) in enumerate(zip(("true", "pde", "output", "diol"), titles)):
                 _draw_panel(figure, axes[index], triangulation, fields[key], title, contours=index != 0,
-                            title_size=13, colorbar_ticks=colorbar_ticks, color_limits=limits)
+                            title_size=15, title_pad=8, colorbar_ticks=colorbar_ticks, color_limits=limits,
+                            show_colorbar=index == len(axes) - 1, colorbar_axes=axes)
             if mode == "smoke":
                 figure.suptitle("Smoke run: incomplete training protocol", color="#984333", fontsize=10)
             figure.savefig(files["png"], dpi=dpi, facecolor="white")
@@ -1113,8 +1119,8 @@ def memberwise_inversion(memberwise_results_dir, results_dir=DEFAULT_RESULTS,
     output.mkdir(parents=True, exist_ok=True)
     files = {"png": str(output / f"NRD_memberwise_inversion_x{scale_label(scale)}.png"),
              "csv": str(output / f"NRD_memberwise_inversion_errors_x{scale_label(scale)}.csv")}
-    with plt.rc_context({"font.family": "serif", "font.serif": ["DejaVu Serif"],
-                         "mathtext.fontset": "dejavuserif", "text.usetex": False,
+    with plt.rc_context({"font.family": "DejaVu Sans",
+                         "mathtext.fontset": "dejavusans", "text.usetex": False,
                          "figure.facecolor": "white"}):
         figure, axes = plt.subplots(1, 4, figsize=(17., 4.4), layout="constrained")
         try:
@@ -1683,13 +1689,17 @@ def test_errors(data_dir=DEFAULT_DATA, output_dir=DEFAULT_OUTPUT, *, ensemble_me
             row[f"{quantity}_error_sample_std_percentage_points"] = 100 * values["sample_std"]
         summaries.append(row)
     output.mkdir(parents=True, exist_ok=True)
-    colors, labels = {"diol": "#176b87", "output": "#bb5a24"}, {"diol": "DIOL-FNO", "output": "FNO"}
+    colors, labels = {"diol": "#1f77b4", "output": "#d62728"}, {"diol": "DIOL-FNO", "output": "FNO"}
     files = {"test_error_mean_std": {"png": str(output / "NRD_test_error_mean_std.png")},
              "test_error_statistics": {"csv": str(output / "NRD_test_error_statistics.csv")}}
     # budgets = sorted({row["training_forward_labels"] for row in summaries})
     budgets = [192, 384, 768, 1536, 3072, 6144]
-    with plt.rc_context({"font.family": "DejaVu Sans", "figure.facecolor": "white"}):
-        figure, axes = plt.subplots(1, 2, figsize=(9.2, 4.2), layout="constrained")
+    with plt.rc_context({"font.family": "DejaVu Sans", "font.size": 12,
+                         "axes.titlesize": 12, "axes.labelsize": 12,
+                         "xtick.labelsize": 12, "ytick.labelsize": 12,
+                         "legend.fontsize": 12, "legend.title_fontsize": 12,
+                         "figure.facecolor": "white"}):
+        figure, axes = plt.subplots(1, 2, figsize=(9, 3.5), layout="constrained")
         try:
             for ax, quantity in zip(axes, ("state", "jvp")):
                 for arm in ("output","diol"):
@@ -1697,28 +1707,30 @@ def test_errors(data_dir=DEFAULT_DATA, output_dir=DEFAULT_OUTPUT, *, ensemble_me
                     x = [row["training_forward_labels"] for row in rows]
                     y = [row[f"{quantity}_error_mean_percent"] for row in rows]
                     sd = [row[f"{quantity}_error_sample_std_percentage_points"] for row in rows]
-                    ax.errorbar(x, y, yerr=sd, fmt="o-", capsize=4, color=colors[arm], label=labels[arm])
+                    ax.errorbar(x, y, yerr=sd, fmt="o-", capsize=4, color=colors[arm], label=labels[arm],
+                                markerfacecolor="none" if arm == "diol" else colors[arm],
+                                markeredgecolor=colors[arm])
                 
                 low = min(row[f"{quantity}_error_mean_percent"] - row[f"{quantity}_error_sample_std_percentage_points"] for row in summaries)
                 high = max(row[f"{quantity}_error_mean_percent"] + row[f"{quantity}_error_sample_std_percentage_points"] for row in summaries)
                 # ax.set_ylim(min(0, low * 1.1), high * 1.2 if high > 0 else 1.)
-                ax.set(xlabel=r"Training data size ($N$)", ylabel=r"Relative $L_2$ error (%)",
+                ax.set(xlabel=r"Training data size ($NM$)", ylabel=r"Relative $L_2$ error (%)",
                        title=f"Solution error" if quantity == "state" else f"Jacobian-vector product error")
                 ax.set_xscale("log", base=2)
                 ax.set_xticks(budgets, [f"{value:,}" for value in budgets])
                 ax.xaxis.set_minor_locator(ticker.NullLocator())
-                ax.grid(alpha=.2)
+                ax.grid(alpha=.25)
                 
 
             dino_data = np.load("data/NRD/poisson_results.npz")
-            axes[0].plot(dino_data["n_train_values"], 100*dino_data["dino_mixed_res_l2"], marker="s", linestyle="--", label="DINO Mixed Res")
-            axes[0].plot(dino_data["n_train_values"], 100*dino_data["dino_subspace_l2"], marker="^", linestyle="--", label="DINO KLE-POD")
-            axes[0].plot(dino_data["n_train_values"], 100*dino_data["dino_as_l2"], marker="d", linestyle="--", label="DINO DIS")
-            axes[1].plot(dino_data["n_train_values"], 100*dino_data["dino_mixed_res_jac"], marker="s", linestyle="--", label="DINO Mixed Res")
-            axes[1].plot(dino_data["n_train_values"], 100*dino_data["dino_subspace_jac"], marker="^", linestyle="--", label="DINO KLE-POD")
-            axes[1].plot(dino_data["n_train_values"], 100*dino_data["dino_as_jac"], marker="d", linestyle="--", label="DINO DIS")
+            axes[0].plot(dino_data["n_train_values"], 100*dino_data["dino_mixed_res_l2"], marker="s", linestyle="--", color="C1", label="DINO Mixed Res")
+            axes[0].plot(dino_data["n_train_values"], 100*dino_data["dino_subspace_l2"], marker="^", linestyle="--", color="C2", label="DINO KLE-POD")
+            axes[0].plot(dino_data["n_train_values"], 100*dino_data["dino_as_l2"], marker="d", linestyle="--", color="C7", label="DINO DIS")
+            axes[1].plot(dino_data["n_train_values"], 100*dino_data["dino_mixed_res_jac"], marker="s", linestyle="--", color="C1", label="DINO Mixed Res")
+            axes[1].plot(dino_data["n_train_values"], 100*dino_data["dino_subspace_jac"], marker="^", linestyle="--", color="C2", label="DINO KLE-POD")
+            axes[1].plot(dino_data["n_train_values"], 100*dino_data["dino_as_jac"], marker="d", linestyle="--", color="C7", label="DINO DIS")
             axes[0].legend()
-            axes[1].legend()
+            # axes[1].legend()
 
             figure.savefig(files["test_error_mean_std"]["png"], dpi=dpi, facecolor="white")
         finally:
