@@ -1,0 +1,91 @@
+{
+  "schema_version": 1,
+  "experiment": "NRD_three_OU_neighbors_without_base_t2p5e-3_relative_FE_L2",
+  "scales": [
+    1,
+    2,
+    4,
+    8
+  ],
+  "arms": [
+    "diol",
+    "output"
+  ],
+  "seeds": [
+    20260920,
+    20260921,
+    20260922,
+    20260923,
+    20260924
+  ],
+  "base_diol_triples": 1024,
+  "epochs": 500,
+  "batch_triples": 16,
+  "batch_points": 48,
+  "validation_triples": 512,
+  "test_triples": 64,
+  "model": {
+    "width": 64,
+    "modes_x": 32,
+    "modes_y": 32,
+    "layers": 4,
+    "padding": 16,
+    "projection_width": 128,
+    "include_grid": true
+  },
+  "optimizer": {
+    "kind": "Adam",
+    "base_lr": 0.001,
+    "weight_decay": 0.0001
+  },
+  "scheduler": {
+    "kind": "OneCycleLR",
+    "div_factor": 2.0,
+    "final_div_factor": 100.0,
+    "pct_start": 0.2
+  },
+  "loss": {
+    "output": "mean_per_endpoint_relative_FE_L2",
+    "derivative": "mean_per_edge_relative_FE_L2_of_midpoint_JVP_vs_state_difference",
+    "edges": [
+      [
+        0,
+        1
+      ],
+      [
+        0,
+        2
+      ],
+      [
+        1,
+        2
+      ]
+    ],
+    "lambda_df": 1.0,
+    "squared_relative_error": false,
+    "norm": "consistent_triangular_P1_mass",
+    "reference_floor": "torch.finfo(dtype).eps"
+  },
+  "normalization": "per_arm_training_only_scalar_population_mean_std_floor_1e-6",
+  "checkpoint_selection": "minimum_validation_total_for_each_arm",
+  "dtype": "float32",
+  "allow_tf32": false,
+  "checkpoint_every_epochs": 1,
+  "cpu_threads": 4,
+  "test_use": "report_only_after_best_checkpoint_selection",
+  "map": {
+    "ensemble": "five_member_mean",
+    "starts": 8,
+    "maxiter": 300,
+    "gtol": 1e-06,
+    "dtype": "float64",
+    "optimizer": "inexact_Newton_CG_with_Armijo"
+  },
+  "training_dataset_contract": {
+    "training_construction": "three_OU_neighbors_without_base",
+    "train_time": 0.0025,
+    "validation_time": 0.00125,
+    "test_time": 0.005,
+    "output_training_selection": "first_neighbor_of_independent_triples"
+  }
+}
