@@ -19,6 +19,7 @@ if __package__ in (None, ""):
     __package__ = "script.NRD"
 
 from .data_utility import (
+    read_json as _read_json,
     DEFAULT_DATA, MAIN_NAME, PROTOCOL, _assert_subset_arrays, _read_subset_plan,
     _read_subset_sources, _subset_expected_arrays, atomic_write_json, atomic_write_npz,
     authenticate_dataset, authenticate_subsets, canonical_hash, dataset_arms, file_sha256,
@@ -36,10 +37,6 @@ SCALES = (0.25, 0.5, 1, 2)
 SEEDS = (20260920, 20260921, 20260922, 20260923, 20260924)
 ARMS = ("diol", "output")
 METRIC_KEYS = ("state_sample_relative_l2_mean", "jvp_sample_relative_l2_mean")
-
-
-def _read_json(path):
-    return json.loads(Path(path).read_text(encoding="utf-8"))
 
 
 def _member_statistics(scale, arm, labels, members):
@@ -98,14 +95,12 @@ def member_test_error_statistics(evaluation_report):
     test = report["test"]
     endpoints, jvp_count = test.get("endpoint_count"), test.get("jvp_count", test.get("triples"))
     require(test.get("heldout_protocol") == PROTOCOL, "Unsupported held-out evaluation protocol")
-    centers_only = True
     require(positive_integer(endpoints) and positive_integer(jvp_count)
             and endpoints == jvp_count and test.get("triples") == jvp_count,
             "Inconsistent evaluation test sample counts")
     require(mode != "formal" or (endpoints, jvp_count) == (512,512), "Formal member statistics have unexpected test counts")
-    if centers_only:
-        require(test.get("generated_labels") == 3*jvp_count and test.get("evaluated_outputs") == jvp_count,
-                "Generated and evaluated test counts disagree")
+    require(test.get("generated_labels") == 3*jvp_count and test.get("evaluated_outputs") == jvp_count,
+            "Generated and evaluated test counts disagree")
     rows = report.get("results")
     require(isinstance(rows, list) and report.get("checkpoint_count") == 5 * len(rows),
             "Evaluation checkpoint count differs from its groups")

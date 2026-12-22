@@ -25,6 +25,7 @@ if __package__ in (None, ""):
     __package__ = "script.NRD"
 
 from .data_utility import (
+    read_json,
     DEFAULT_CONFIG, _exclusive_lock, atomic_write_json, atomic_write_npz, canonical_hash,
     case_name, dataset_arms, file_sha256, GaussianFEMPrior, inclusion_truth, is_main, load_config,
     make_solver, normalized_test, observation_matrix, ou_neighbors, raw_path, resolve_data_dir,
@@ -43,7 +44,7 @@ def _verified_inverse_record(root, protocol_hash):
     data_path, record_path = root / "inverse.npz", root / "inverse.json"
     if not record_path.exists():
         return None
-    record = json.loads(record_path.read_text(encoding="utf-8"))
+    record = read_json(record_path)
     if (record.get("protocol_hash") != protocol_hash or record.get("stage") != "inverse"
             or record.get("start") != 0 or record.get("stop") != 1
             or record.get("file") != "inverse.npz"):
@@ -94,11 +95,11 @@ def generate_inverse_observations(config, output_dir, *, solver_factory=make_sol
             protocol["inverse_triple_source"] = triple_source
         protocol_hash = canonical_hash(protocol)
         if protocol_path.exists():
-            old = json.loads(protocol_path.read_text(encoding="utf-8"))
+            old = read_json(protocol_path)
             if old.get("protocol_hash") != protocol_hash or old.get("protocol") != protocol:
                 raise ValueError("Configuration, implementation, or solver protocol mismatch")
             config_path = root / "config.input.json"
-            if config_path.exists() and json.loads(config_path.read_text(encoding="utf-8")) != config:
+            if config_path.exists() and read_json(config_path) != config:
                 raise ValueError("Saved input configuration disagrees with protocol")
         else:
             atomic_write_json(protocol_path, {"protocol_hash": protocol_hash, "protocol": protocol})
@@ -321,10 +322,6 @@ def plan_triples(config):
             "max_attempts_per_slot": data["max_attempts_per_slot"]}
 
 
-def _triple_read_json(path):
-    return json.loads(Path(path).read_text(encoding="utf-8"))
-
-
 def _triple_paths(root, split, start, stop):
     # Shards can live in the shared FNO directory. Commits keep their logical
     # split names so existing authenticated manifests remain byte-identical.
@@ -427,21 +424,21 @@ def _triple_initialize_worker(config, root, protocol_hash):
                "solver": solver, "prior": GaussianFEMPrior(solver, config), "load_norm": load_norm}
 
 
-def _triple_sample_candidate(prior, config, split, candidate_id, *, with_base=False):
+def _triple_sample_candidate(prior, config, split, candidate_id):
+    """Return fields, innovations and the base field recorded for this candidate."""
     data = config["data"]["triple_dataset"]
     t = float(data.get(f"{split}_time", data["train_time"]))
     if split == "validation_output":
         sampled = [ou_neighbors(prior, config["seed"], triple_streams(config)[split], 3*candidate_id+j, t) for j in range(3)]
         fields = np.stack([item[0][0] for item in sampled])
         noise = np.stack([item[1][0] for item in sampled])
-        return (fields, noise, fields[0]) if with_base else (fields, noise)
+        return fields, noise, fields[0]
     if split in ("train", "validation"):
-        fields, innovations, base = ou_neighbors(prior, config["seed"], triple_streams(config)[split], candidate_id, t)
-        return (fields, innovations, base) if with_base else (fields, innovations)
+        return ou_neighbors(prior, config["seed"], triple_streams(config)[split], candidate_id, t)
     center = prior.sample(config["seed"], _TRIPLE_STREAMS[split][0], candidate_id)
     direction = prior.sample(config["seed"], _TRIPLE_STREAMS[split][1], candidate_id)
     fields = normalized_test(center, direction, prior.mass, data["test_distance"])
-    return (fields, direction[None], center) if with_base else (fields, direction[None])
+    return fields, direction[None], center
 
 
 def _triple_generate_shard(task):
@@ -479,7 +476,7 @@ def _triple_generate_shard(task):
                     continue
                 candidate_id = slot + retry * count
                 key = {"id": slot, "retry": retry, "candidate_id": candidate_id}
-                candidate, noise, base = _triple_sample_candidate(prior, config, split, candidate_id, with_base=True)
+                candidate, noise, base = _triple_sample_candidate(prior, config, split, candidate_id)
                 candidate_states, candidate_quality = [], []
                 for point in range(split_group_size(config, split)):
                     evaluation_id = f"{run_id}:{slot}:{retry}:{point}"
@@ -569,7 +566,7 @@ def _triple_verified_record(root, task, protocol_hash):
         if data_path.exists() and not ledger_path.exists():
             raise ValueError(f"Unowned uncommitted data: {data_path}")
         return None
-    record = _triple_read_json(commit_path)
+    record = read_json(commit_path)
     split, start, stop = task
     expected = {"protocol_hash": protocol_hash, "split": split, "start": start, "stop": stop,
                 "file": f"{split}/{data_path.name}",
@@ -672,7 +669,7 @@ def prepare_training_reuse(config, source):
     root = Path(source).resolve()
     files = {name: file_sha256(root / name) for name in ("triples_config.input.json", "triples_protocol.json", "triples_manifest.json")}
     old, protocol_hash, protocol = _authenticated_triple_protocol(root)
-    manifest = _triple_read_json(root / "triples_manifest.json")
+    manifest = read_json(root / "triples_manifest.json")
     fingerprint = {"manifest_sha256": files["triples_manifest.json"],
                    "protocol_sha256": files["triples_protocol.json"], "protocol_hash": protocol_hash}
     for key in ("seed", "pde", "prior"):
@@ -808,7 +805,7 @@ def _triple_protocol(config):
 def _authenticated_triple_protocol(data_dir, *, config=None):
     """Authenticate scientific metadata without accepting any label shards."""
     root = Path(data_dir).resolve()
-    saved = _triple_read_json(root / "triples_protocol.json")
+    saved = read_json(root / "triples_protocol.json")
     historical = saved["protocol"]
     protocol_hash = canonical_hash(historical)
     if saved.get("protocol_hash") != protocol_hash:
@@ -834,7 +831,7 @@ def _authenticated_triple_protocol(data_dir, *, config=None):
     if (set(versions) != {"python", "numpy", "scipy"}
             or any(not isinstance(value, str) or not value for value in versions.values())):
         raise ValueError("Invalid historical producer versions")
-    if _triple_read_json(root / "triples_config.input.json") != config:
+    if read_json(root / "triples_config.input.json") != config:
         raise ValueError("Saved triple input configuration disagrees with protocol")
     return config, protocol_hash, expected
 
@@ -848,7 +845,7 @@ def authenticate_completed_triples(data_dir, *, config=None):
     """
     root = Path(data_dir).resolve()
     config, protocol_hash, expected = _authenticated_triple_protocol(root, config=config)
-    manifest = _triple_read_json(root / "triples_manifest.json")
+    manifest = read_json(root / "triples_manifest.json")
     plan = expected["plan"]
     tasks = list(_triple_tasks(plan))
     counts = {split: plan["splits"][split]["triples"] for split in split_names(config)}
@@ -914,8 +911,8 @@ def run_triples(config, output_dir, *, workers=1, max_new_shards=None):
         config_path = root / "triples_config.input.json"
         manifest_path = root / "triples_manifest.json"
         if protocol_path.exists():
-            saved = _triple_read_json(protocol_path)
-            if manifest_path.exists() and _triple_read_json(manifest_path).get("status") == "complete":
+            saved = read_json(protocol_path)
+            if manifest_path.exists() and read_json(manifest_path).get("status") == "complete":
                 manifest = authenticate_completed_triples(root, config=config)
                 return {**manifest, "new_shards": 0, "new_forward_solves": 0,
                         "workers": workers, "output_dir": str(root)}
@@ -928,7 +925,7 @@ def run_triples(config, output_dir, *, workers=1, max_new_shards=None):
                 raise ValueError("Existing triple files have no matching triples_protocol.json; refusing to overwrite")
             inverse_path = root / "protocol.json"
             if inverse_path.exists():
-                inverse = _triple_read_json(inverse_path)
+                inverse = read_json(inverse_path)
                 inverse_protocol = inverse.get("protocol", {})
                 if (canonical_hash(inverse_protocol) != inverse.get("protocol_hash")
                         or inverse_protocol.get("config") != config
@@ -937,10 +934,10 @@ def run_triples(config, output_dir, *, workers=1, max_new_shards=None):
             elif any(path.name != ".generation.lock" for path in root.iterdir()):
                 raise ValueError("Nonempty output root has no recognizable NRD protocol")
             atomic_write_json(protocol_path, {"protocol": protocol, "protocol_hash": protocol_hash})
-        if config_path.exists() and _triple_read_json(config_path) != config:
+        if config_path.exists() and read_json(config_path) != config:
             raise ValueError("Saved triple input configuration disagrees with protocol")
         if manifest_path.exists():
-            old_manifest = _triple_read_json(manifest_path)
+            old_manifest = read_json(manifest_path)
             if old_manifest.get("protocol_hash") != protocol_hash:
                 raise ValueError("Foreign triple manifest")
             expected_commit_names = {f"{task[0]}/{_triple_paths(root, *task)[1].name}" for task in tasks}
@@ -1048,9 +1045,9 @@ def _existing_generation_config(root, requested):
     complete-data path still checks all manifests, ledgers and source hashes.
     """
     manifest = root / "triples_manifest.json"
-    if not manifest.is_file() or _triple_read_json(manifest).get("status") != "complete":
+    if not manifest.is_file() or read_json(manifest).get("status") != "complete":
         return requested
-    frozen = _triple_read_json(root / "triples_config.input.json")
+    frozen = read_json(root / "triples_config.input.json")
     metadata = {"status", "training_plan", "output_dir", "training_reuse"}
     if ({k: v for k, v in requested.items() if k not in metadata}
             == {k: v for k, v in frozen.items() if k not in metadata}):

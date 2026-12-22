@@ -31,6 +31,7 @@ if __package__ in (None, ""):
     __package__ = "script.NRD"
 
 from .data_utility import (
+    read_json as _json,
     DEFAULT_DATA, SUPPORTED_SCALES, _exclusive_lock, atomic_write_json, atomic_write_npz,
     authenticate_dataset, canonical_hash, file_sha256, GaussianFEMPrior, inclusion_truth,
     l2_norm_squared, load_config, load_npz, make_solver, normalize_scale, normalize_scales,
@@ -463,7 +464,7 @@ def load_inverse_data(data_dir):
     root = Path(data_dir)
     config_path, protocol_path = root / "config.input.json", root / "protocol.json"
     config = load_config(config_path)
-    envelope = json.loads(protocol_path.read_text(encoding="utf-8"))
+    envelope = _json(protocol_path)
     protocol = envelope.get("protocol")
     if not isinstance(protocol, dict) or envelope.get("protocol_hash") != canonical_hash(protocol):
         raise ValueError("Invalid frozen generation protocol hash")
@@ -535,7 +536,7 @@ def same_problem_config(a, b):
 
 def _completed_json(path):
     try:
-        value = json.loads(path.read_text(encoding="utf-8"))
+        value = _json(path)
     except (OSError, ValueError) as error:
         raise ValueError(f"Cannot read completed-result metadata: {path.name}") from error
     if not isinstance(value, dict):
@@ -784,15 +785,11 @@ def _settings(config, maxiter, gtol):
     return settings
 
 
-def _read_json(path):
-    return json.loads(Path(path).read_text(encoding="utf-8"))
-
-
 def _freeze_arrays(root, name, arrays, protocol_hash):
     path = root / (name + ".npz")
     commit_path = path.with_suffix(".json")
     if commit_path.exists():
-        commit = _read_json(commit_path)
+        commit = _json(commit_path)
         if (commit.get("protocol_hash") != protocol_hash or commit.get("file") != path.name
                 or not path.is_file() or commit.get("sha256") != file_sha256(path)):
             raise ValueError(f"Frozen {name} checksum or protocol mismatch")
@@ -810,7 +807,7 @@ def _load_start(root, index, protocol_hash, dimension, n):
     path = root / "starts" / f"start_{index:02d}.json"
     if not path.exists():
         return None
-    record = _read_json(path)
+    record = _json(path)
     if record.get("protocol_hash") != protocol_hash or record.get("id") != index:
         raise ValueError(f"Start {index} protocol mismatch")
     if record.get("status") == "failed":
@@ -979,7 +976,7 @@ def run_optimization(config, data_dir=DEFAULT_DATA_DIR, output_dir=None, *,
         protocol_path = root / "protocol.json"
         envelope = {"protocol_hash": protocol_hash, "protocol": protocol}
         if protocol_path.exists():
-            if _read_json(protocol_path) != envelope:
+            if _json(protocol_path) != envelope:
                 raise ValueError("Optimization protocol mismatch; use a new output directory")
         else:
             atomic_write_json(protocol_path, envelope)
@@ -1115,10 +1112,6 @@ def _check_frozen_cohort(protocol, frozen):
                 expected_path = Path(expected_identity["training_root"]) / group / f"seed{member['seed']}" / "best.pt"
                 _require(Path(member["file"]).resolve() == expected_path.resolve(),
                          "Frozen member path differs from the selected model root")
-
-
-def _json(path):
-    return json.loads(Path(path).read_text(encoding="utf-8"))
 
 
 def _authenticate(path, digest):

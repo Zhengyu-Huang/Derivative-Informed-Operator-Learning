@@ -30,6 +30,7 @@ if __package__ in (None, ""):
     __package__ = "script.NRD"
 
 from .data_utility import (
+    read_json as _read_json,
     DEFAULT_CONFIG, DEFAULT_DATA, SUPPORTED_SCALES, atomic_write_json, canonical_hash,
     dataset_arms, file_sha256, GaussianFEMPrior, load_config, load_npz, make_solver,
     normalize_scale, normalize_scales, observation_matrix, resolve_data_dir, saved_path,
@@ -148,10 +149,6 @@ def _check_surrogate_reference(protocol, results_dir):
                       ("protocol.json", "pde_protocol_sha256"), ("map.npz", "pde_map_sha256")):
         if file_sha256(root / name) != protocol["reference"].get(key):
             raise ValueError(f"Surrogate candidates use a different PDE reference: {root / name}")
-
-
-def _read_json(path):
-    return json.loads(Path(path).read_text(encoding="utf-8"))
 
 
 def _save_figure(figure, stem, dpi):

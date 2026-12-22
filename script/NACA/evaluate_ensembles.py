@@ -9,7 +9,6 @@ run's ``best.pt``; it never trains or invokes SU2.
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 from pathlib import Path
 from typing import Any
@@ -23,11 +22,11 @@ from src.fno1d import FNO1d, PhysicalFNO1d
 from .train_utility import (
     TripleDataset,
     _device_batch,
-    _metrics,
+    centered_metrics as _metrics,
     _pressure_force_coefficients_batch,
     _surface_sample_relative_l1_values,
 )
-from .data_utility import RUN_ROOT, baseline_training_root as default_baseline, subset_path
+from .data_utility import RUN_ROOT, _sha256, baseline_training_root as default_baseline, subset_path
 from .transport import ALGORITHM_VERSIONS, ARM_POINTS, CHORD_POINT, LEGACY_POINT
 
 # A comparison always pairs the updated physical secant with the analytic DT arm.
@@ -202,34 +201,30 @@ def _member_prediction_disagreement(
     with torch.no_grad():
         for cpu_batch in DataLoader(dataset, batch_size=batch_size, shuffle=False):
             batch = _device_batch(cpu_batch, device)
-            for suffix in ("center",):
-                geometry = batch[f"geometry_{suffix}"]
-                target = batch[f"pressure_{suffix}"]
-                predictions = torch.stack([member(geometry) for member in members])
-                cp_std = predictions.std(dim=0, correction=1)
-                cp_values.append(
-                    _surface_sample_relative_l1_values(cp_std, target, geometry).cpu()
-                )
-                forces = [
-                    _pressure_force_coefficients_batch(geometry, prediction, aoa_deg)
-                    for prediction in predictions
-                ]
-                lift_std = torch.stack([lift for lift, _ in forces]).std(dim=0, correction=1)
-                drag_std = torch.stack([drag for _, drag in forces]).std(dim=0, correction=1)
-                true_drag = batch[f"drag_{suffix}"]
-                true_lift = batch[f"lift_{suffix}"]
-                tiny = torch.finfo(true_drag.dtype).eps
-                drag_values.append((drag_std / true_drag.abs().clamp_min(tiny)).cpu())
-                lift_values.append((lift_std / true_lift.abs().clamp_min(tiny)).cpu())
-            center = batch["geometry_center"]
+            geometry = batch["geometry_center"]
+            target = batch["pressure_center"]
             direction = batch["direction_center"]
-            tangents = torch.stack([
-                jvp(member, (center,), (direction,))[1] for member in members
-            ])
-            jvp_std = tangents.std(dim=0, correction=1)
+            predictions, tangents = zip(*(jvp(member, (geometry,), (direction,)) for member in members))
+            predictions = torch.stack(predictions)
+            cp_std = predictions.std(dim=0, correction=1)
+            cp_values.append(
+                _surface_sample_relative_l1_values(cp_std, target, geometry).cpu()
+            )
+            forces = [
+                _pressure_force_coefficients_batch(geometry, prediction, aoa_deg)
+                for prediction in predictions
+            ]
+            lift_std = torch.stack([lift for lift, _ in forces]).std(dim=0, correction=1)
+            drag_std = torch.stack([drag for _, drag in forces]).std(dim=0, correction=1)
+            true_drag = batch["drag_center"]
+            true_lift = batch["lift_center"]
+            tiny = torch.finfo(true_drag.dtype).eps
+            drag_values.append((drag_std / true_drag.abs().clamp_min(tiny)).cpu())
+            lift_values.append((lift_std / true_lift.abs().clamp_min(tiny)).cpu())
+            jvp_std = torch.stack(tangents).std(dim=0, correction=1)
             jvp_values.append(
                 _surface_sample_relative_l1_values(
-                    jvp_std, batch["pressure_derivative_center"], center
+                    jvp_std, batch["pressure_derivative_center"], geometry
                 ).cpu()
             )
     return {
@@ -240,11 +235,6 @@ def _member_prediction_disagreement(
         "drag_mean_sample_relative": float(torch.cat(drag_values).double().mean()),
         "lift_mean_sample_relative": float(torch.cat(lift_values).double().mean()),
     }
-
-
-def _sha256(path: Path) -> str:
-    with path.open("rb") as stream:
-        return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
 def evaluate_group(scale: int, arm: str, device: torch.device, *,

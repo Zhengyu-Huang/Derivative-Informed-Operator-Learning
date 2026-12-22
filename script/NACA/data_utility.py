@@ -109,8 +109,8 @@ def relocate_records(obj, *, legacy=False):
 SURFACE_FLAGS = {"upper": 1, "lower": 0}
 
 
-def _read_json(path: Path) -> dict[str, Any]:
-    with path.open(encoding="utf-8") as stream:
+def _read_json(path: Path | str) -> dict[str, Any]:
+    with Path(path).open(encoding="utf-8") as stream:
         return json.load(stream)
 
 
@@ -146,12 +146,9 @@ def _set_option(text: str, key: str, value: str) -> str:
     return text.rstrip() + f"\n{replacement}\n"
 
 
-def _sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as stream:
-        for block in iter(lambda: stream.read(1024 * 1024), b""):
-            digest.update(block)
-    return digest.hexdigest()
+def _sha256(path: Path | str) -> str:
+    with Path(path).open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
 def replace_with_retry(source: Path, destination: Path) -> None:

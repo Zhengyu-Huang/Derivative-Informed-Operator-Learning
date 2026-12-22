@@ -41,7 +41,7 @@ import matplotlib.pyplot as plt
 import matplotlib.tri as mtri
 import numpy as np
 
-from .data_utility import RUN_ROOT, SU2EndpointRunner, raw_path, training_records
+from .data_utility import RUN_ROOT, SU2EndpointRunner, _read_json, _sha256, raw_path, training_records
 from .evaluate_ensembles import (CHORD_POINT, LINEARIZATION_POINTS, model_root, resolve_model_roots, validate_algorithm,
                                  validate_evaluation_algorithm, validate_training_completion)
 
@@ -116,16 +116,6 @@ TEST_ERROR_COLUMNS = (
     "mean_fraction", "sample_variance_fraction_squared", "sample_std_fraction",
     "mean_percent", "sample_variance_percentage_points_squared", "sample_std_percentage_points",
 )
-
-
-def _read_json(path: Path) -> dict[str, Any]:
-    with path.open(encoding="utf-8") as stream:
-        return json.load(stream)
-
-
-def _sha256(path: Path) -> str:
-    with path.open("rb") as stream:
-        return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
 def _test_error_summary(values: list[float]) -> dict[str, float]:

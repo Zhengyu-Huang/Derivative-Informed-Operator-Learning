@@ -4,7 +4,6 @@ from __future__ import annotations
 import argparse
 from contextlib import contextmanager
 from datetime import datetime, timezone
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -15,7 +14,10 @@ import time
 import traceback
 
 from .transport import CHORD_POINT, LEGACY_POINT
-from .data_utility import fno_root, is_main, raw_path, relocate_records, saved_path, subset_path
+from .data_utility import (
+    _read_json as read, _sha256 as digest, fno_root, is_main, raw_path,
+    relocate_records, saved_path, subset_path,
+)
 
 ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_ROOT = ROOT / "data/NACA/data/m3_t2p5e-3_val512_test512_d1e-3"
@@ -28,15 +30,6 @@ SUMMARY_FILES = ("accuracy.csv", "risk_optimization.csv", "cp_errors.png", "jvp_
 
 def now():
     return datetime.now(timezone.utc).isoformat()
-
-
-def digest(path):
-    with Path(path).open("rb") as stream:
-        return hashlib.file_digest(stream, "sha256").hexdigest()
-
-
-def read(path):
-    return json.loads(Path(path).read_text(encoding="utf-8"))
 
 
 def local_plan(plan):

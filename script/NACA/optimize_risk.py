@@ -15,7 +15,6 @@ from __future__ import annotations
 import argparse
 from contextlib import contextmanager
 from dataclasses import dataclass
-import hashlib
 import json
 import math
 import os
@@ -41,7 +40,8 @@ if str(REPOSITORY_ROOT) not in sys.path:
     sys.path.insert(0, str(REPOSITORY_ROOT))
 
 from script.NACA.data_utility import (
-    RUN_ROOT, _read_numeric_csv, _set_option, canonicalize_surface, raw_path, saved_path, subset_path,
+    RUN_ROOT, _read_json, _read_numeric_csv, _set_option, _sha256,
+    canonicalize_surface, raw_path, saved_path, subset_path,
 )
 from script.NACA.train_utility import _surface_quadrature_weights
 from script.NACA.transport import CHORD_POINT, LEGACY_POINT
@@ -377,16 +377,6 @@ def _physical_margins(
 
 def _is_feasible(margins: dict[str, float], tolerance: float = 1.0e-4) -> bool:
     return all(value >= -tolerance for value in margins.values())
-
-
-def _read_json(path: Path) -> dict[str, Any]:
-    with path.open(encoding="utf-8") as stream:
-        return json.load(stream)
-
-
-def _sha256(path: Path) -> str:
-    with path.open("rb") as stream:
-        return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
 def _write_json_atomic(path: Path, document: dict[str, Any]) -> None:

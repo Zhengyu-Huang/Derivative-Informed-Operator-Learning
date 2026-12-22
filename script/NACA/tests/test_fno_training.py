@@ -133,9 +133,7 @@ def test_training_job_dispatches_to_matching_utility_method(
         assert (args.edge_mode, args.model_kind, args.methods) == (
             "all_three", "fno", [arm]
         )
-        assert (args.lambda_df, args.lambda_drag, args.restartable_fno) == (
-            1.0, 0.0, True
-        )
+        assert (args.lambda_df, args.lambda_drag) == (1.0, 0.0)
     else:
         assert args.train_npz == job.dataset_dir / "train.npz"
         assert args.validation_npz == job.dataset_dir / "validation.npz"
@@ -228,6 +226,32 @@ def test_generated_test_metadata_is_read_from_npz(tmp_path: Path) -> None:
     test = train_utility.TripleDataset(path)
     assert test.sampling_kind == "normalized_centered_probit_tangent"
     assert test.test_distance == pytest.approx(.001)
+
+
+def test_test_metrics_share_one_forward_pass_per_batch():
+    class Pressure(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.calls = 0
+
+        def forward(self, geometry):
+            self.calls += 1
+            return geometry[:, :2].square()
+
+    x = torch.linspace(.05, .95, 8)
+    geometry = torch.stack((.1*x, -.05*x, x))
+    direction = torch.ones_like(geometry)
+    row = {"geometry_center": geometry, "pressure_center": geometry[:2].square(),
+           "direction_center": direction, "pressure_derivative_center": 2*geometry[:2],
+           "drag_center": torch.tensor(.005), "lift_center": torch.tensor(.3)}
+    model = Pressure()
+    metrics = train_utility.centered_metrics(
+        model, [row]*3, batch_size=2, device=torch.device("cpu"), aoa_deg=1.25,
+        derivative_weight=1., drag_epsilon=.005,
+    )
+    assert model.calls == 2
+    assert metrics["test_total_loss"] == pytest.approx(0.)
+    assert metrics["test_drag_loss"] == pytest.approx(.5 * metrics["drag_mean_sample_relative_error"])
 
 
 def test_fno_checkpoint_loads_with_same_pressure(tmp_path: Path) -> None:
@@ -333,8 +357,9 @@ def test_training_rejects_partial_edges_and_extra_drag_loss(tmp_path, edge_mode,
     config["training"]["local_secant_edges"] = edge_mode
     config["training"]["functional_loss"]["lambda_drag"] = drag_weight
     with pytest.raises(ValueError, match="requires all_three edges|requires lambda_drag=0"):
-        train_utility._train_diol_method("diol", config, dataset, dataset, tmp_path / "test.npz",
-                                        output_dir=tmp_path / "output", device=torch.device("cpu"))
+        train_utility._train_diol_method("diol", config, dataset, dataset, None,
+                                        output_dir=tmp_path / "output", device=torch.device("cpu"),
+                                        input_hashes={})
     assert not (tmp_path / "output").exists()
 
 
@@ -382,7 +407,7 @@ def test_dt_training_resume_checkpoint_and_test_smoke(tmp_path: Path, monkeypatc
     path.write_text(json.dumps(config))
     args = argparse.Namespace(config=path, dataset_dir=dataset, output_dir=tmp_path / "training",
                               methods=[method], epochs=2, seed=20260920, edge_mode="all_three",
-                              model_kind="fno", lambda_df=1., lambda_drag=0., restartable_fno=True,
+                              model_kind="fno", lambda_df=1., lambda_drag=0.,
                               device="cpu")
     original_epoch = train_utility._epoch
     calls = 0

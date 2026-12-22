@@ -1276,7 +1276,7 @@ def _verify_normalized_dataset(root, report, progress):
         _verify_require(np.all(states.reshape(count,members,-1)[:,:,solver.boundary] == 0), "Nonzero state boundary")
         # Reconstruct every draw, independently of the stored innovations.
         for index, candidate in enumerate(arrays["candidate_ids"]):
-            expected, noise, base = _triple_sample_candidate(prior, config, row["split"], int(candidate), with_base=True)
+            expected, noise, base = _triple_sample_candidate(prior, config, row["split"], int(candidate))
             _verify_array_close(fields[index], expected, "Prior field reconstruction")
             _verify_array_close(arrays["innovations"][index], noise, "Prior innovation reconstruction")
             if row["split"] == "train":

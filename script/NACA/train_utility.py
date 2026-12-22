@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import argparse
 import contextlib
-import copy
 import hashlib
 import json
 import math
@@ -28,13 +27,13 @@ from torch.func import jvp
 from torch.utils.data import DataLoader, Dataset
 
 from src.fno1d import FNO1d, PhysicalFNO1d, channel_statistics
+from .data_utility import _sha256
 
 
-Method = Literal["output", "diol", "diol_dt"]
-ModelKind = Literal["fno"]
+Method = Literal["diol", "diol_dt"]
 
-# Serialized endpoint slots. For training they are neighbor 1/2/3; only the
-# unchanged validation/test splits use a physical center in the first slot.
+# The three slots are OU neighbors for training and validation. Only the
+# normalized test set uses a physical center and two perturbed endpoints.
 SUFFIXES = ("center", "minus", "plus")
 # DIOL uses all three undirected neighbor-neighbor secants during training.
 ALL_EDGES = (("center", "minus"), ("center", "plus"), ("minus", "plus"))
@@ -178,7 +177,6 @@ class TripleDataset(Dataset[dict[str, Tensor]]):
             self.sampling_kind = str(loaded["sampling_kind"].item())
             if self.sampling_kind != "normalized_centered_probit_tangent":
                 raise ValueError("Regenerate test data with normalized design-space directions")
-            self.output_suffixes = ("center",)
             self.test_distance = float(loaded["test_distance"])
             distance = np.asarray(loaded["endpoint_distance"], dtype=np.float64)
             delta = np.asarray(loaded["amplitude_plus"], dtype=np.float64) - loaded["amplitude_minus"]
@@ -197,7 +195,9 @@ class TripleDataset(Dataset[dict[str, Tensor]]):
         return {name: value[index] for name, value in self.data.items()}
 
 
-def _make_model(config: dict[str, Any], train: TripleDataset, seed: int) -> PhysicalFNO1d:
+def _make_model(
+    config: dict[str, Any], train: LocalPairTripleDataset | PointDataset, seed: int,
+) -> PhysicalFNO1d:
     """Initialize one seeded FNO and fit normalization on training labels only."""
     torch.manual_seed(seed)
     model_config = config["model"]
@@ -210,12 +210,9 @@ def _make_model(config: dict[str, Any], train: TripleDataset, seed: int) -> Phys
         padding=int(model_config["padding"]),
         projection_width=int(model_config["projection_width"]),
     )
-    input_mean, input_scale = channel_statistics(
-        [train.data[f"geometry_{suffix}"] for suffix in SUFFIXES]
-    )
-    output_mean, output_scale = channel_statistics(
-        [train.data[f"pressure_{suffix}"] for suffix in SUFFIXES]
-    )
+    suffixes = ("",) if isinstance(train, PointDataset) else tuple(f"_{name}" for name in SUFFIXES)
+    input_mean, input_scale = channel_statistics([train.data["geometry" + s] for s in suffixes])
+    output_mean, output_scale = channel_statistics([train.data["pressure" + s] for s in suffixes])
     return PhysicalFNO1d(
         core,
         input_mean=input_mean,
@@ -224,13 +221,16 @@ def _make_model(config: dict[str, Any], train: TripleDataset, seed: int) -> Phys
         output_scale=output_scale,
     )
 
-def _metrics(
+
+def centered_metrics(
     model: nn.Module,
     dataset: TripleDataset,
     *,
     batch_size: int,
     device: torch.device,
     aoa_deg: float,
+    derivative_weight: float | None = None,
+    drag_epsilon: float = 1.0e-8,
 ) -> dict[str, float | int]:
     """Report pressure, directional JVP, drag, and lift errors on locked test.
 
@@ -249,54 +249,52 @@ def _metrics(
     jvp_sample_l1: list[Tensor] = []
     drag_relative: list[Tensor] = []
     lift_relative: list[Tensor] = []
+    drag_sum = 0.0
     model.eval()
     with torch.no_grad():
         for cpu_batch in loader:
             batch = _device_batch(cpu_batch, device)
-            for suffix in dataset.output_suffixes:
-                geometry = batch[f"geometry_{suffix}"]
-                target = batch[f"pressure_{suffix}"]
-                prediction = model(geometry)
-                error = prediction - target
-                weights = _surface_quadrature_weights(geometry)
-                cp_error_sq += float(error.double().square().sum())
-                cp_reference_sq += float(target.double().square().sum())
-                cp_weighted_error_sq += float(
-                    (weights.double() * error.double().square()).sum()
-                )
-                cp_weighted_reference_sq += float(
-                    (weights.double() * target.double().square()).sum()
-                )
-                cp_weighted_error_l1 += float(
-                    (weights.double() * error.double().abs()).sum()
-                )
-                cp_weighted_reference_l1 += float(
-                    (weights.double() * target.double().abs()).sum()
-                )
-                cp_sample_l1.append(
-                    _surface_sample_relative_l1_values(error, target, geometry).cpu()
-                )
-                predicted_lift, predicted_drag = _pressure_force_coefficients_batch(
-                    geometry, prediction, aoa_deg
-                )
-                true_drag = batch[f"drag_{suffix}"]
-                true_lift = batch[f"lift_{suffix}"]
-                tiny = torch.finfo(true_drag.dtype).eps
-                drag_relative.append(
-                    ((predicted_drag - true_drag).abs() / true_drag.abs().clamp_min(tiny)).cpu()
-                )
-                lift_relative.append(
-                    ((predicted_lift - true_lift).abs() / true_lift.abs().clamp_min(tiny)).cpu()
-                )
-            center_prediction, center_tangent = jvp(
-                model,
-                (batch["geometry_center"],),
-                (batch["direction_center"],),
+            geometry = batch["geometry_center"]
+            target = batch["pressure_center"]
+            prediction, center_tangent = jvp(model, (geometry,), (batch["direction_center"],))
+            error = prediction - target
+            weights = _surface_quadrature_weights(geometry)
+            cp_error_sq += float(error.double().square().sum())
+            cp_reference_sq += float(target.double().square().sum())
+            cp_weighted_error_sq += float(
+                (weights.double() * error.double().square()).sum()
             )
-            del center_prediction
+            cp_weighted_reference_sq += float(
+                (weights.double() * target.double().square()).sum()
+            )
+            cp_weighted_error_l1 += float(
+                (weights.double() * error.double().abs()).sum()
+            )
+            cp_weighted_reference_l1 += float(
+                (weights.double() * target.double().abs()).sum()
+            )
+            cp_sample_l1.append(
+                _surface_sample_relative_l1_values(error, target, geometry).cpu()
+            )
+            predicted_lift, predicted_drag = _pressure_force_coefficients_batch(
+                geometry, prediction, aoa_deg
+            )
+            true_drag = batch["drag_center"]
+            true_lift = batch["lift_center"]
+            tiny = torch.finfo(true_drag.dtype).eps
+            drag_relative.append(
+                ((predicted_drag - true_drag).abs() / true_drag.abs().clamp_min(tiny)).cpu()
+            )
+            lift_relative.append(
+                ((predicted_lift - true_lift).abs() / true_lift.abs().clamp_min(tiny)).cpu()
+            )
+            if derivative_weight is not None:
+                # This diagnostic uses an additive epsilon. The paper metric above
+                # uses a machine-epsilon floor, so retain both normalizations.
+                drag_loss = _relative_drag_l1(predicted_drag, true_drag, drag_epsilon)
+                drag_sum += float(drag_loss) * geometry.shape[0]
             reference = batch["pressure_derivative_center"]
             error = center_tangent - reference
-            weights = _surface_quadrature_weights(batch["geometry_center"])
             jvp_error_sq += float(error.double().square().sum())
             jvp_reference_sq += float(reference.double().square().sum())
             jvp_weighted_error_sq += float(
@@ -313,12 +311,12 @@ def _metrics(
             )
             jvp_sample_l1.append(
                 _surface_sample_relative_l1_values(
-                    error, reference, batch["geometry_center"]
+                    error, reference, geometry
                 ).cpu()
             )
     cp_samples = torch.cat(cp_sample_l1).double()
     jvp_samples = torch.cat(jvp_sample_l1).double()
-    return {
+    metrics = {
         "cp_global_relative_l2": math.sqrt(cp_error_sq / cp_reference_sq),
         "cp_surface_relative_l2": math.sqrt(
             cp_weighted_error_sq / cp_weighted_reference_sq
@@ -337,12 +335,18 @@ def _metrics(
         "centered_jvp_surface_sample_relative_l1_median": float(jvp_samples.median()),
         "drag_mean_sample_relative_error": float(torch.cat(drag_relative).double().mean()),
         "lift_mean_sample_relative_error": float(torch.cat(lift_relative).double().mean()),
-        "test_shape_count": len(dataset.output_suffixes) * len(dataset),
+        "test_shape_count": len(dataset),
         "generated_labels": 3 * len(dataset),
-        "evaluated_outputs": len(dataset.output_suffixes) * len(dataset),
+        "evaluated_outputs": len(dataset),
         "jvp_count": len(dataset),
         "test_derivative_count": len(dataset),
     }
+    if derivative_weight is not None:
+        metrics["test_cp_loss"] = metrics["cp_surface_sample_relative_l1_mean"]
+        metrics["test_diol_loss"] = metrics["centered_jvp_surface_sample_relative_l1_mean"]
+        metrics["test_drag_loss"] = drag_sum / len(dataset)
+        metrics["test_total_loss"] = metrics["test_cp_loss"] + derivative_weight * metrics["test_diol_loss"]
+    return metrics
 
 # Training triples expose the same three pressure endpoints but contain OU
 # secants, not the held-out central-difference derivative target.
@@ -426,21 +430,6 @@ def _relative_drag_l1(predicted: Tensor, target: Tensor, epsilon: float) -> Tens
     return ((predicted - target).abs() / (target.abs() + epsilon)).mean()
 
 
-def _mean_relative_drag_error(
-    predictions: tuple[Tensor, ...], batch: dict[str, Tensor],
-    *, aoa_deg: float, epsilon: float, suffixes: tuple[str, ...] = SUFFIXES,
-) -> Tensor:
-    return torch.stack([
-        _relative_drag_l1(
-            _pressure_force_coefficients_batch(
-                batch[f"geometry_{suffix}"], prediction, aoa_deg
-            )[1],
-            batch[f"drag_{suffix}"], epsilon,
-        )
-        for suffix, prediction in zip(suffixes, predictions, strict=True)
-    ]).mean()
-
-
 def _batch_losses(
     model: nn.Module,
     batch: dict[str, Tensor],
@@ -452,8 +441,7 @@ def _batch_losses(
     """Paper loss: pressure relative L1 plus weighted three-edge JVP loss.
 
     The fourth return value remains zero for the recorded history schema.
-    FNO uses this pressure loss on validation triples and is trained separately
-    on independent points; drag errors are reported only during testing.
+    The FNO baseline uses independent points in both training and validation.
     """
     predictions = model(
         torch.cat([batch[f"geometry_{suffix}"] for suffix in SUFFIXES], dim=0)
@@ -468,23 +456,14 @@ def _batch_losses(
             for suffix, prediction in zip(SUFFIXES, predictions, strict=True)
         ]
     ).mean()
-    if method == "output":
-        derivative_loss = output_loss.new_zeros(())
-    else:
-        if method not in ("diol", "diol_dt"):
-            raise ValueError(f"Unsupported derivative method: {method}")
-        reference, geometry_delta, pressure_delta = (
-            torch.cat([batch[f"edge_{kind}_{left}_{right}"] for left, right in edges], dim=0)
-            for kind in ("location", "direction", "target")
-        )
-        # Differentiate the learned operator, not the SU2 solver.  torch.func
-        # keeps the derivative path differentiable for optimizer updates.
-        _, tangent = jvp(model, (reference,), (geometry_delta,))
-        derivative_loss = _surface_sample_relative_l1(
-            tangent - pressure_delta,
-            pressure_delta,
-            reference,
-        )
+    if method not in ("diol", "diol_dt"):
+        raise ValueError(f"Unsupported derivative method: {method}")
+    reference, geometry_delta, pressure_delta = (
+        torch.cat([batch[f"edge_{kind}_{left}_{right}"] for left, right in edges], dim=0)
+        for kind in ("location", "direction", "target")
+    )
+    _, tangent = jvp(model, (reference,), (geometry_delta,))
+    derivative_loss = _surface_sample_relative_l1(tangent - pressure_delta, pressure_delta, reference)
     total = output_loss + derivative_weight * derivative_loss
     return total, output_loss, derivative_loss, output_loss.new_zeros(())
 
@@ -541,34 +520,20 @@ def _epoch(
 
 
 def _save_checkpoint(
-    path: Path,
-    model: PhysicalFNO1d,
-    *,
-    method: Method,
-    model_kind: ModelKind,
-    config: dict[str, Any],
-    best_epoch: int,
-    edge_mode: str,
-    atomic: bool = False,
+    path: Path, model: PhysicalFNO1d, *, method: Method, config: dict[str, Any],
+    best_epoch: int, edge_mode: str,
 ) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    payload = {
-            "method": method,
-            "model_kind": model_kind,
-            "best_epoch": best_epoch,
-            "model_config": model.core.config(),
-            "state_dict": {
-                name: value.detach().cpu() for name, value in model.state_dict().items()
-            },
-            "experiment_config": config,
-            "training_data_kind": "three_neighbors_without_base",
-            "local_secant_edge_mode": edge_mode,
-            **_algorithm_metadata(config),
-    }
-    if atomic:
-        _save_torch_atomic(path, payload)
-    else:
-        torch.save(payload, path)
+    _save_torch_atomic(path, {
+        "method": method,
+        "model_kind": "fno",
+        "best_epoch": best_epoch,
+        "model_config": model.core.config(),
+        "state_dict": _cpu_state(model),
+        "experiment_config": config,
+        "training_data_kind": "three_neighbors_without_base",
+        "local_secant_edge_mode": edge_mode,
+        **_algorithm_metadata(config),
+    })
 
 
 def _save_torch_atomic(path: Path, payload: dict[str, Any]) -> None:
@@ -586,19 +551,11 @@ def _write_json_atomic(path: Path, payload: Any) -> None:
     temporary = path.with_name(f"{path.name}.tmp.{os.getpid()}")
     try:
         with temporary.open("w", encoding="utf-8") as stream:
-            json.dump(payload, stream, indent=2)
+            json.dump(payload, stream, indent=2, allow_nan=False)
             stream.write("\n")
         os.replace(temporary, path)
     finally:
         temporary.unlink(missing_ok=True)
-
-
-def _sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as stream:
-        for block in iter(lambda: stream.read(4 * 1024 * 1024), b""):
-            digest.update(block)
-    return digest.hexdigest()
 
 
 def _capture_rng(generator: torch.Generator) -> dict[str, Any]:
@@ -627,9 +584,9 @@ def _cpu_state(model: nn.Module) -> dict[str, Tensor]:
 
 
 def _fno_restart_plan(
-    config: dict[str, Any], input_hashes: dict[str, str] | None,
+    config: dict[str, Any], input_hashes: dict[str, str],
     *, method: Method, device: torch.device, train_count: int,
-    validation_count: int, test_count: int | None,
+    validation_count: int, test_count: int,
 ) -> dict[str, Any]:
     if input_hashes is None or set(input_hashes) != {"train", "validation", "test"}:
         raise ValueError("Restartable FNO requires train, validation, and test file hashes")
@@ -686,33 +643,17 @@ def preflight_algorithm_output(output_dir: Path, method: str, point: str | None)
             raise ValueError("Training algorithm metrics differ; use a distinct output directory")
 
 
-def _make_training_model(
-    config: dict[str, Any], train: LocalPairTripleDataset, seed: int,
-    model_kind: ModelKind,
-) -> PhysicalFNO1d:
-    if model_kind == "fno":
-        return _make_model(config, train, seed)
-    raise ValueError(f"Unsupported model kind: {model_kind}; this package contains the FNO experiment")
-
-# Clear aliases for consumers that inspect centered-triple tests.
-# The local-pair DIOL trainer reuses the same FNO constructor and locked-test
-# metric implementation because both datasets expose center/minus/plus fields.
-CenteredTripleDataset = TripleDataset
-centered_metrics = _metrics
-
-
 # Local-triple derivative-informed FNO training.
 def _train_diol_method(
-    method: Literal["diol", "diol_dt"],
+    method: Method,
     config: dict[str, Any],
     train: LocalPairTripleDataset,
     validation: LocalPairTripleDataset,
-    test: CenteredTripleDataset | Path,
+    test: TripleDataset,
     *,
     output_dir: Path,
     device: torch.device,
-    input_hashes: dict[str, str] | None = None,
-    restartable_fno: bool = False,
+    input_hashes: dict[str, str],
 ) -> dict[str, Any]:
     if method not in ("diol", "diol_dt"):
         raise ValueError("The DIOL trainer supports only the three-point method")
@@ -727,11 +668,7 @@ def _train_diol_method(
     np.random.seed(seed)
     torch.manual_seed(seed)
     torch.cuda.manual_seed_all(seed)
-    model_kind = str(training_config.get("model_kind", "fno"))
-    if model_kind != "fno":
-        raise ValueError(f"Unsupported model kind: {model_kind}")
-    restartable = restartable_fno
-    model = _make_training_model(config, train, seed, model_kind).to(device)
+    model = _make_model(config, train, seed).to(device)
     batch_size = int(training_config["batch_size_pairs"])
     epochs = int(training_config["epochs"])
     derivative_weight = float(training_config["lambda_df"])
@@ -783,42 +720,38 @@ def _train_diol_method(
     start_epoch = 1
     elapsed_before = 0.0
     last_path = method_dir / "last.pt"
-    if restartable:
-        method_dir.mkdir(parents=True, exist_ok=True)
-        plan_args = dict(
-            method=method, device=device, train_count=len(train),
-            validation_count=len(validation),
-            test_count=None if isinstance(test, Path) else len(test),
-        )
-        plan = _fno_restart_plan(config, input_hashes, **plan_args)
-        restart_label = "FNO"
-        if last_path.exists():
-            saved = torch.load(last_path, map_location="cpu", weights_only=True)
-            if saved["plan"] != plan:
-                raise ValueError(f"{restart_label} resume plan differs from last.pt; use a distinct output directory")
-            completed_epoch = int(saved["completed_epoch"])
-            if not 0 <= completed_epoch <= epochs:
-                raise ValueError(f"{restart_label} resume epoch is outside the configured training run")
-            model.load_state_dict(saved["model_state"])
-            optimizer.load_state_dict(saved["optimizer_state"])
-            if scheduler is None:
-                if saved["scheduler_state"] is not None:
-                    raise ValueError(f"{restart_label} resume scheduler differs from the configured scheduler")
-            else:
-                scheduler.load_state_dict(saved["scheduler_state"])
-            _restore_rng(saved["rng_state"], generator)
-            history = saved["history"]
-            best_value = float(saved["best_validation_total"])
-            best_epoch = int(saved["best_epoch"])
-            best_state = saved["best_model_state"]
-            elapsed_before = float(saved["elapsed_seconds"])
-            if len(history) != completed_epoch or (
-                completed_epoch and int(history[-1]["epoch"]) != completed_epoch
-            ):
-                raise ValueError(f"{restart_label} resume history does not match the completed epoch")
-            start_epoch = completed_epoch + 1
-        elif any((method_dir / name).exists() for name in ("best.pt", "history.json", "metrics.json")):
-            raise RuntimeError(f"{restart_label} outputs exist without last.pt; inspect before restarting")
+    method_dir.mkdir(parents=True, exist_ok=True)
+    plan = _fno_restart_plan(
+        config, input_hashes, method=method, device=device, train_count=len(train),
+        validation_count=len(validation), test_count=len(test),
+    )
+    if last_path.exists():
+        saved = torch.load(last_path, map_location="cpu", weights_only=True)
+        if saved["plan"] != plan:
+            raise ValueError("FNO resume plan differs from last.pt; use a distinct output directory")
+        completed_epoch = int(saved["completed_epoch"])
+        if not 0 <= completed_epoch <= epochs:
+            raise ValueError("FNO resume epoch is outside the configured training run")
+        model.load_state_dict(saved["model_state"])
+        optimizer.load_state_dict(saved["optimizer_state"])
+        if scheduler is None:
+            if saved["scheduler_state"] is not None:
+                raise ValueError("FNO resume scheduler differs from the configured scheduler")
+        else:
+            scheduler.load_state_dict(saved["scheduler_state"])
+        _restore_rng(saved["rng_state"], generator)
+        history = saved["history"]
+        best_value = float(saved["best_validation_total"])
+        best_epoch = int(saved["best_epoch"])
+        best_state = saved["best_model_state"]
+        elapsed_before = float(saved["elapsed_seconds"])
+        if len(history) != completed_epoch or (
+            completed_epoch and int(history[-1]["epoch"]) != completed_epoch
+        ):
+            raise ValueError("FNO resume history does not match the completed epoch")
+        start_epoch = completed_epoch + 1
+    elif any((method_dir / name).exists() for name in ("best.pt", "history.json", "metrics.json")):
+        raise RuntimeError("FNO outputs exist without last.pt; inspect before restarting")
     started = time.perf_counter()
     for epoch in range(start_epoch, epochs + 1):
         train_values = _epoch(
@@ -853,24 +786,21 @@ def _train_diol_method(
         if validation_values["total"] < best_value:
             best_value = validation_values["total"]
             best_epoch = epoch
-            best_state = _cpu_state(model) if restartable else copy.deepcopy(
-                {name: value.detach().cpu() for name, value in model.state_dict().items()}
-            )
-        if restartable:
-            _save_torch_atomic(last_path, {
-                "schema_version": 1,
-                "plan": plan,
-                "completed_epoch": epoch,
-                "model_state": _cpu_state(model),
-                "optimizer_state": optimizer.state_dict(),
-                "scheduler_state": scheduler.state_dict() if scheduler is not None else None,
-                "rng_state": _capture_rng(generator),
-                "history": history,
-                "best_validation_total": best_value,
-                "best_epoch": best_epoch,
-                "best_model_state": best_state,
-                "elapsed_seconds": elapsed_before + time.perf_counter() - started,
-            })
+            best_state = _cpu_state(model)
+        _save_torch_atomic(last_path, {
+            "schema_version": 1,
+            "plan": plan,
+            "completed_epoch": epoch,
+            "model_state": _cpu_state(model),
+            "optimizer_state": optimizer.state_dict(),
+            "scheduler_state": scheduler.state_dict() if scheduler is not None else None,
+            "rng_state": _capture_rng(generator),
+            "history": history,
+            "best_validation_total": best_value,
+            "best_epoch": best_epoch,
+            "best_model_state": best_state,
+            "elapsed_seconds": elapsed_before + time.perf_counter() - started,
+        })
         if epoch == 1 or epoch % 10 == 0 or epoch == epochs:
             print(
                 f"[{method}] epoch {epoch}/{epochs}: "
@@ -883,29 +813,13 @@ def _train_diol_method(
     if best_state is None:
         raise RuntimeError("Training did not produce a checkpoint")
     model.load_state_dict(best_state)
-    if isinstance(test, Path):
-        test = CenteredTripleDataset(test)
-    method_dir.mkdir(parents=True, exist_ok=True)
-    _save_checkpoint(
-        method_dir / "best.pt",
-        model,
-        method=method,
-        model_kind=model_kind,
-        config=config,
-        best_epoch=best_epoch,
-        edge_mode=edge_mode,
-        atomic=restartable_fno,
-    )
-    if restartable_fno:
-        _write_json_atomic(method_dir / "history.json", history)
-    else:
-        with (method_dir / "history.json").open("w", encoding="utf-8") as stream:
-            json.dump(history, stream, indent=2)
-            stream.write("\n")
+    _save_checkpoint(method_dir / "best.pt", model, method=method, config=config,
+                     best_epoch=best_epoch, edge_mode=edge_mode)
+    _write_json_atomic(method_dir / "history.json", history)
     metrics: dict[str, Any] = {
         "method": method,
         **_algorithm_metadata(config),
-        "model_kind": model_kind,
+        "model_kind": "fno",
         "seed": seed,
         "training_data_kind": "three_neighbors_without_base",
         "local_secant_edge_mode": edge_mode,
@@ -935,46 +849,13 @@ def _train_diol_method(
         "test_distance": test.test_distance,
         "validation_outputs": 3*len(validation),
         **centered_metrics(
-            model,
-            test,
-            batch_size=batch_size,
-            device=device,
-            aoa_deg=aoa_deg,
+            model, test, batch_size=batch_size, device=device, aoa_deg=aoa_deg,
+            derivative_weight=derivative_weight, drag_epsilon=drag_epsilon,
         ),
     }
-    metrics["test_cp_loss"] = metrics["cp_surface_sample_relative_l1_mean"]
-    metrics["test_diol_loss"] = metrics[
-        "centered_jvp_surface_sample_relative_l1_mean"
-    ]
-    # Report the exact training normalization in addition to the unchanged
-    # locked-test CD metric (which uses a machine-epsilon denominator floor).
-    drag_sum = 0.0
-    with torch.no_grad():
-        for cpu_batch in DataLoader(test, batch_size=batch_size, shuffle=False):
-            batch = _device_batch(cpu_batch, device)
-            predictions = model(torch.cat([
-                batch[f"geometry_{suffix}"] for suffix in test.output_suffixes
-            ])).chunk(len(test.output_suffixes))
-            drag_sum += float(_mean_relative_drag_error(
-                predictions, batch, aoa_deg=aoa_deg, epsilon=drag_epsilon, suffixes=test.output_suffixes
-            )) * batch["geometry_center"].shape[0]
-    metrics["test_drag_loss"] = drag_sum / len(test)
-    metrics["test_total_loss"] = (
-        float(metrics["test_cp_loss"])
-        + derivative_weight * float(metrics["test_diol_loss"])
-    )
-    if input_hashes is not None:
-        # Bind a selected checkpoint to the exact local subset used for this
-        # run. Downstream ensemble evaluation and optimization reject a stale
-        # best.pt copied into a new data directory.
-        metrics["data_sha256"] = input_hashes
-        metrics["checkpoint_sha256"] = _sha256(method_dir / "best.pt")
-    if restartable_fno:
-        _write_json_atomic(method_dir / "metrics.json", metrics)
-    else:
-        with (method_dir / "metrics.json").open("w", encoding="utf-8") as stream:
-            json.dump(metrics, stream, indent=2)
-            stream.write("\n")
+    metrics["data_sha256"] = input_hashes
+    metrics["checkpoint_sha256"] = _sha256(method_dir / "best.pt")
+    _write_json_atomic(method_dir / "metrics.json", metrics)
     return metrics
 
 
@@ -1006,9 +887,6 @@ def train_diol_fno(args: argparse.Namespace) -> dict[str, Any]:
     model_kind = str(config["training"].get("model_kind", "fno"))
     if model_kind != "fno":
         raise ValueError(f"Unsupported model kind: {model_kind}")
-    restartable_fno = bool(getattr(args, "restartable_fno", False))
-    if restartable_fno and model_kind != "fno":
-        raise ValueError("--restartable-fno requires --model-kind fno")
     config["training"]["linearization_point"] = point
     transport, record = fit_geometry_transport(args.dataset_dir / "train.npz")
     record.update(implementation_sha256=_sha256(Path(__file__).with_name("transport.py")))
@@ -1030,18 +908,14 @@ def train_diol_fno(args: argparse.Namespace) -> dict[str, Any]:
         with resolved_path.open(encoding="utf-8") as stream:
             if json.load(stream) != config:
                 raise ValueError("Restartable FNO config differs; use a distinct output directory")
-    if not restartable_fno and any((args.output_dir/method/name).exists() for name in ("last.pt", "best.pt", "metrics.json", "history.json")):
-        raise ValueError("Existing training products require restartable training or a distinct output directory")
-    input_hashes = None
-    if restartable_fno:
-        dataset_dir = args.dataset_dir.resolve()
-        output_dir = args.output_dir.resolve()
-        if output_dir == dataset_dir or output_dir.is_relative_to(dataset_dir):
-            raise ValueError("Restartable FNO output directory must be separate from the dataset")
-        input_hashes = {
-            split: _sha256(args.dataset_dir / f"{split}.npz")
-            for split in ("train", "validation", "test")
-        }
+    dataset_dir = args.dataset_dir.resolve()
+    output_dir = args.output_dir.resolve()
+    if output_dir == dataset_dir or output_dir.is_relative_to(dataset_dir):
+        raise ValueError("Restartable FNO output directory must be separate from the dataset")
+    input_hashes = {
+        split: _sha256(args.dataset_dir / f"{split}.npz")
+        for split in ("train", "validation", "test")
+    }
     train = LocalPairTripleDataset(args.dataset_dir / "train.npz", edge_transport=transport,
                                   method=method, linearization_point=point)
     validation = LocalPairTripleDataset(args.dataset_dir / "validation.npz", edge_transport=transport,
@@ -1049,17 +923,13 @@ def train_diol_fno(args: argparse.Namespace) -> dict[str, Any]:
     validate_training_layout(args.dataset_dir / "validation.npz", config, "diol")
     if len(validation) != config["data"]["local_pair_triples"]["validation"]:
         raise ValueError("DIOL validation triple count differs from configuration")
-    test = CenteredTripleDataset(args.dataset_dir / "test.npz")
+    test = TripleDataset(args.dataset_dir / "test.npz")
     resolved_device = (
         "cuda" if torch.cuda.is_available() else "cpu"
     ) if args.device == "auto" else args.device
     device = torch.device(resolved_device)
     args.output_dir.mkdir(parents=True, exist_ok=True)
-    if not restartable_fno:
-        with resolved_path.open("w", encoding="utf-8") as stream:
-            json.dump(config, stream, indent=2)
-            stream.write("\n")
-    elif not resolved_path.exists():
+    if not resolved_path.exists():
         _write_json_atomic(resolved_path, config)
     result = {
         "dataset_dir": str(args.dataset_dir.resolve()),
@@ -1077,17 +947,11 @@ def train_diol_fno(args: argparse.Namespace) -> dict[str, Any]:
                 test,
                 output_dir=args.output_dir,
                 device=device,
-                **({"input_hashes": input_hashes} if input_hashes is not None else {}),
-                **({"restartable_fno": True} if restartable_fno else {}),
+                input_hashes=input_hashes,
             )
         },
     }
-    if restartable_fno:
-        _write_json_atomic(args.output_dir / "comparison.json", result)
-    else:
-        with (args.output_dir / "comparison.json").open("w", encoding="utf-8") as stream:
-            json.dump(result, stream, indent=2)
-            stream.write("\n")
+    _write_json_atomic(args.output_dir / "comparison.json", result)
     print(json.dumps(result, indent=2), flush=True)
     return result
 
@@ -1168,38 +1032,6 @@ class PointDataset(Dataset[dict[str, Tensor]]):
         return {name: value[index] for name, value in self.data.items()}
 
 
-def _write_output_json(path: Path, value: Any) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_name(path.name + ".tmp")
-    with temporary.open("w", encoding="utf-8") as stream:
-        json.dump(value, stream, indent=2, allow_nan=False)
-        stream.write("\n")
-    temporary.replace(path)
-
-
-def _make_point_model(config: dict[str, Any], train: PointDataset, seed: int) -> PhysicalFNO1d:
-    torch.manual_seed(seed)
-    model_config = config["model"]
-    core = FNO1d(
-        modes=int(model_config["modes"]),
-        width=int(model_config["width"]),
-        in_channels=int(model_config["input_channels"]),
-        out_channels=int(model_config["output_channels"]),
-        layers=int(model_config["layers"]),
-        padding=int(model_config["padding"]),
-        projection_width=int(model_config["projection_width"]),
-    )
-    input_mean, input_scale = channel_statistics([train.data["geometry"]])
-    output_mean, output_scale = channel_statistics([train.data["pressure"]])
-    return PhysicalFNO1d(
-        core,
-        input_mean=input_mean,
-        input_scale=input_scale,
-        output_mean=output_mean,
-        output_scale=output_scale,
-    )
-
-
 def _epoch_points(
     model: nn.Module,
     loader: DataLoader[dict[str, Tensor]],
@@ -1236,12 +1068,6 @@ def _epoch_points(
     return {"total": value, "output": value, "derivative": 0.0, "drag": 0.0}
 
 
-def _epoch_validation(model: nn.Module, loader: DataLoader[dict[str, Tensor]], *,
-                      device: torch.device) -> dict[str, float]:
-    """Evaluate the output-only loss on independent FNO validation points."""
-    return _epoch_points(model, loader, device=device, optimizer=None, scheduler=None)
-
-
 def _save_output_best(
     path: Path, model: PhysicalFNO1d, *, config: dict[str, Any], best_epoch: int,
     train_points: int, point_batch_size: int, steps_per_epoch: int,
@@ -1259,31 +1085,6 @@ def _save_output_best(
         "point_batch_size": point_batch_size,
         "steps_per_epoch": steps_per_epoch,
     })
-
-
-def _output_test_metrics(
-    model: PhysicalFNO1d, test: CenteredTripleDataset, *,
-    triple_batch_size: int, device: torch.device, aoa_deg: float,
-) -> dict[str, Any]:
-    metrics: dict[str, Any] = centered_metrics(
-        model, test, batch_size=triple_batch_size, device=device, aoa_deg=aoa_deg,
-    )
-    metrics["test_cp_loss"] = metrics["cp_surface_sample_relative_l1_mean"]
-    metrics["test_diol_loss"] = metrics["centered_jvp_surface_sample_relative_l1_mean"]
-    drag_sum = 0.0
-    model.eval()
-    with torch.no_grad():
-        for cpu_batch in DataLoader(test, batch_size=triple_batch_size, shuffle=False):
-            batch = _device_batch(cpu_batch, device)
-            predictions = model(torch.cat([
-                batch[f"geometry_{suffix}"] for suffix in test.output_suffixes
-            ])).chunk(len(test.output_suffixes))
-            drag_sum += float(_mean_relative_drag_error(
-                predictions, batch, aoa_deg=aoa_deg, epsilon=1.0e-8, suffixes=test.output_suffixes,
-            )) * batch["geometry_center"].shape[0]
-    metrics["test_drag_loss"] = drag_sum / len(test)
-    metrics["test_total_loss"] = float(metrics["test_cp_loss"])
-    return metrics
 
 
 def _train_output_method(
@@ -1308,7 +1109,7 @@ def _train_output_method(
     np.random.seed(seed)
     torch.manual_seed(seed)
     torch.cuda.manual_seed_all(seed)
-    model = _make_point_model(config, train, seed).to(device)
+    model = _make_model(config, train, seed).to(device)
     optimizer = torch.optim.Adam(
         model.parameters(), lr=float(training["base_lr"]),
         weight_decay=float(training["weight_decay"]),
@@ -1384,8 +1185,8 @@ def _train_output_method(
         train_values = _epoch_points(
             model, train_loader, device=device, optimizer=optimizer, scheduler=scheduler,
         )
-        validation_values = _epoch_validation(
-            model, validation_loader, device=device,
+        validation_values = _epoch_points(
+            model, validation_loader, device=device, optimizer=None, scheduler=None,
         )
         if not all(math.isfinite(v) for v in (*train_values.values(), *validation_values.values())):
             raise FloatingPointError(f"Nonfinite loss at epoch {epoch}")
@@ -1427,8 +1228,8 @@ def _train_output_method(
         train_points=len(train), point_batch_size=point_batch_size,
         steps_per_epoch=len(train_loader),
     )
-    _write_output_json(method_dir / "history.json", history)
-    test = CenteredTripleDataset(test_path)
+    _write_json_atomic(method_dir / "history.json", history)
+    test = TripleDataset(test_path)
     metrics: dict[str, Any] = {
         "method": "output",
         **_algorithm_metadata(config),
@@ -1457,12 +1258,12 @@ def _train_output_method(
         "validation_outputs": len(validation),
         "data_sha256": input_hashes,
         "checkpoint_sha256": _sha256(method_dir / "best.pt"),
-        **_output_test_metrics(
-            model, test, triple_batch_size=triple_batch_size, device=device,
-            aoa_deg=aoa_deg,
+        **centered_metrics(
+            model, test, batch_size=triple_batch_size, device=device,
+            aoa_deg=aoa_deg, derivative_weight=0.0,
         ),
     }
-    _write_output_json(method_dir / "metrics.json", metrics)
+    _write_json_atomic(method_dir / "metrics.json", metrics)
     return metrics
 
 
@@ -1495,7 +1296,7 @@ def train_output_fno(args: argparse.Namespace) -> dict[str, Any]:
             if json.load(stream) != config:
                 raise ValueError("Resolved config differs; use a distinct output directory")
     else:
-        _write_output_json(resolved_path, config)
+        _write_json_atomic(resolved_path, config)
     train = PointDataset(train_path, expected_count=expected_train_points)
     validate_training_layout(validation_path, config, "output")
     validation = PointDataset(validation_path, expected_count=config["heldout_protocol"]["fno_validation_points"])
@@ -1521,7 +1322,7 @@ def train_output_fno(args: argparse.Namespace) -> dict[str, Any]:
         "epochs": int(config["training"]["epochs"]),
         "metrics": metrics,
     }
-    _write_output_json(args.output_dir / "comparison.json", result)
+    _write_json_atomic(args.output_dir / "comparison.json", result)
     return result
 
 

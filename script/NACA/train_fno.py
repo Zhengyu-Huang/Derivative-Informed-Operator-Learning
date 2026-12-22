@@ -160,7 +160,6 @@ def run_job(job: TrainingJob, *, epochs: int, device: str) -> Path:
             model_kind="fno",
             lambda_df=1.0,
             lambda_drag=0.0,
-            restartable_fno=True,
             methods=[job.arm],
         )
         # A per-run advisory file lock guards last.pt and best.pt on Windows
