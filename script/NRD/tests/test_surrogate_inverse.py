@@ -1,6 +1,7 @@
 """Small independent derivative and frozen-search checks; no production runs."""
 from pathlib import Path
 from copy import deepcopy
+from script.NRD.tests.test_evaluate_ensembles import REFERENCE_LOSS
 import sys
 
 import numpy as np
@@ -154,8 +155,8 @@ def test_completed_member_checkpoint_loader_preserves_physical_float64(tmp_path)
 
 @pytest.fixture
 def search_fixture(tmp_path, monkeypatch):
-    data_dir = tmp_path / "data"
-    training = data_dir / "training"
+    data_dir = tmp_path / "data/NRD/data" / si.DEFAULT_DATA.name
+    training = data_dir.parent / "fno/training"
     output = tmp_path / "smoke_search"
     config = load_config()
     config["pde"]["cells_per_axis"] = 2
@@ -232,9 +233,38 @@ def test_formal_search_rejects_short_training_before_loading_models(search_fixtu
     assert solver.counters["forward_solves"] == 0
 
 
+def test_moved_map_reuses_both_training_roots_and_checks_old_hashes(search_fixture, monkeypatch):
+    data_dir, _, _ = search_fixture
+    _formal_training_fixture(data_dir)
+    legacy = data_dir / "gaussian_reference_v2"
+    legacy.mkdir()
+    training = data_dir / "training"
+    baseline = data_dir.parent / "fno/training"
+    previous = legacy / "training_gaussian_reference_v2"
+    training.rename(previous)
+    baseline.rename(training)
+    old_results = legacy / "optimization_map_x1_8starts"
+    args = dict(data_dir=data_dir, scales=[1], maxiter=10, gtol=1e-8, progress=False)
+    si.search(**args, output_dir=old_results, training_dir=previous, baseline_training_dir=training)
+    original = (old_results / "protocol.json").read_bytes()
+    training.rename(baseline)
+    previous.rename(training)
+    results = data_dir / old_results.name
+    old_results.rename(results)
+    monkeypatch.setattr(si, "_load_models", lambda *_: pytest.fail("Completed MAP must not rerun"))
+    assert si.search(**args)["new_starts"] == 0
+    stored, _, _ = si.read_frozen_candidates(results)
+    assert stored["model_selection"]["training_root"] == str(previous)
+    assert si.local_search_protocol(stored)["model_selection"] == si.selection_metadata(training, baseline)
+    assert (results / "protocol.json").read_bytes() == original
+    (baseline / f"x1/output/seed{si.SEEDS[0]}/best.pt").write_bytes(b"changed")
+    with pytest.raises(ValueError, match="SHA256"):
+        si.read_frozen_candidates(results)
+
+
 def _formal_training_fixture(data_dir, scales=(1,)):
     """CPU toy checkpoints with realistic complete-training authentication."""
-    training = data_dir / "training"
+    training = data_dir.parent / "fno/training"
     templates = {seed: (si._json(training / "x1/output" / f"seed{seed}" / "protocol.json")["protocol"],
                         (training / "x1/output" / f"seed{seed}" / "best.pt").read_bytes()) for seed in si.SEEDS}
     for scale in scales:
@@ -246,9 +276,10 @@ def _formal_training_fixture(data_dir, scales=(1,)):
                 triples = si.scaled_triple_count(1024, scale)
                 protocol.update(training_samples=triples * (3 if arm == "output" else 1),
                                 training_forward_labels=3 * triples)
-                protocol["training_config"]["base_diol_triples"] = 1024
+                protocol["training_config"].update(base_diol_triples=1024, loss=REFERENCE_LOSS.copy())
                 digest = canonical_hash(protocol)
-                root = training / f"x{si.scale_label(scale)}" / arm / f"seed{seed}"
+                arm_root = training if arm == "output" else data_dir / "training"
+                root = arm_root / f"x{si.scale_label(scale)}" / arm / f"seed{seed}"
                 root.mkdir(parents=True, exist_ok=True)
                 (root / "best.pt").write_bytes(contents)
                 atomic_write_json(root / "protocol.json", {"protocol": protocol, "protocol_hash": digest})
@@ -335,7 +366,7 @@ def test_current_formal_and_smoke_freezes_require_explicit_cohorts():
     for group in groups:
         scale, arm = si._group_identity(group)
         members[group] = [{"seed": seed, "protocol": {"scale": scale, "arm": arm,
-            "seed": seed, "epochs": 500, "training_config": {"base_diol_triples": 1024},
+            "seed": seed, "epochs": 500, "training_config": {"base_diol_triples": 1024, "loss": REFERENCE_LOSS.copy()},
             "training_samples": int((1024 if arm == "diol" else 3072) * scale),
             "training_forward_labels": int(3072 * scale)}} for seed in si.SEEDS]
     protocol = {"formal_experiment": True, "expected_groups": groups, "members": members,
@@ -381,11 +412,12 @@ def test_scales_use_canonical_paths_and_cli_accepts_quarter(monkeypatch):
 
 
 def test_default_map_paths_always_name_the_selected_cohort(tmp_path):
-    assert si._default_output(tmp_path, si.SCALES) == tmp_path / "optimization_map_x0.25_x0.5_x1_x2_8starts"
+    assert si._default_output(tmp_path, si.SCALES) == tmp_path / "optimization_map_8starts"
     assert si._default_output(tmp_path, [1.0]) == tmp_path / "optimization_map_x1_8starts"
     assert si._default_output(tmp_path, [.25, .5]) == tmp_path / "optimization_map_x0.25_x0.5_8starts"
     assert si._default_output(tmp_path, [8, 1., 4, 2]) == tmp_path / "optimization_map_x1_x2_x4_x8_8starts"
     assert si.DEFAULT_OUTPUT == si._default_output(si.DEFAULT_DATA, si.SCALES)
+    assert si.DEFAULT_MEMBER_PREDICTIONS == si.DEFAULT_DATA / "member_predictions_at_ensemble_map"
 
 
 def test_search_without_output_uses_selected_cohort_under_explicit_data_root(search_fixture, monkeypatch):
@@ -410,7 +442,8 @@ def test_search_without_output_uses_selected_cohort_under_explicit_data_root(sea
 def test_formal_half_rejects_wrong_or_missing_budget_before_search(search_fixture, monkeypatch, arm, key, value):
     data_dir, _, _ = search_fixture
     _formal_training_fixture(data_dir, scales=(.5,))
-    root = data_dir / "training/x0.5" / arm / f"seed{si.SEEDS[-1]}"
+    arm_root = data_dir.parent / "fno/training" if arm == "output" else data_dir / "training"
+    root = arm_root / "x0.5" / arm / f"seed{si.SEEDS[-1]}"
     envelope = si._json(root / "protocol.json")
     if value is None:
         del envelope["protocol"][key]

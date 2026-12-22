@@ -176,4 +176,4 @@ def test_verification_default_report_path_targets_new_cohort_without_writing(mon
     calls = []
     monkeypatch.setattr(data_utility, "verify_triples", lambda data_dir, output: calls.append((data_dir, output)) or {"status": "passed"})
     generation.main(["--verify"])
-    assert calls == [(PROJECT_ROOT / "data/NRD/data/m3_t2p5e-3", PROJECT_ROOT / "data/NRD/checks/m3_t2p5e-3/triples_verification.json")]
+    assert calls == [(PROJECT_ROOT / "data/NRD/data/m3_t2p5e-3_val512_test512_d1e-3", PROJECT_ROOT / "data/NRD/checks/m3_t2p5e-3_val512_test512_d1e-3/triples_verification.json")]

@@ -23,7 +23,7 @@
   "batch_triples": 16,
   "batch_points": 48,
   "validation_triples": 512,
-  "test_triples": 64,
+  "test_triples": 512,
   "model": {
     "width": 64,
     "modes_x": 32,
@@ -46,7 +46,9 @@
   },
   "loss": {
     "output": "mean_per_endpoint_relative_FE_L2",
-    "derivative": "mean_per_edge_relative_FE_L2_of_midpoint_JVP_vs_state_difference",
+    "linearization_point": "gaussian_reference",
+    "algorithm_version": "gaussian_reference_v2",
+    "derivative": "mean_per_edge_relative_FE_L2_of_gaussian_reference_JVP_vs_state_difference",
     "edges": [
       [
         0,
@@ -84,8 +86,10 @@
   "training_dataset_contract": {
     "training_construction": "three_OU_neighbors_without_base",
     "train_time": 0.0025,
-    "validation_time": 0.00125,
-    "test_time": 0.005,
-    "output_training_selection": "first_neighbor_of_independent_triples"
+    "validation_time": 0.0025,
+    "output_training_selection": "first_neighbor_of_independent_triples",
+    "heldout_protocol": "arm_specific_validation_normalized_FE_L2_test_v1",
+    "test_distance": 0.001,
+    "validation_output_construction": "independent_first_neighbors_grouped_for_storage"
   }
 }

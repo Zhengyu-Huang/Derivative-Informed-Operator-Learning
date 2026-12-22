@@ -18,7 +18,9 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from script.NRD import generate_data as triple_dataset
-from script.NRD.data_utility import GaussianFEMPrior, file_sha256, load_config, make_solver
+from script.NRD.data_utility import (
+    file_sha256, GaussianFEMPrior, load_config, make_solver, mass_norm,
+)
 
 TRIPLES_CONFIG = PROJECT_ROOT / "script/NRD/configs/nrd_triples.json"
 
@@ -29,7 +31,7 @@ def tiny_config():
     config["pde"]["cells_per_axis"] = 3
     config["inverse"]["parameter_dimension"] = 16
     config["data"]["triple_dataset"].update(
-        train_triples=2, validation_triples=1, test_triples=1, shard_size=1,
+        train_triples=2, validation_triples=1, validation_output_triples=1, test_triples=1, shard_size=1,
     )
     return config
 
@@ -56,14 +58,15 @@ def test_default_cli_dry_run_has_requested_counts_without_creating_data(tmp_path
     assert not output.exists()
     assert plan["splits"]["train"]["triples"] == 24576
     assert plan["splits"]["validation"]["triples"] == 512
-    assert plan["splits"]["test"]["triples"] == 64
+    assert plan["splits"]["test"]["triples"] == 512
+    assert plan["splits"]["validation_output"]["triples"] == 512
     assert plan["splits"]["train"]["time"] == 0.0025
-    assert plan["splits"]["validation"]["time"] == 0.00125
+    assert plan["splits"]["validation"]["time"] == 0.0025
     assert plan["splits"]["train"]["base_has_label"] is False
     assert plan["streams"]["train"] == [10, 11, 12, 13]
-    assert plan["splits"]["test"]["time"] == 0.005
-    assert plan["total_triples"] == 25152
-    assert plan["minimum_forward_solves"] == 75456
+    assert plan["splits"]["test"]["distance"] == .001
+    assert plan["total_triples"] == 26112
+    assert plan["minimum_forward_solves"] == 78336
 
 
 def split_arrays(root, split):
@@ -84,49 +87,57 @@ def assert_triple_science(root, config):
     tolerance = max(solver.absolute_tolerance, solver.relative_tolerance * load_norm)
     all_centers = []
     settings = config["data"]["triple_dataset"]
-    for split in ("train", "validation", "test"):
+    for split in ("train", "validation", "validation_output", "test"):
         count = settings[f"{split}_triples"]
         arrays = split_arrays(root, split)
         fields, states, noise = arrays["log_diffusivity"], arrays["state"], arrays["innovations"]
         assert fields.shape == states.shape == (count, 3, 4, 4)
         assert fields.dtype == states.dtype == noise.dtype == np.float64
-        assert noise.shape == (count, {"train": 3, "validation": 2, "test": 1}[split], 4, 4)
+        assert noise.shape == (count, {"train": 3, "validation": 3, "validation_output": 3, "test": 1}[split], 4, 4)
         assert all(np.isfinite(value).all() for value in arrays.values())
         np.testing.assert_array_equal(arrays["ids"], np.arange(count))
         assert arrays["ids"].dtype == arrays["candidate_ids"].dtype == np.int64
         assert np.all(states[:, :, (0, -1), :] == 0)
         assert np.all(states[:, :, :, (0, -1)] == 0)
-        time = settings[f"{split}_time"]
-        beta, rho = np.sqrt(-np.expm1(-2*time)), np.exp(-time)
-        base = arrays["base_log_diffusivity"] if split == "train" else fields[:, 0]
-        if split == "train":
-            np.testing.assert_array_equal(fields, rho*base[:, None] + beta*noise)
-            assert "base_state" not in arrays
-            assert not np.array_equal(fields[:, 0], base)
-            assert not np.array_equal(noise[:, 2], noise[:, 0])
-            assert not np.array_equal(noise[:, 2], noise[:, 1])
-        elif split == "test":
-            np.testing.assert_allclose(fields[:, 1], fields[:, 0] - 0.5*beta*noise[:, 0], atol=1e-14)
-            np.testing.assert_allclose(fields[:, 2], fields[:, 0] + 0.5*beta*noise[:, 0], atol=1e-14)
-            np.testing.assert_allclose((fields[:, 1] + fields[:, 2])/2, fields[:, 0], atol=1e-14)
-            np.testing.assert_allclose((fields[:, 2] - fields[:, 1])/beta, noise[:, 0], atol=1e-13)
-        else:
-            np.testing.assert_allclose(fields[:, 1:], rho*fields[:, :1] + beta*noise, atol=1e-14)
-            assert not np.array_equal(noise[:, 0], noise[:, 1])
-            assert not np.array_equal(noise[:, 0], -noise[:, 1])
-        # Verify full FE prior draws from split-specific streams and accepted
-        # candidate IDs, rather than accidentally sampling iid nodal values.
+        streams = triple_dataset.triple_streams(config)[split]
+        time = settings.get(f"{split}_time")
+        beta, rho = (None, None) if split == "test" else (np.sqrt(-np.expm1(-2*time)), np.exp(-time))
         for index, candidate in enumerate(arrays["candidate_ids"]):
-            np.testing.assert_array_equal(
-                base[index], prior.sample(config["seed"], triple_dataset.triple_streams(config)[split][0], int(candidate)),
-            )
-            for branch in range(noise.shape[1]):
-                np.testing.assert_array_equal(
-                    noise[index, branch], prior.sample(config["seed"], triple_dataset.triple_streams(config)[split][branch+1], int(candidate)),
-                )
+            candidate = int(candidate)
+            if split == "validation_output":
+                # Three independent first-neighbor draws, grouped only for storage.
+                for branch in range(3):
+                    key = 3*candidate + branch
+                    base = prior.sample(config["seed"], streams[0], key)
+                    innovation = prior.sample(config["seed"], streams[1], key)
+                    np.testing.assert_array_equal(noise[index, branch], innovation)
+                    np.testing.assert_array_equal(fields[index, branch], rho*base + beta*innovation)
+            else:
+                base = prior.sample(config["seed"], streams[0], candidate)
+                for branch in range(noise.shape[1]):
+                    np.testing.assert_array_equal(noise[index, branch], prior.sample(config["seed"], streams[branch+1], candidate))
+                if split == "test":
+                    direction = noise[index, 0] / mass_norm(noise[index, 0], prior.mass)
+                    distance = settings["test_distance"]
+                    np.testing.assert_array_equal(fields[index, 0], base)
+                    np.testing.assert_allclose(fields[index, 1], base - .5*distance*direction, atol=1e-14)
+                    np.testing.assert_allclose(fields[index, 2], base + .5*distance*direction, atol=1e-14)
+                    actual = mass_norm(fields[index, 2]-fields[index, 1], prior.mass)
+                    assert actual == pytest.approx(distance, rel=1e-12)
+                    assert mass_norm(arrays["direction_center"][index], prior.mass) == pytest.approx(1.)
+                    np.testing.assert_array_equal(arrays["state_derivative_center"][index], (states[index, 2]-states[index, 1])/actual)
+                else:
+                    np.testing.assert_array_equal(fields[index], rho*base + beta*noise[index])
+                    assert not np.array_equal(fields[index, 0], base)
+                    if split == "train":
+                        np.testing.assert_array_equal(arrays["base_log_diffusivity"][index], base)
+                    assert "base_state" not in arrays
         for path in (root / split).glob("*.json"):
             commit = read_json(path)
-            assert commit["time"] == time
+            if split == "test":
+                assert "time" not in commit and commit["distance"] == settings["test_distance"]
+            else:
+                assert commit["time"] == time
             assert commit["rho_applied"] == (split != "test")
             for triple in commit["quality"]:
                 assert len(triple) == 3
@@ -141,11 +152,11 @@ def test_tiny_real_fem_dataset_has_requested_ou_and_centered_triples(tmp_path, t
     root = tmp_path / "dataset"
     report = triple_dataset.run_triples(tiny_config, root, workers=1)
     assert report["status"] == "complete"
-    assert report["accepted_triples"] == {"train": 2, "validation": 1, "test": 1}
-    assert report["new_shards"] == report["committed_shards"] == 4
-    assert report["committed_forward_labels"] == 12
-    assert report["attempt_costs"]["forward_attempts"] == 12
-    assert report["attempt_costs"]["solver_counters"]["forward_solves"] == 12
+    assert report["accepted_triples"] == {"train": 2, "validation": 1, "validation_output": 1, "test": 1}
+    assert report["new_shards"] == report["committed_shards"] == 5
+    assert report["committed_forward_labels"] == 15
+    assert report["attempt_costs"]["forward_attempts"] == 15
+    assert report["attempt_costs"]["solver_counters"]["forward_solves"] == 15
     assert report["attempt_costs"]["rejected_candidate_attempts"] == 0
     assert_triple_science(root, tiny_config)
 
@@ -154,18 +165,18 @@ def test_resume_matches_uninterrupted_arrays_and_never_resolves_committed_shards
     resumed_root, full_root = tmp_path / "resumed", tmp_path / "full"
     partial = triple_dataset.run_triples(tiny_config, resumed_root, workers=1, max_new_shards=1)
     assert partial["status"] == "partial"
-    assert partial["accepted_triples"] == {"train": 1, "validation": 0, "test": 0}
+    assert partial["accepted_triples"] == {"train": 1, "validation": 0, "validation_output": 0, "test": 0}
     assert partial["attempt_costs"]["forward_attempts"] == 3
     committed = list((resumed_root / "train").iterdir())
     before = {path: (file_sha256(path), path.stat().st_mtime_ns) for path in committed}
     resumed = triple_dataset.run_triples(tiny_config, resumed_root, workers=1)
     full = triple_dataset.run_triples(tiny_config, full_root, workers=1)
     assert resumed["status"] == full["status"] == "complete"
-    assert resumed["new_shards"] == 3
+    assert resumed["new_shards"] == 4
     assert resumed["attempt_costs"] == full["attempt_costs"]
     for path, snapshot in before.items():
         assert (file_sha256(path), path.stat().st_mtime_ns) == snapshot
-    for split in ("train", "validation", "test"):
+    for split in ("train", "validation", "validation_output", "test"):
         first, second = split_arrays(resumed_root, split), split_arrays(full_root, split)
         assert first.keys() == second.keys()
         for name in first:
@@ -224,9 +235,9 @@ def test_one_bad_endpoint_rejects_the_whole_triple_and_uses_fixed_replacement(tm
     root = tmp_path / "dataset"
     report = triple_dataset.run_triples(tiny_config, root, workers=1)
     assert report["status"] == "complete"
-    assert report["committed_forward_labels"] == 12
-    assert report["attempt_costs"]["forward_attempts"] == 14
-    assert report["attempt_costs"]["solver_counters"]["forward_solves"] == 14
+    assert report["committed_forward_labels"] == 15
+    assert report["attempt_costs"]["forward_attempts"] == 17
+    assert report["attempt_costs"]["solver_counters"]["forward_solves"] == 17
     assert report["attempt_costs"]["rejected_candidate_attempts"] == 1
     train = split_arrays(root, "train")
     np.testing.assert_array_equal(train["candidate_ids"], [2, 1])
@@ -256,7 +267,7 @@ def test_non_numerical_error_aborts_without_replacing_candidate_and_can_resume(t
     monkeypatch.setattr(triple_dataset, "_triple_solve_and_check", original)
     resumed = triple_dataset.run_triples(tiny_config, root, workers=1)
     assert resumed["status"] == "complete"
-    assert resumed["attempt_costs"]["forward_attempts"] == 13
+    assert resumed["attempt_costs"]["forward_attempts"] == 16
     np.testing.assert_array_equal(split_arrays(root, "train")["candidate_ids"], [0, 1])
 
 
@@ -288,7 +299,7 @@ def test_generation_public_api_lives_in_the_single_generation_module():
     assert not (PROJECT_ROOT / "script/NRD/triple_dataset.py").exists()
 
 
-def test_training_never_solves_base_and_heldout_keeps_its_center(tmp_path, tiny_config, monkeypatch):
+def test_train_and_diol_validation_never_solve_base_and_test_keeps_center(tmp_path, tiny_config, monkeypatch):
     prior = GaussianFEMPrior(make_solver(tiny_config), tiny_config)
     original = triple_dataset._triple_solve_and_check
     seen = []
@@ -296,20 +307,17 @@ def test_training_never_solves_base_and_heldout_keeps_its_center(tmp_path, tiny_
         seen.append(field.copy())
         return original(solver, field, load_norm)
     monkeypatch.setattr(triple_dataset, "_triple_solve_and_check", record)
-    triple_dataset.run_triples(tiny_config, tmp_path / "new", workers=1)
-    train = split_arrays(tmp_path / "new", "train")
-    assert len(seen) == 12  # six training labels, three validation, three test
-    for field in seen[:6]:
-        assert not any(np.array_equal(field, base) for base in train["base_log_diffusivity"])
-    for split, streams in (("validation", [20, 21, 22]), ("test", [30, 31])):
-        fields, innovations = triple_dataset._triple_sample_candidate(prior, tiny_config, split, 0)
-        center = prior.sample(tiny_config["seed"], streams[0], 0)
-        np.testing.assert_array_equal(fields[0], center)
-        t = tiny_config["data"]["triple_dataset"][f"{split}_time"]
-        beta = np.sqrt(-np.expm1(-2*t))
-        expected = (np.exp(-t)*center + beta*innovations if split == "validation" else
-                    np.stack([center-beta*innovations[0]/2, center+beta*innovations[0]/2]))
-        np.testing.assert_array_equal(fields[1:], expected)
+    root = tmp_path / "new"
+    triple_dataset.run_triples(tiny_config, root, workers=1)
+    assert len(seen) == 15  # train 6, DIOL validation 3, FNO validation 3, test 3
+    for split in ("train", "validation"):
+        arrays = split_arrays(root, split)
+        stream = triple_dataset.triple_streams(tiny_config)[split][0]
+        for index, candidate in enumerate(arrays["candidate_ids"]):
+            base = prior.sample(tiny_config["seed"], stream, int(candidate))
+            assert not any(np.array_equal(field, base) for field in arrays["log_diffusivity"][index])
+    center = prior.sample(tiny_config["seed"], 30, 0)
+    np.testing.assert_array_equal(split_arrays(root, "test")["log_diffusivity"][0,0], center)
 
 
 @pytest.mark.parametrize("construction", [None, "center_plus_two_OU_neighbors"])
@@ -320,7 +328,7 @@ def test_training_rejects_base_input_protocol_before_creating_data(tmp_path, tin
         tiny_config["data"]["triple_dataset"]["training_construction"] = construction
     monkeypatch.setattr(triple_dataset, "_triple_solve_and_check", lambda *a: pytest.fail("Incompatible data cannot be solved"))
     target = tmp_path / "rejected"
-    with pytest.raises(ValueError, match="three OU neighbors without a base input"):
+    with pytest.raises(ValueError, match="OU neighbors without a base input"):
         triple_dataset.run_triples(tiny_config, target)
     assert not target.exists()
 
@@ -390,37 +398,7 @@ def test_three_neighbor_subsets_select_first_neighbor_never_base(tmp_path, tiny_
     assert read_json(root / "subsets/x1/output/config.json")["training_selection"].startswith("first neighbor")
 
 
-def test_complete_historical_dataset_reused_read_only_after_source_move(tmp_path, tiny_config, monkeypatch):
-    original_protocol = triple_dataset._triple_protocol
-
-    def historical_protocol(config):
-        protocol = original_protocol(config)
-        hashes = protocol["code_sha256"]
-        hashes["triple_dataset.py"] = hashes.pop("generate_data.py")
-        protocol["versions"]["python"] = "historical-producer"
-        return protocol
-
-    monkeypatch.setattr(triple_dataset, "_triple_protocol", historical_protocol)
-    triple_dataset.run_triples(tiny_config, tmp_path, workers=1)
-    monkeypatch.setattr(triple_dataset, "_triple_protocol", original_protocol)
-    before = {path: (file_sha256(path), path.stat().st_mtime_ns)
-              for path in tmp_path.rglob("*") if path.is_file()}
-
-    def forbidden(*_args, **_kwargs):
-        raise AssertionError("Historical complete reuse cannot solve PDEs")
-
-    monkeypatch.setattr(triple_dataset, "_triple_solve_and_check", forbidden)
-    result = triple_dataset.run_triples(tiny_config, tmp_path, workers=1)
-    assert result["status"] == "complete"
-    assert result["new_shards"] == result["new_forward_solves"] == 0
-    assert before == {path: (file_sha256(path), path.stat().st_mtime_ns)
-                      for path in tmp_path.rglob("*") if path.is_file()}
-    from script.NRD.data_utility import verify_triples
-    audit = verify_triples(tmp_path, tmp_path.parent / "audit.json", progress=False)
-    assert audit["status"] == "passed"
-
-
-def test_partial_historical_dataset_still_rejects_source_mismatch(tmp_path, tiny_config, monkeypatch):
+def test_partial_dataset_rejects_source_mismatch(tmp_path, tiny_config, monkeypatch):
     triple_dataset.run_triples(tiny_config, tmp_path, workers=1, max_new_shards=1)
     original = triple_dataset._triple_protocol
 
@@ -461,7 +439,7 @@ def test_spawn_workers_use_consolidated_engine_and_preserve_samples(tmp_path, ti
     parallel = triple_dataset.run_triples(tiny_config, parallel_root, workers=2)
     assert serial["status"] == parallel["status"] == "complete"
     assert serial["attempt_costs"] == parallel["attempt_costs"]
-    for split in ("train", "validation", "test"):
+    for split in ("train", "validation", "validation_output", "test"):
         left, right = split_arrays(serial_root, split), split_arrays(parallel_root, split)
         for name in left:
             np.testing.assert_array_equal(left[name], right[name])

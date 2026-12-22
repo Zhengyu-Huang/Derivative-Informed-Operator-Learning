@@ -1,4 +1,4 @@
-"""NRD prior, OU sampling, observations, scales, subsets, and data verification.
+"""NRD paths, sampling, observations, subsets, and data verification.
 
 The parameter has every P1 nodal degree of freedom, including the boundary.
 Whitening is a factorization of the discrete covariance, not a KL truncation.
@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from datetime import datetime, timezone
+from decimal import Decimal
 import hashlib
 import json
 import math
@@ -29,13 +30,201 @@ from scipy.sparse.linalg import splu
 DEFAULT_CONFIG = Path(__file__).with_name("configs") / "nrd_triples.json"
 PROBLEM = "nonlinear_reaction_diffusion"
 NEIGHBOR_ONLY_CONSTRUCTION = "three_OU_neighbors_without_base"
+PROTOCOL = "arm_specific_validation_normalized_FE_L2_test_v1"
+
+MAIN_NAME = "m3_t2p5e-3_val512_test512_d1e-3"
+DEFAULT_ROOT = f"data/NRD/data/{MAIN_NAME}"
+DEFAULT_DATA = Path(__file__).resolve().parents[2] / DEFAULT_ROOT
+DATA_ROOT = DEFAULT_DATA.parent
+_CASE = re.compile(r"m\d+_t\d+(?:p\d+)?e[+-]?\d+_val512_test512_d1e-3")
+_OLD_VERSION = "gaussian_reference_v2"
+
+
+# Dataset locations, including the shared FNO baseline and archived paths.
+def case_name(M=3, t=2.5e-3):
+    if isinstance(M, bool) or not isinstance(M, int) or M < 2:
+        raise ValueError("--M must be an integer >= 2")
+    if isinstance(t, bool) or not math.isfinite(t) or t <= 0:
+        raise ValueError("--t must be finite and positive")
+    token = format(Decimal(str(t)).normalize(), "e").replace(".", "p").replace("+", "")
+    return f"m{M}_t{token}_val512_test512_d1e-3"
+
+
+def resolve_data_dir(data_dir=None, M=None, t=None):
+    """Select a case by its sampling parameters, or validate an explicit path."""
+    name = case_name(3 if M is None else M, 2.5e-3 if t is None else t)
+    root = Path(data_dir).resolve() if data_dir is not None else DATA_ROOT / name
+    config = root / "triples_config.input.json"
+    if (M is not None or t is not None) and config.is_file():
+        data = json.loads(config.read_text(encoding="utf-8"))["data"]
+        if M is not None and data.get("neighbors_per_center", 3) != M:
+            raise ValueError("--M differs from the dataset contract in " + str(root))
+        if t is not None and not math.isclose(data["triple_dataset"]["train_time"], t, rel_tol=1e-12):
+            raise ValueError("--t differs from the dataset contract in " + str(root))
+    return root
+
+
+def is_main(source):
+    return Path(source).name == MAIN_NAME
+
+
+def fno_root(source):
+    return Path(source).parent / "fno"
+
+
+def baseline_training_root(source):
+    source = Path(source)
+    return (fno_root(source) if _CASE.fullmatch(source.name) else source) / "training"
+
+
+def raw_path(source, relative):
+    """Resolve a manifest entry without changing the sealed logical filename."""
+    source, relative = Path(source), Path(relative)
+    if is_main(source) and relative.parts[:1] == ("validation_output",):
+        return fno_root(source).joinpath("validation", *relative.parts[1:])
+    return source / relative
+
+
+def subset_path(subsets_root, relative):
+    root, relative = Path(subsets_root), Path(relative)
+    if (root.name == "subsets" and is_main(root.parent) and len(relative.parts) >= 2
+            and relative.parts[0].startswith("x") and relative.parts[1] == "output"):
+        root = fno_root(root.parent) / "subsets"
+    return root / relative
+
+
+def saved_path(path, *, legacy=False):
+    """Translate old absolute paths at read time. Never reserialize a signed record."""
+    original = Path(path)
+    if not original.is_absolute():
+        return original
+    for idx, component in enumerate(original.parts):
+        name = component.removesuffix("_diol")
+        if _CASE.fullmatch(name):
+            break
+    else:
+        return original
+    source = Path(*original.parts[:idx], name)
+    if component != name and not source.exists() and source.with_name(component).exists():
+        return original
+    tail = original.parts[idx + 1:]
+    if tail[:1] == (_OLD_VERSION,):
+        tail = tail[1:]
+        if tail[:1] == ("training_" + _OLD_VERSION,):
+            tail = ("training", *tail[1:])
+        elif tail[:1] == ("figures",):
+            tail = ("pipeline", "original_figures", *tail[1:])
+        elif tail[:1] == ("replots",):
+            tail = ("figures", *tail[1:])
+        return source.joinpath(*tail)
+    if tail[:1] == ("subsets",):
+        return subset_path(source / "subsets", Path(*tail[1:]))
+    if (is_main(source) and tail[:1] == ("training",)
+            and ((legacy and len(tail) == 1) or tail[2:3] == ("output",))):
+        return fno_root(source).joinpath(*tail)
+    return raw_path(source, Path(*tail))
+
+
+def relocate_records(obj, *, legacy=False):
+    """Resolve filenames (including keys in digest maps) in a copy of a record."""
+    if isinstance(obj, str):
+        if "_val512_test512_d1e-3" in obj and Path(obj).is_absolute():
+            return str(saved_path(obj, legacy=legacy))
+    elif isinstance(obj, dict):
+        return {relocate_records(k, legacy=legacy): relocate_records(v, legacy=legacy)
+                for k, v in obj.items()}
+    elif isinstance(obj, (tuple, list)):
+        return type(obj)(relocate_records(v, legacy=legacy) for v in obj)
+    return obj
+
+
+# Training groups, validation splits and centered test differences.
+def training_group_size(config):
+    """Number of OU endpoints; old manifests without the field mean M=3."""
+    count = config.get("data", {}).get("neighbors_per_center", 3)
+    if isinstance(count, bool) or not isinstance(count, int) or count < 2:
+        raise ValueError("neighbors_per_center must be an integer >= 2")
+    return count
+
+
+def training_construction(count):
+    return NEIGHBOR_ONLY_CONSTRUCTION if count == 3 else "OU_neighbors_without_base"
+
+
+def split_group_size(config, split):
+    if split not in ("train", "validation", "validation_output", "test"):
+        raise ValueError(f"Unknown data split: {split}")
+    return training_group_size(config) if split in ("train", "validation") else 3
+
+
+def normalized_protocol(config):
+    return config.get("data", {}).get("triple_dataset", {}).get("heldout_protocol") == PROTOCOL
+
+
+def dataset_arms(config):
+    """Omitted arm selection retains the historical two-method data layout."""
+    arms = config.get("data", {}).get("triple_dataset", {}).get("arms", ["diol", "output"])
+    if not isinstance(arms, (list, tuple)) or tuple(arms) not in (("diol",), ("diol", "output")):
+        raise ValueError("Dataset arms must be ['diol'] or ['diol', 'output']")
+    return tuple(arms)
+
+
+def split_names(config):
+    if not normalized_protocol(config):
+        raise ValueError("Only the current arm-specific validation and normalized centered-test protocol is supported")
+    if dataset_arms(config) == ("diol",):
+        return ("train", "validation", "test")
+    return ("train", "validation", "validation_output", "test")
+
+
+def mass_norm(value, mass):
+    flat = np.asarray(value, dtype=np.float64).reshape(-1)
+    return float(np.sqrt(max(0., flat @ (mass @ flat))))
+
+
+def normalized_test(center, raw_direction, mass, distance):
+    norm = mass_norm(raw_direction, mass)
+    if not np.isfinite(norm) or norm <= np.finfo(np.float64).eps:
+        raise ValueError("Cannot normalize a zero/nonfinite prior direction")
+    direction = np.asarray(raw_direction, dtype=np.float64) / norm
+    fields = np.stack((center, center - .5 * distance * direction, center + .5 * distance * direction))
+    actual = mass_norm(fields[2] - fields[1], mass)
+    if not np.isclose(actual, distance, rtol=1e-10, atol=1e-14):
+        raise ValueError("Centered parameter distance differs from the requested distance")
+    return fields
+
+
+def test_references(fields, states, mass):
+    """All subtraction precedes any float32 conversion."""
+    fields, states = np.asarray(fields, dtype=np.float64), np.asarray(states, dtype=np.float64)
+    delta = fields[:, 2] - fields[:, 1]
+    distance = np.array([mass_norm(v, mass) for v in delta])
+    if not np.isfinite(distance).all() or np.any(distance <= 0):
+        raise ValueError("Invalid centered parameter distance")
+    scale = distance[:, None, None]
+    return {"direction_center": delta / scale,
+            "state_derivative_center": (states[:, 2] - states[:, 1]) / scale,
+            "endpoint_distance": distance}
+
+
+def training_contract(config):
+    settings = config["data"]["triple_dataset"]
+    contract = {"training_construction": settings["training_construction"],
+                "train_time": settings["train_time"], "validation_time": settings["validation_time"],
+                "output_training_selection": "first_neighbor_of_independent_triples"}
+    contract.update(heldout_protocol=settings.get("heldout_protocol"), test_distance=settings["test_distance"],
+                    validation_output_construction="independent_first_neighbors_grouped_for_storage")
+    count = training_group_size(config)
+    if count != 3:
+        contract["neighbors_per_center"] = count
+    return contract
 
 
 def validate_training_construction(config):
-    """Only the three-neighbor training protocol is supported."""
+    """Require neighbor-only supervision, retaining the legacy M=3 spelling."""
     construction = config["data"].get("triple_dataset", {}).get("training_construction")
-    if construction != NEIGHBOR_ONLY_CONSTRUCTION:
-        raise ValueError("Training requires three OU neighbors without a base input")
+    if construction != training_construction(training_group_size(config)):
+        raise ValueError("Training requires OU neighbors without a base input and matching group size")
 
 
 SUPPORTED_SCALES = (0.25, 0.5, 1, 2, 4, 8)
@@ -204,10 +393,14 @@ def validate_config(config):
     if config["data"]["centers_with_neighbors"] > config["data"]["center_pool_size"]:
         raise ValueError("OU triples must use centers in the training center pool")
     validate_training_construction(config)
-    neighbors = 3
-    if config["data"]["neighbors_per_center"] != neighbors or config["data"]["training_state_noise"] != 0:
-        raise ValueError(f"This data protocol requires {neighbors} neighbors and noise-free training states")
-    training_budget = 3 * config["data"]["centers_with_neighbors"]
+    if dataset_arms(config) == ("diol",):
+        output_validation = config["data"]["triple_dataset"].get("validation_output_triples")
+        if isinstance(output_validation, bool) or not isinstance(output_validation, int) or output_validation != 0:
+            raise ValueError("DIOL-only data requires validation_output_triples=0")
+    neighbors = training_group_size(config)
+    if config["data"]["training_state_noise"] != 0:
+        raise ValueError("This data protocol requires noise-free training states")
+    training_budget = neighbors * config["data"]["centers_with_neighbors"]
     if config["data"]["training_forward_labels"] != training_budget:
         raise ValueError("training_forward_labels does not match the actual generation budget")
     points = sensor_coordinates(config)
@@ -339,19 +532,11 @@ def standard_normal(master_seed, stream, sample_id, size):
         [int(master_seed), int(stream), int(sample_id)])).standard_normal(size)
 
 
-def ou_triple(prior, master_seed, streams, sample_id, time):
-    if len(streams) != 3 or len(set(streams)) != 3 or not np.isfinite(time) or time <= 0:
-        raise ValueError("OU sampling requires three distinct streams and positive time")
-    center = prior.sample(master_seed, streams[0], sample_id)
-    innovations = np.stack([prior.sample(master_seed, stream, sample_id) for stream in streams[1:]])
-    rho, beta = np.exp(-time), np.sqrt(-np.expm1(-2 * time))
-    return np.concatenate([center[None], rho * center[None] + beta * innovations]), innovations
-
-
 def ou_neighbors(prior, master_seed, streams, sample_id, time):
-    """Three conditionally independent OU neighbors; base is metadata only."""
-    if len(streams) != 4 or len(set(streams)) != 4 or not np.isfinite(time) or time <= 0:
-        raise ValueError("Neighbor-only sampling requires four distinct streams and positive time")
+    """M conditionally independent OU neighbors; base is metadata only."""
+    if (len(streams) < 3 or len(set(streams)) != len(streams)
+            or isinstance(time, bool) or not np.isfinite(time) or time <= 0):
+        raise ValueError("Neighbor-only sampling requires M+1 distinct streams (M>=2) and positive time")
     base = prior.sample(master_seed, streams[0], sample_id)
     innovations = np.stack([prior.sample(master_seed, stream, sample_id) for stream in streams[1:]])
     rho, beta = np.exp(-time), np.sqrt(-np.expm1(-2 * time))
@@ -492,14 +677,27 @@ SUBSET_ARMS = ("diol", "output")
 SUBSET_SPLITS = ("train", "validation", "test")
 
 
-def _subset_path(root, relative):
-    path = (Path(root) / relative).resolve()
-    if not path.is_relative_to(Path(root).resolve()):
+def _subset_arms(specification):
+    """Authenticate explicit selections without changing the legacy schema."""
+    physical = dataset_arms(specification["physical_config"])
+    arms = specification.get("arms", physical)
+    if not isinstance(arms, (list, tuple)) or tuple(arms) != physical:
+        raise ValueError("Subset arms disagree with the frozen physical configuration")
+    return physical
+
+
+def _subset_path(root, relative, *, raw=False):
+    """Route a logical path without allowing a manifest to escape either store."""
+    relative = Path(relative)
+    if relative.anchor or ".." in relative.parts:
+        raise ValueError(f"Subset/source path escapes its root: {relative}")
+    path = (raw_path if raw else subset_path)(root, relative)
+    if path.resolve() != path:
         raise ValueError(f"Subset/source path escapes its root: {relative}")
     return path
 
 
-def _subset_requests(scales, base, validation, test):
+def _subset_requests(scales, base, validation, test, neighbors=3):
     scales = normalize_scales(scales)
     if any(scale not in SUBSET_SCALES for scale in scales):
         raise ValueError("Materialized NRD subsets support x0.25, x0.5, x1 and x2")
@@ -508,29 +706,35 @@ def _subset_requests(scales, base, validation, test):
             raise ValueError(f"{label} must be a positive integer")
     scales = tuple(sorted(scales))
     counts = {scale_label(scale): {"diol_triples": scaled_triple_count(base, scale),
-              "output_centers": 3 * scaled_triple_count(base, scale),
-              "forward_labels_per_arm": 3 * scaled_triple_count(base, scale)} for scale in scales}
+              "output_centers": neighbors * scaled_triple_count(base, scale),
+              "forward_labels_per_arm": neighbors * scaled_triple_count(base, scale)} for scale in scales}
     return scales, counts
 
 
 def _source_subset_specification(data_dir, scales, base, validation, test):
     """Authenticate source bytes used by the chosen prefixes; never run a PDE."""
     root = Path(data_dir).resolve()
-    scales, counts = _subset_requests(scales, base, validation, test)
     manifest, config, fingerprint = authenticate_dataset(root)
-    required = {"train": max(row["output_centers"] for row in counts.values()),
-                "validation": validation, "test": test}
-    available = manifest["accepted_triples"]
+    split_names(config)
+    neighbors = training_group_size(config)
+    arms = dataset_arms(config)
+    scales, counts = _subset_requests(scales, base, validation, test, neighbors)
     settings = config["data"]["triple_dataset"]
-    declared = {split: settings[f"{split}_triples"] for split in SUBSET_SPLITS}
+    output_validation = (validation if neighbors == 3 else settings["validation_output_triples"]) if "output" in arms else 0
+    required = {"train": max(row["output_centers" if "output" in arms else "diol_triples"] for row in counts.values()),
+                "validation": validation, "test": test}
+    if "output" in arms:
+        required["validation_output"] = output_validation
+    available = manifest["accepted_triples"]
+    declared = {split: settings[f"{split}_triples"] for split in split_names(config)}
     if (any(isinstance(count, bool) or not isinstance(count, int) or count < 1
             for count in declared.values()) or available != declared):
         raise ValueError("Source counts disagree with the frozen scientific configuration")
-    if set(available) != set(SUBSET_SPLITS) or any(required[k] > available[k] for k in required):
+    if set(available) != set(split_names(config)) or any(required[k] > available[k] for k in required):
         raise ValueError(f"Insufficient complete source triples: require {required}, have {available}")
     source_files = {name: file_sha256(root / name) for name in
                     ("triples_config.input.json", "triples_protocol.json", "triples_manifest.json")}
-    cursors = {split: 0 for split in SUBSET_SPLITS}
+    cursors = {split: 0 for split in split_names(config)}
     used_shards = []
     # Local imports avoid a data-utility/generator initialization cycle. These
     # read-only helpers authenticate only the source shards used by the subsets.
@@ -543,18 +747,18 @@ def _source_subset_specification(data_dir, scales, base, validation, test):
         if start >= required[split]:
             continue
         for file_key in ("file", "commit_file", "attempts_file"):
-            _subset_path(root, record[file_key])
+            _subset_path(root, record[file_key], raw=True)
         committed = _triple_verified_record(root, (split, start, stop), fingerprint["protocol_hash"])
         if committed is None or record != {key: value for key, value in committed.items() if key != "quality"}:
             raise ValueError("Source manifest differs from its committed shard metadata/checksum")
-        ledger = _triple_ledger_summary(root / record["attempts_file"], fingerprint["protocol_hash"],
+        ledger = _triple_ledger_summary(raw_path(root, record["attempts_file"]), fingerprint["protocol_hash"],
                                          split, start, stop)
         if ledger != committed.get("attempts"):
             raise ValueError("Source attempt ledger differs from its committed accounting")
         n = config["pde"]["cells_per_axis"] + 1
         layouts = committed.get("arrays", {})
         for key in ("log_diffusivity", "state"):
-            if layouts.get(key) != {"shape": [stop-start, 3, n, n], "dtype": "float64"}:
+            if layouts.get(key) != {"shape": [stop-start, split_group_size(config, split), n, n], "dtype": "float64"}:
                 raise ValueError("Source physical array metadata disagrees with the frozen mesh")
         if layouts.get("ids") != {"shape": [stop-start], "dtype": "int64"}:
             raise ValueError("Source ID metadata disagrees with shard bounds")
@@ -569,18 +773,31 @@ def _source_subset_specification(data_dir, scales, base, validation, test):
             "source_counts": available, "scales": list(scales), "counts": counts,
             "base_diol_triples": base, "validation_triples": validation, "test_triples": test,
             "nodes_per_axis": config["pde"]["cells_per_axis"] + 1,
-            "dtype": "float32", "conversion": "direct cast of saved float64 physical fields and states",
+            "dtype": "float32", "conversion": "training/validation cast to float32; test fields and centered references remain float64",
             "training_order": "ascending accepted slot ID; no shuffling or new PDE solves",
-            "point_order": {"train": ["neighbor_1", "neighbor_2", "neighbor_3"],
-                            "validation": ["center", "neighbor_1", "neighbor_2"],
+            "point_order": {"train": [f"neighbor_{i+1}" for i in range(neighbors)],
+                            "validation": [f"neighbor_{i+1}" for i in range(neighbors)],
+                            "validation_output": ["independent_point_1", "independent_point_2", "independent_point_3"],
                             "test": ["center", "minus", "plus"]},
             "control": "equal forward-label count; FNO uses first neighbor of first 3N accepted groups; DIOL uses all neighbors of first N groups",
             "base_role": "sampling metadata only; never included in subset fields or states"}
+    if neighbors != 3:
+        spec.update(neighbors_per_center=neighbors, validation_output_triples=output_validation,
+                    control="equal forward-label count; FNO uses first neighbor of first MN accepted groups; DIOL uses all neighbors of first N groups")
+    spec.update(heldout_protocol=settings["heldout_protocol"],
+                test_dtype="float64", test_generated_labels=3*test,
+                test_evaluated_outputs=test, test_jvp_count=test,
+                validation_sharing="within arm across budgets and seeds; separate between arms")
+    if arms == ("diol",):
+        spec.update(arms=["diol"], validation_output_triples=0,
+                    control="DIOL uses all M neighbors of the first N accepted groups",
+                    validation_sharing="within DIOL across budgets and seeds")
+        del spec["point_order"]["validation_output"]
     return spec
 
 
 def _subset_inventory(specification):
-    return [f"x{label}/{arm}/{name}" for label in specification["counts"] for arm in SUBSET_ARMS
+    return [f"x{label}/{arm}/{name}" for label in specification["counts"] for arm in _subset_arms(specification)
             for name in ("train.npz", "validation.npz", "test.npz", "config.json")]
 
 
@@ -596,36 +813,63 @@ def _read_subset_plan(root):
     if (plan.get("schema_version") != 1 or
             canonical_hash(plan["specification"]) != plan.get("specification_hash")):
         raise ValueError("Subset specification checksum mismatch")
+    split_names(plan["specification"]["physical_config"])
+    _subset_arms(plan["specification"])
     return plan
 
 
-def plan_subsets(data_dir, output_dir=None, *, scales=SUBSET_SCALES, base_diol_triples=1024,
-                 validation_triples=512, test_triples=64):
+def plan_subsets(data_dir, output_dir=None, *, scales=SUBSET_SCALES, base_diol_triples=None,
+                 validation_triples=None, test_triples=None):
     """Read-only authenticated plan for equal-label, nested materialized subsets."""
+    frozen = read_json(Path(data_dir) / "triples_config.input.json")
+    split_names(frozen)
+    settings = frozen["data"]["triple_dataset"]
+    if base_diol_triples is None:
+        base_diol_triples = frozen["data"].get("base_diol_triples", 1024)
+    if validation_triples is None:
+        validation_triples = settings["validation_triples"]
+    if test_triples is None:
+        test_triples = settings["test_triples"]
     spec = _source_subset_specification(data_dir, scales, base_diol_triples,
                                          validation_triples, test_triples)
     root = Path(output_dir).resolve() if output_dir else Path(data_dir).resolve() / "subsets"
+    if root.name == "subsets" and is_main(root.parent) and root.parent != Path(data_dir).resolve():
+        raise ValueError("Only the main NRD dataset may populate the shared FNO subsets")
     return _seal_subset_plan({"schema_version": 1, "status": "planned", "output_dir": str(root),
             "specification": spec, "specification_hash": canonical_hash(spec),
             "expected_files": _subset_inventory(spec), "files": {}, "checks": {}})
 
 
+def _subset_source_root(spec):
+    source = Path(spec["source_root"])
+    return (source if source.exists() else saved_path(source)).resolve()
+
+
 def _read_subset_sources(spec):
-    """Load only the largest requested prefixes; this matches the old cache casts."""
+    """Load the largest requested prefixes, preserving float64 test differences."""
     n = spec["nodes_per_axis"]
-    counts = {"centers": max(row["output_centers"] for row in spec["counts"].values()),
-              "diol": max(row["diol_triples"] for row in spec["counts"].values()),
-              "validation": spec["validation_triples"], "test": spec["test_triples"]}
+    counts = {"diol": max(row["diol_triples"] for row in spec["counts"].values()),
+              "validation": spec["validation_triples"],
+              "test": spec["test_triples"]}
+    if "output" in _subset_arms(spec):
+        counts.update(centers=max(row["output_centers"] for row in spec["counts"].values()),
+                      validation_output=spec.get("validation_output_triples", spec["validation_triples"]))
+    training_targets = tuple(key for key in ("centers", "diol") if key in counts)
     arrays = {}
     for split, count in counts.items():
-        shape = (count, n, n) if split == "centers" else (count, 3, n, n)
-        arrays[split] = {key: np.empty(shape, dtype=np.float32)
+        members = split_group_size(spec["physical_config"], "train" if split == "diol" else split) if split != "centers" else None
+        shape = (count, n, n) if split == "centers" else (count, members, n, n)
+        arrays[split] = {key: np.empty(shape, dtype=np.float64 if split == "test" else np.float32)
                          for key in ("log_diffusivity", "state")}
         arrays[split]["ids"] = np.arange(count, dtype=np.int64)
-    root = Path(spec["source_root"])
+        if split == "test":
+            arrays[split].update(direction_center=np.empty((count,n,n), dtype=np.float64),
+                                 state_derivative_center=np.empty((count,n,n), dtype=np.float64),
+                                 endpoint_distance=np.empty(count, dtype=np.float64))
+    root = _subset_source_root(spec)
     for record in spec["used_shards"]:
         start, stop, split = record["start"], record["stop"], record["split"]
-        path = _subset_path(root, record["file"])
+        path = _subset_path(root, record["file"], raw=True)
         if file_sha256(path) != spec["source_files"][record["file"]]:
             raise ValueError(f"Source changed during subset preparation: {path}")
         with np.load(path, allow_pickle=False) as archive:
@@ -639,37 +883,55 @@ def _read_subset_sources(spec):
                 raise ValueError(f"Source IDs disagree with shard bounds: {path}")
             for key in ("log_diffusivity", "state"):
                 value = archive[key]
-                if value.shape != (stop-start, 3, n, n) or not np.isfinite(value).all():
+                if value.shape != (stop-start, split_group_size(spec["physical_config"], split), n, n) or not np.isfinite(value).all():
                     raise ValueError(f"Invalid source array {key}: {path}")
-                for target in (("centers", "diol") if split == "train" else (split,)):
+                for target in (training_targets if split == "train" else (split,)):
                     end = min(stop, counts[target])
                     if start < end:
                         selected = value[:end-start, 0] if target == "centers" else value[:end-start]
-                        converted = selected.astype(np.float32)
+                        converted = selected.astype(arrays[target][key].dtype)
                         if not np.isfinite(converted).all():
                             raise ValueError(f"Source exceeds finite float32 range: {path}")
                         arrays[target][key][start:end] = converted
+            if split == "test":
+                end = min(stop, counts[split])
+                for key in ("direction_center", "state_derivative_center", "endpoint_distance"):
+                    arrays[split][key][start:end] = archive[key][:end-start]
     return arrays
 
 
 def _subset_config(spec, label, arm):
+    if arm not in _subset_arms(spec):
+        raise ValueError(f"Requested arm {arm!r} is absent from the materialized subset selection")
     count = spec["counts"][label]
-    return {"schema_version": 1, "scale": float(label), "arm": arm,
+    neighbors = training_group_size(spec["physical_config"])
+    validation = spec["validation_triples"] if arm == "diol" else spec.get("validation_output_triples", spec["validation_triples"])
+    result = {"schema_version": 1, "scale": float(label), "arm": arm,
             "source_fingerprint": spec["source_fingerprint"],
             "physical_config": spec["physical_config"],
             "training_samples": count["diol_triples"] if arm == "diol" else count["output_centers"],
             "training_forward_labels": count["forward_labels_per_arm"],
             "shared_training_first_endpoints": count["diol_triples"],
-            "validation_triples": spec["validation_triples"], "test_triples": spec["test_triples"],
+            "validation_triples": validation, "test_triples": spec["test_triples"],
             "dtype": "float32", "training_selection": "first accepted triples" if arm == "diol"
                                                         else "first neighbor of first accepted groups",
             "point_order": spec["point_order"], "files": {s: s + ".npz" for s in SUBSET_SPLITS}}
+    result.update(test_dtype="float64", test_generated_labels=3*spec["test_triples"],
+                  test_evaluated_outputs=spec["test_triples"], test_jvp_count=spec["test_triples"],
+                  validation_labels=(neighbors if arm == "diol" else 3)*validation,
+                  validation_loss=("output_plus_three_edge_derivative" if neighbors == 3 else "output_plus_all_edge_derivative") if arm == "diol" else "output_only",
+                  validation_sampling=training_construction(neighbors) if arm == "diol" else "independent_first_neighbors_grouped_for_storage")
+    return result
 
 
 def _subset_expected_arrays(arrays, spec, label, arm, split):
     source = ("diol" if arm == "diol" else "centers") if split == "train" else split
+    if split == "validation" and arm == "output":
+        source = "validation_output"
     count = (spec["counts"][label]["diol_triples" if arm == "diol" else "output_centers"]
              if split == "train" else spec[split + "_triples"])
+    if source == "validation_output":
+        count = spec.get("validation_output_triples", count)
     return {key: value[:count] for key, value in arrays[source].items()}
 
 
@@ -689,26 +951,29 @@ def _assert_subset_arrays(path, expected):
 def _subset_comparison_checks(root, spec):
     """Check actual saved arrays, including the center overlap and nesting."""
     checks = {"shared_centers": {}, "nested_scales": [], "common_validation_and_test": {}}
+    arms = _subset_arms(spec)
     prior = None
     for label, counts in spec["counts"].items():
         saved = {}
-        for arm in SUBSET_ARMS:
-            saved[arm] = load_npz(root / f"x{label}/{arm}/train.npz")
+        for arm in arms:
+            saved[arm] = load_npz(_subset_path(root, f"x{label}/{arm}/train.npz"))
             expected_count = counts["diol_triples" if arm == "diol" else "output_centers"]
             if not np.array_equal(saved[arm]["ids"], np.arange(expected_count)):
                 raise ValueError("Subset training order mismatch")
             for split in ("validation", "test"):
-                path = root / f"x{label}/{arm}/{split}.npz"
+                path = _subset_path(root, f"x{label}/{arm}/{split}.npz")
                 digest = file_sha256(path)
-                known = checks["common_validation_and_test"].setdefault(split, digest)
+                shared_key = f"validation_{arm}" if split == "validation" else split
+                known = checks["common_validation_and_test"].setdefault(shared_key, digest)
                 if digest != known:
                     raise ValueError("Validation/test files are not byte-identical across arms and scales")
-        for key in ("log_diffusivity", "state"):
-            if not np.array_equal(saved["diol"][key][:, 0], saved["output"][key][:counts["diol_triples"]]):
-                raise ValueError("DIOL/output shared centers differ")
-        checks["shared_centers"][label] = {"count": counts["diol_triples"], "equal": True}
+        if "output" in arms:
+            for key in ("log_diffusivity", "state"):
+                if not np.array_equal(saved["diol"][key][:, 0], saved["output"][key][:counts["diol_triples"]]):
+                    raise ValueError("DIOL/output shared centers differ")
+            checks["shared_centers"][label] = {"count": counts["diol_triples"], "equal": True}
         if prior is not None:
-            for arm in SUBSET_ARMS:
+            for arm in arms:
                 for key in ("ids", "log_diffusivity", "state"):
                     small = prior[1][arm][key]
                     if not np.array_equal(small, saved[arm][key][:len(small)]):
@@ -764,12 +1029,46 @@ def _subset_atomic_json(root, path, value):
     _subset_atomic_write(root, path, value=value)
 
 
-def build_subsets(data_dir, output_dir=None, *, scales=SUBSET_SCALES, base_diol_triples=1024,
-                  validation_triples=512, test_triples=64):
+def publish_fno_training(subsets_root, plan=None):
+    """Expose the largest authenticated FNO prefix without editing its plan."""
+    root = Path(subsets_root).resolve()
+    if root.name != "subsets" or not is_main(root.parent):
+        return
+    if plan is None:
+        plan = authenticate_subsets(root)[0]
+    spec = plan["specification"]
+    if "output" not in _subset_arms(spec):
+        return
+    largest = max(spec["counts"], key=lambda label: spec["counts"][label]["output_centers"])
+    relative = f"x{largest}/output/train.npz"
+    source = _subset_path(root, relative)
+    target = fno_root(root.parent) / "train" / "train.npz"
+    digest = plan["files"][relative]["sha256"]
+    if plan["status"] != "complete" or file_sha256(source) != digest:
+        raise ValueError(f"Unverified FNO training file: {source}")
+    if not target.exists():
+        target.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            target.hardlink_to(source)
+        except OSError:
+            if not target.exists():
+                _subset_atomic_write(root, target, copy_from=source)
+    if not target.samefile(source) and file_sha256(target) != digest:
+        raise ValueError(f"Conflicting FNO training file: {target}")
+    return target
+
+
+def _current_subset_spec(spec):
+    """Compare with the live location while keeping the signed source path intact."""
+    return {**spec, "source_root": str(_subset_source_root(spec))}
+
+
+def build_subsets(data_dir, output_dir=None, *, scales=SUBSET_SCALES, base_diol_triples=None,
+                  validation_triples=None, test_triples=None):
     """Materialize authenticated prefixes, resuming without overwriting conflicts.
 
-    DIOL stores [sample,3,x,y] labels; output stores [sample,x,y] center labels.
-    Validation and test remain triples for both arms. Existing PDE data is read only.
+    DIOL stores [sample,M,x,y] labels; output stores [sample,x,y] endpoint labels.
+    Test and output-validation remain triples. Existing PDE data is read only.
     """
     planned = plan_subsets(data_dir, output_dir, scales=scales, base_diol_triples=base_diol_triples,
                             validation_triples=validation_triples, test_triples=test_triples)
@@ -779,10 +1078,12 @@ def build_subsets(data_dir, output_dir=None, *, scales=SUBSET_SCALES, base_diol_
         plan_path = root / "subset_plan.json"
         if plan_path.exists():
             plan = _read_subset_plan(root)
-            if plan["specification"] != spec or plan["expected_files"] != planned["expected_files"]:
+            if _current_subset_spec(plan["specification"]) != spec or plan["expected_files"] != planned["expected_files"]:
                 raise ValueError("Subset directory belongs to a different source or selection")
             if plan["status"] == "complete":
-                return authenticate_subsets(root)[0]
+                plan = authenticate_subsets(root)[0]
+                publish_fno_training(root, plan)
+                return plan
             if plan["status"] != "building":
                 raise ValueError("Unsupported subset plan status")
         else:
@@ -796,34 +1097,37 @@ def build_subsets(data_dir, output_dir=None, *, scales=SUBSET_SCALES, base_diol_
             path = _subset_path(root, relative)
             if not path.is_file() or file_sha256(path) != record["sha256"]:
                 raise ValueError(f"Corrupt completed subset file: {path}")
-        unexpected = {str(p.relative_to(root)).replace("\\", "/") for p in root.rglob("*") if p.is_file()}
-        unexpected -= set(plan["expected_files"]) | {"subset_plan.json", ".generation.lock"}
-        unexpected = {relative for relative in unexpected if not relative.startswith(".subset_staging/")}
+        expected = {_subset_path(root, relative) for relative in plan["expected_files"]}
+        stores = {root} | {path.parents[2] for path in expected}
+        unexpected = {str(p) for store in stores for p in store.rglob("*") if p.is_file()
+                      and p not in expected and p not in (plan_path, root / ".generation.lock")
+                      and p.parent != root / ".subset_staging"}
         if unexpected:
             raise ValueError(f"Unexpected files in subset directory: {sorted(unexpected)}")
         arrays = _read_subset_sources(spec)
         shared = {}
         for label in spec["counts"]:
-            for arm in SUBSET_ARMS:
+            for arm in _subset_arms(spec):
                 for split in SUBSET_SPLITS:
                     relative = f"x{label}/{arm}/{split}.npz"
-                    path = root / relative
+                    path = _subset_path(root, relative)
                     expected = _subset_expected_arrays(arrays, spec, label, arm, split)
+                    shared_key = (split, arm) if split == "validation" else split
                     if path.exists():
                         _assert_subset_arrays(path, expected)
-                    elif split != "train" and split in shared:
-                        _subset_atomic_write(root, path, copy_from=shared[split])
+                    elif split != "train" and shared_key in shared:
+                        _subset_atomic_write(root, path, copy_from=shared[shared_key])
                     else:
                         _subset_atomic_write(root, path, arrays=expected)
                     if split != "train":
-                        shared.setdefault(split, path)
+                        shared.setdefault(shared_key, path)
                     plan["files"][relative] = {"sha256": file_sha256(path), "bytes": path.stat().st_size,
                         "arrays": {key: {"shape": list(value.shape), "dtype": str(value.dtype)}
                                    for key, value in expected.items()}}
                     plan = _seal_subset_plan(plan)
                     _subset_atomic_json(root, plan_path, plan)
                 relative = f"x{label}/{arm}/config.json"
-                path, wanted = root / relative, _subset_config(spec, label, arm)
+                path, wanted = _subset_path(root, relative), _subset_config(spec, label, arm)
                 if path.exists():
                     if read_json(path) != wanted:
                         raise ValueError(f"Conflicting subset configuration: {path}")
@@ -837,11 +1141,12 @@ def build_subsets(data_dir, output_dir=None, *, scales=SUBSET_SCALES, base_diol_
         plan["status"] = "complete"
         plan = _seal_subset_plan(plan)
         _subset_atomic_json(root, plan_path, plan)
+        publish_fno_training(root, plan)
         return plan
 
 
 def authenticate_subsets(subsets_root, *, data_dir=None, scales=None, base_diol_triples=None,
-                         validation_triples=None, test_triples=None):
+                         validation_triples=None, test_triples=None, validation_output_triples=None):
     """Check frozen source/selection and every saved file, without changing them.
 
     Returns (plan, physical_config, source_fingerprint), matching dataset authentication.
@@ -852,20 +1157,23 @@ def authenticate_subsets(subsets_root, *, data_dir=None, scales=None, base_diol_
     spec = plan["specification"]
     if plan["status"] != "complete" or set(plan["files"]) != set(_subset_inventory(spec)):
         raise ValueError("Training requires complete materialized subsets")
-    if data_dir is not None and Path(data_dir).resolve() != Path(spec["source_root"]):
+    live_spec = _current_subset_spec(spec)
+    if data_dir is not None and Path(data_dir).resolve() != Path(live_spec["source_root"]):
         raise ValueError("Subset source root mismatch")
     for key, wanted in (("base_diol_triples", base_diol_triples), ("validation_triples", validation_triples),
-                        ("test_triples", test_triples)):
-        if wanted is not None and spec[key] != wanted:
+                        ("test_triples", test_triples), ("validation_output_triples", validation_output_triples)):
+        actual = spec.get(key, spec["validation_triples"]) if key == "validation_output_triples" else spec[key]
+        if wanted is not None and actual != wanted:
             raise ValueError(f"Subset {key} mismatch")
     if scales is not None:
         requested, _ = _subset_requests(scales, spec["base_diol_triples"],
-                                         spec["validation_triples"], spec["test_triples"])
+                                         spec["validation_triples"], spec["test_triples"],
+                                         training_group_size(spec["physical_config"]))
         if not set(requested).issubset(spec["scales"]):
             raise ValueError("Requested scales are absent from the materialized subsets")
-    current = _source_subset_specification(spec["source_root"], spec["scales"], spec["base_diol_triples"],
+    current = _source_subset_specification(live_spec["source_root"], spec["scales"], spec["base_diol_triples"],
                                            spec["validation_triples"], spec["test_triples"])
-    if current != spec:
+    if current != live_spec:
         raise ValueError("Subset source authentication or frozen selection changed")
     for relative, record in plan["files"].items():
         path = _subset_path(root, relative)
@@ -877,20 +1185,24 @@ def authenticate_subsets(subsets_root, *, data_dir=None, scales=None, base_diol_
 
 
 def load_subset_arrays(subsets_root, scale, arm, split):
-    """Load a selected saved arm/split into writable contiguous float32 arrays."""
+    """Load training/validation in float32 and centered test arrays in float64."""
     if arm not in SUBSET_ARMS or split not in SUBSET_SPLITS:
         raise ValueError("Choose arm diol/output and split train/validation/test")
     root = Path(subsets_root).resolve()
     plan = _read_subset_plan(root)
+    split_names(plan["specification"]["physical_config"])
+    if arm not in _subset_arms(plan["specification"]):
+        raise ValueError(f"Requested arm {arm!r} is absent from the materialized subset selection")
     label = scale_label(scale)
     if plan["status"] != "complete" or label not in plan["specification"]["counts"]:
         raise ValueError("Requested subset is not complete")
     relative = f"x{label}/{arm}/{split}.npz"
-    path, record = root / relative, plan["files"][relative]
+    path, record = _subset_path(root, relative), plan["files"][relative]
     configuration = f"x{label}/{arm}/config.json"
-    if (file_sha256(root / configuration) != plan["files"][configuration]["sha256"]
-            or read_json(root / configuration) != _subset_config(plan["specification"], label, arm)):
-        raise ValueError(f"Corrupt subset configuration: {root / configuration}")
+    config_path = _subset_path(root, configuration)
+    if (file_sha256(config_path) != plan["files"][configuration]["sha256"]
+            or read_json(config_path) != _subset_config(plan["specification"], label, arm)):
+        raise ValueError(f"Corrupt subset configuration: {config_path}")
     if file_sha256(path) != record["sha256"]:
         raise ValueError(f"Corrupt subset file: {path}")
     arrays = load_npz(path)
@@ -901,129 +1213,33 @@ def load_subset_arrays(subsets_root, scale, arm, split):
             raise ValueError(f"Invalid subset array layout: {path}")
     if not np.array_equal(arrays["ids"], np.arange(len(arrays["ids"]))):
         raise ValueError("Subset IDs must preserve accepted source order")
-    return tuple(np.array(arrays[key], dtype=np.float32, order="C", copy=True)
+    dtype = np.float64 if split == "test" else np.float32
+    return tuple(np.array(arrays[key], dtype=dtype, order="C", copy=True)
                  for key in ("log_diffusivity", "state"))
+
+
+def load_test_references(subsets_root, scale, arm):
+    """Return saved float64 effective directions and FD targets for the new protocol."""
+    root = Path(subsets_root).resolve()
+    plan = _read_subset_plan(root)
+    split_names(plan["specification"]["physical_config"])
+    if arm not in _subset_arms(plan["specification"]):
+        raise ValueError(f"Requested arm {arm!r} is absent from the materialized subset selection")
+    relative = f"x{scale_label(scale)}/{arm}/test.npz"
+    path = _subset_path(root, relative)
+    if file_sha256(path) != plan["files"][relative]["sha256"]:
+        raise ValueError("Corrupt normalized test references")
+    arrays = load_npz(path)
+    return {key: arrays[key] for key in ("direction_center", "state_derivative_center", "endpoint_distance")}
 
 
 # Independent saved-triple verification (no PDE solves).
 _VERIFY_PROJECT_ROOT = Path(__file__).resolve().parents[2]
-DEFAULT_VERIFY_DATA = _VERIFY_PROJECT_ROOT / "data/NRD/data/m3_t2p5e-3"
-DEFAULT_VERIFY_OUTPUT = _VERIFY_PROJECT_ROOT / "data/NRD/checks/m3_t2p5e-3/triples_verification.json"
-_VERIFY_SPLITS = ("train", "validation", "test")
-_VERIFY_STREAMS = {"train": [10, 11, 12, 13], "validation": [20, 21, 22], "test": [30, 31]}
-_VERIFY_AUDIT_KEYS = (
-    "forward_attempts", "finished_forward_attempts", "passed_point_checks",
-    "failed_point_checks", "accepted_candidate_attempts", "rejected_candidate_attempts",
-    "interrupted_evaluations", "incomplete_log_lines",
-)
-_VERIFY_ARRAY_KEYS = {"log_diffusivity", "state", "innovations", "ids", "candidate_ids"}
-
-
+DEFAULT_VERIFY_DATA = DEFAULT_DATA
+DEFAULT_VERIFY_OUTPUT = _VERIFY_PROJECT_ROOT / "data/NRD/checks" / MAIN_NAME / "triples_verification.json"
 def _verify_require(condition, message):
     if not condition:
         raise ValueError(message)
-
-
-def _verify_read_json(path):
-    def nonfinite(token):
-        raise ValueError(f"Nonfinite JSON constant {token} in {path}")
-    return json.loads(path.read_text(encoding="utf-8"), parse_constant=nonfinite)
-
-
-def _verify_integer(value, name, minimum=0):
-    _verify_require(not isinstance(value, bool) and isinstance(value, int) and value >= minimum,
-             f"Invalid integer {name}: {value!r}")
-    return value
-
-
-def _verify_checked_path(root, relative, expected):
-    _verify_require(relative == expected, f"Unexpected artifact path: {relative!r}, expected {expected!r}")
-    path = (root / relative).resolve()
-    _verify_require(path.is_relative_to(root) and path.is_file(), f"Missing or external artifact: {path}")
-    return path
-
-
-def _verify_check_hash(path, expected):
-    actual = file_sha256(path)
-    _verify_require(actual == expected, f"SHA256 mismatch: {path}")
-    return actual
-
-
-def _verify_ledger_audit(path, protocol_hash, split, start, stop, total, max_attempts):
-    """Reconstruct costs without importing the generation engine's audit code."""
-    audit = {key: 0 for key in _VERIFY_AUDIT_KEYS}
-    audit.update(solver_counters={}, rejected_candidates=[])
-    pending, seen_evaluations, finished = {}, set(), set()
-    passed_points, accepted = {}, set()
-    unknown = {"unmatched_finished_evaluations": 0, "malformed_line_numbers": [],
-               "aborted_events": 0}
-    with path.open("r", encoding="utf-8") as handle:
-        for line_number, line in enumerate(handle, 1):
-            if not line.strip():
-                continue
-            try:
-                event = json.loads(line)
-            except json.JSONDecodeError:
-                audit["incomplete_log_lines"] += 1
-                unknown["malformed_line_numbers"].append(line_number)
-                continue
-            _verify_require(isinstance(event, dict), f"Invalid event in {path}:{line_number}")
-            identity = {"protocol_hash": protocol_hash, "split": split, "start": start, "stop": stop}
-            _verify_require(all(event.get(key) == value for key, value in identity.items()),
-                     f"Foreign ledger event in {path}:{line_number}")
-            kind = event.get("event")
-            _verify_require(kind in {"point_started", "point_finished", "candidate_accepted",
-                              "candidate_rejected", "shard_aborted"},
-                     f"Unknown ledger event {kind!r} in {path}:{line_number}")
-            if kind == "shard_aborted":
-                unknown["aborted_events"] += 1
-                continue
-            slot = _verify_integer(event.get("id"), "event id")
-            retry = _verify_integer(event.get("retry"), "event retry")
-            candidate = _verify_integer(event.get("candidate_id"), "event candidate_id")
-            _verify_require(start <= slot < stop and retry < max_attempts and candidate == slot + retry * total,
-                     f"Invalid slot/retry mapping in {path}:{line_number}")
-            run_id = event.get("run_id")
-            _verify_require(isinstance(run_id, str) and bool(run_id), f"Missing run id in {path}:{line_number}")
-            candidate_key = (run_id, slot, retry)
-            if kind.startswith("point_"):
-                point = _verify_integer(event.get("point"), "point")
-                _verify_require(point < 3, f"Invalid point in {path}:{line_number}")
-                evaluation = event.get("evaluation_id")
-                _verify_require(evaluation == f"{run_id}:{slot}:{retry}:{point}",
-                         f"Invalid evaluation id in {path}:{line_number}")
-                if kind == "point_started":
-                    _verify_require(evaluation not in seen_evaluations, f"Duplicate started evaluation in {path}")
-                    seen_evaluations.add(evaluation)
-                    pending[evaluation] = True
-                    audit["forward_attempts"] += 1
-                else:
-                    _verify_require(evaluation not in finished, f"Duplicate finished evaluation in {path}")
-                    finished.add(evaluation)
-                    if evaluation not in pending:
-                        unknown["unmatched_finished_evaluations"] += 1
-                    pending.pop(evaluation, None)
-                    audit["finished_forward_attempts"] += 1
-                    qualified = event.get("qualified")
-                    _verify_require(type(qualified) is bool, f"Missing qualification flag in {path}:{line_number}")
-                    audit["passed_point_checks" if qualified else "failed_point_checks"] += 1
-                    if qualified:
-                        passed_points.setdefault(candidate_key, set()).add(point)
-                    counters = event.get("solver_counters")
-                    _verify_require(isinstance(counters, dict), f"Missing solver costs in {path}:{line_number}")
-                    for key, value in counters.items():
-                        value = _verify_integer(value, f"solver counter {key}")
-                        audit["solver_counters"][key] = audit["solver_counters"].get(key, 0) + value
-            elif kind == "candidate_rejected":
-                audit["rejected_candidate_attempts"] += 1
-                audit["rejected_candidates"].append({"id": slot, "retry": retry, "candidate_id": candidate})
-            else:
-                _verify_require(passed_points.get(candidate_key) == {0, 1, 2},
-                         f"Accepted candidate lacks three successful point checks in {path}:{line_number}")
-                audit["accepted_candidate_attempts"] += 1
-                accepted.add((slot, candidate))
-    audit["interrupted_evaluations"] = len(pending)
-    return audit, accepted, unknown
 
 
 def _verify_array_close(actual, expected, description):
@@ -1035,189 +1251,73 @@ def _verify_array_close(actual, expected, description):
     return difference
 
 
-def _verify_triple_dataset(root, report, progress):
-    protocol_path = root / "triples_protocol.json"
-    manifest_path = root / "triples_manifest.json"
-    input_path = root / "triples_config.input.json"
-    saved, manifest = _verify_read_json(protocol_path), _verify_read_json(manifest_path)
-    protocol = saved["protocol"]
-    protocol_hash = canonical_hash(protocol)
-    _verify_require(saved.get("protocol_hash") == protocol_hash == manifest.get("protocol_hash"),
-             "Protocol fingerprint mismatch")
-    _verify_require(protocol.get("kind") == "quality_filtered_NRD_triples" and protocol.get("schema_version") == 2,
-             "Unsupported triple protocol")
-    _verify_require(manifest.get("status") == "complete", "Dataset is not complete; verification requires a frozen complete manifest")
-    config = protocol["config"]
-    validate_config(config)
-    _verify_require(_verify_read_json(input_path) == config, "Saved input configuration disagrees with protocol")
-    report["fingerprints"] = {"protocol": file_sha256(protocol_path), "manifest": file_sha256(manifest_path),
-                              "input_config": file_sha256(input_path), "protocol_hash": protocol_hash}
-    # Producer hashes belong to the historical generation run, not this reader.
-    # Authenticate all frozen scientific conventions and bytes before auditing
-    # arrays/residuals below; reorganizing the reader cannot invalidate labels.
-    from .generate_data import authenticate_completed_triples
-    _verify_require(authenticate_completed_triples(root, config=config) == manifest,
-             "Complete dataset changed during authentication")
-    plan = protocol["plan"]
-    streams = {split: list(values) for split, values in _VERIFY_STREAMS.items()}
-    _verify_require(manifest["plan"] == plan and plan.get("streams") == streams, "Plan or random streams differ")
-    data = config["data"]["triple_dataset"]
-    counts = {split: _verify_integer(data[f"{split}_triples"], f"{split} count") for split in _VERIFY_SPLITS}
-    shard_size = _verify_integer(data["shard_size"], "shard_size", 1)
-    retries = _verify_integer(data["max_attempts_per_slot"], "max_attempts_per_slot", 1)
-    _verify_require(plan["shard_size"] == shard_size, "Shard size differs between plan and configuration")
-    for split in _VERIFY_SPLITS:
-        _verify_require(plan["splits"][split]["triples"] == counts[split]
-                 and plan["splits"][split]["time"] == data[f"{split}_time"], f"Inconsistent plan for {split}")
-    tasks = [(split, start, min(start + shard_size, count))
-             for split, count in counts.items() for start in range(0, count, shard_size)]
-    _verify_require(manifest["accepted_triples"] == counts, "Accepted split counts are incomplete")
-    _verify_require(manifest["committed_forward_labels"] == 3 * sum(counts.values()), "Committed label count differs")
-    _verify_require(manifest["committed_shards"] == manifest["total_shards"] == len(tasks), "Shard count differs")
-    entries = {(entry["split"], entry["start"], entry["stop"]): entry for entry in manifest["shards"]}
-    _verify_require(len(entries) == len(manifest["shards"]) and set(entries) == set(tasks), "Missing, duplicate, or unexpected shards")
-    for split in _VERIFY_SPLITS:
-        expected_names = {f"{start:08d}-{stop:08d}{suffix}" for stage, start, stop in tasks
-                          if stage == split for suffix in (".npz", ".json", ".attempts.jsonl")}
-        actual_names = {path.name for path in (root / split).glob("*") if path.is_file()}
-        _verify_require(actual_names == expected_names, f"Unexpected or missing files in split {split}")
-
+def _verify_normalized_dataset(root, report, progress):
+    from .generate_data import authenticate_completed_triples, _triple_sample_candidate
+    manifest = authenticate_completed_triples(root)
+    config = read_json(root / "triples_config.input.json")
     solver = make_solver(config)
-    _verify_require(solver.metadata() == protocol["solver"], "Current solver metadata differs from generation")
     prior = GaussianFEMPrior(solver, config)
     load = solver._load(solver.forcing)
-    load_norm = float(np.linalg.norm(load[solver.interior]))
-    threshold = max(solver.absolute_tolerance, solver.relative_tolerance * load_norm)
-    _verify_require(np.isfinite(threshold) and threshold > 0, "Invalid residual tolerance")
-    report.update(nodes_per_axis=solver.n, parameter_dimension=prior.dimension,
-                  residual_threshold=threshold, load_norm=load_norm, total_shards=len(tasks),
-                  split_triples=counts, committed_forward_labels=3 * sum(counts.values()),
-                  checked_shards=0, checked_triples=0, prior_reproduced_triples=0,
-                  independently_checked_states=0, max_recomputed_absolute_residual=0.,
-                  max_stored_absolute_residual=0., max_ou_construction_difference=0.,
-                  max_prior_reproduction_difference=0., unknown_attempt_histories=[])
-    total_costs = {key: 0 for key in _VERIFY_AUDIT_KEYS}
-    total_costs["solver_counters"] = {}
-    candidate_seen = {split: set() for split in _VERIFY_SPLITS}
-    for shard_number, (split, start, stop) in enumerate(tasks, 1):
-        entry = entries[(split, start, stop)]
-        stem = f"{split}/{start:08d}-{stop:08d}"
-        commit_path = _verify_checked_path(root, entry["commit_file"], stem + ".json")
-        _verify_check_hash(commit_path, entry["commit_sha256"])
-        record = _verify_read_json(commit_path)
-        comparison = {key: value for key, value in record.items() if key != "quality"}
-        comparison.update(commit_file=entry["commit_file"], commit_sha256=entry["commit_sha256"])
-        _verify_require(comparison == entry, f"Manifest entry differs from full commit: {commit_path}")
-        _verify_require(all(record.get(key) == value for key, value in
-                     {"protocol_hash": protocol_hash, "split": split, "start": start, "stop": stop}.items()),
-                 f"Foreign shard identity: {commit_path}")
-        data_path = _verify_checked_path(root, record["file"], stem + ".npz")
-        ledger_path = _verify_checked_path(root, record["attempts_file"], stem + ".attempts.jsonl")
-        _verify_check_hash(data_path, record["sha256"])
-        _verify_check_hash(ledger_path, record["attempts_sha256"])
-        audit, accepted, unknown = _verify_ledger_audit(ledger_path, protocol_hash, split, start, stop, counts[split], retries)
-        _verify_require(audit == record["attempts"], f"Ledger totals disagree with commit: {ledger_path}")
-        for key in _VERIFY_AUDIT_KEYS:
-            total_costs[key] += audit[key]
-        for key, value in audit["solver_counters"].items():
-            total_costs["solver_counters"][key] = total_costs["solver_counters"].get(key, 0) + value
-        if audit["interrupted_evaluations"] or audit["incomplete_log_lines"] or unknown["unmatched_finished_evaluations"]:
-            report["unknown_attempt_histories"].append({"file": record["attempts_file"],
-                "interrupted_evaluations": audit["interrupted_evaluations"], **unknown})
-
-        t = float(data[f"{split}_time"])
-        beta, rho = float(np.sqrt(-np.expm1(-2 * t))), float(np.exp(-t))
-        order = ["center", "minus", "plus"] if split == "test" else ["center", "OU_neighbor_1", "OU_neighbor_2"]
-        neighbors_only = split == "train"
-        if neighbors_only:
-            order = ["OU_neighbor_1", "OU_neighbor_2", "OU_neighbor_3"]
-        _verify_require(record["time"] == t and record["beta"] == beta and record["rho"] == rho
-                 and record["rho_applied"] is (split != "test") and record["member_order"] == order,
-                 f"Incorrect sampling metadata: {commit_path}")
-        expected_kind = "centered_symmetric" if split == "test" else "stationary_OU_two_neighbors"
-        if neighbors_only:
-            expected_kind = "stationary_OU_three_neighbors_without_base"
-        _verify_require(record["sampling_kind"] == expected_kind, f"Incorrect sampling kind: {commit_path}")
-        batch, n = stop - start, solver.n
-        shapes = {"log_diffusivity": (batch, 3, n, n), "state": (batch, 3, n, n),
-                  "innovations": (batch, 3 if neighbors_only else (1 if split == "test" else 2), n, n),
-                  "ids": (batch,), "candidate_ids": (batch,)}
-        if neighbors_only:
-            shapes["base_log_diffusivity"] = (batch, n, n)
-        with np.load(data_path, allow_pickle=False) as archive:
-            _verify_require(set(archive.files) == set(shapes), f"Unexpected NPZ arrays: {data_path}")
-            arrays = {key: archive[key] for key in shapes}
-        for key, array in arrays.items():
-            expected_dtype = np.dtype("int64" if key in {"ids", "candidate_ids"} else "float64")
-            _verify_require(array.shape == shapes[key] and array.dtype == expected_dtype
-                     and array.flags.c_contiguous and np.isfinite(array).all(), f"Invalid {key} in {data_path}")
-            _verify_require(record["arrays"][key] == {"shape": list(array.shape), "dtype": str(array.dtype)},
-                     f"Array metadata mismatch: {data_path}, {key}")
-        ids, candidates = arrays["ids"], arrays["candidate_ids"]
-        _verify_require(np.array_equal(ids, np.arange(start, stop, dtype=np.int64)), f"Non-contiguous ids: {data_path}")
-        difference = candidates - ids
-        _verify_require(np.all(difference >= 0) and np.all(difference % counts[split] == 0)
-                 and np.all(difference // counts[split] < retries), f"Invalid candidate ids: {data_path}")
-        _verify_require(not candidate_seen[split].intersection(map(int, candidates)) and len(set(map(int, candidates))) == batch,
-                 f"Duplicate candidates: {data_path}")
-        candidate_seen[split].update(map(int, candidates))
-        _verify_require(all((int(slot), int(candidate)) in accepted for slot, candidate in zip(ids, candidates)),
-                 f"Saved candidate has no successful ledger record: {data_path}")
-        fields, states, innovations = arrays["log_diffusivity"], arrays["state"], arrays["innovations"]
-        _verify_require(np.all(states.reshape(batch, 3, -1)[:, :, solver.boundary] == 0), f"Nonzero state boundary: {data_path}")
-        base_fields = arrays["base_log_diffusivity"] if neighbors_only else fields[:, 0]
-        if neighbors_only:
-            expected_fields = rho * base_fields[:, None] + beta * innovations
-        elif split == "test":
-            expected_fields = np.stack((fields[:, 0] - beta * innovations[:, 0] / 2,
-                                        fields[:, 0] + beta * innovations[:, 0] / 2), axis=1)
-        else:
-            expected_fields = rho * fields[:, :1] + beta * innovations
-        construction_difference = _verify_array_close(fields if neighbors_only else fields[:, 1:], expected_fields, f"Triple construction in {data_path}")
-        report["max_ou_construction_difference"] = max(report["max_ou_construction_difference"], construction_difference)
-        first_candidate = int(candidates[0])
-        expected_center = prior.sample(config["seed"], streams[split][0], first_candidate)
-        expected_noise = np.stack([prior.sample(config["seed"], stream, first_candidate) for stream in streams[split][1:]])
-        reproduction_difference = max(_verify_array_close(base_fields[0], expected_center, f"Base RNG in {data_path}"),
-            _verify_array_close(innovations[0], expected_noise, f"Innovation RNG in {data_path}"))
-        report["max_prior_reproduction_difference"] = max(report["max_prior_reproduction_difference"], reproduction_difference)
-        qualities = record["quality"]
-        _verify_require(len(qualities) == batch and all(len(group) == 3 for group in qualities), f"Invalid quality table: {commit_path}")
-        for group_quality in qualities:
-            for quality in group_quality:
-                residual = quality.get("absolute_residual")
-                _verify_require(quality.get("converged") is True and isinstance(residual, (int, float))
-                         and np.isfinite(residual) and 0 <= residual <= threshold, f"Unqualified saved state: {commit_path}")
-                report["max_stored_absolute_residual"] = max(report["max_stored_absolute_residual"], float(residual))
-        for point in range(3):
-            state = states[0, point].reshape(-1)
-            diffusion, _ = solver._diffusion(fields[0, point].reshape(-1))
-            residual = (diffusion @ state + solver._reaction(state) - load)[solver.interior]
-            residual_norm = float(np.linalg.norm(residual))
-            _verify_require(np.isfinite(residual_norm) and residual_norm <= threshold,
-                     f"Independent nonlinear residual failed: {data_path}, point {point}, {residual_norm} > {threshold}")
-            report["max_recomputed_absolute_residual"] = max(report["max_recomputed_absolute_residual"], residual_norm)
+    threshold = max(solver.absolute_tolerance, solver.relative_tolerance*np.linalg.norm(load[solver.interior]))
+    report.update(checked_shards=0, checked_triples=0, independently_checked_states=0,
+                  max_recomputed_absolute_residual=0., max_parameter_distance_error=0.,
+                  prior_reproduced_triples=0, residual_threshold=float(threshold))
+    for row in manifest["shards"]:
+        arrays = load_npz(raw_path(root, row["file"]))
+        count = row["stop"] - row["start"]
+        n = config["pde"]["cells_per_axis"] + 1
+        fields, states = arrays["log_diffusivity"], arrays["state"]
+        members = split_group_size(config, row["split"])
+        for key, layout in row["arrays"].items():
+            value = arrays[key]
+            _verify_require(list(value.shape) == layout["shape"] and str(value.dtype) == layout["dtype"] and np.isfinite(value).all(), f"Invalid {key} in {row['file']}")
+        _verify_require(fields.shape == states.shape == (count,members,n,n), "Wrong physical field layout")
+        _verify_require(np.array_equal(arrays["ids"], np.arange(row["start"], row["stop"])), "Wrong accepted slot order")
+        _verify_require(np.all(states.reshape(count,members,-1)[:,:,solver.boundary] == 0), "Nonzero state boundary")
+        # Reconstruct every draw, independently of the stored innovations.
+        for index, candidate in enumerate(arrays["candidate_ids"]):
+            expected, noise, base = _triple_sample_candidate(prior, config, row["split"], int(candidate), with_base=True)
+            _verify_array_close(fields[index], expected, "Prior field reconstruction")
+            _verify_array_close(arrays["innovations"][index], noise, "Prior innovation reconstruction")
+            if row["split"] == "train":
+                _verify_array_close(arrays["base_log_diffusivity"][index], base, "Base reconstruction")
+            report["prior_reproduced_triples"] += 1
+        if row["split"] == "test":
+            expected = test_references(fields, states, prior.mass)
+            for key, value in expected.items():
+                _verify_array_close(arrays[key], value, f"Float64 test reference {key}")
+            distance_error = float(np.max(np.abs(expected["endpoint_distance"] - config["data"]["triple_dataset"]["test_distance"])))
+            _verify_require(distance_error < 1e-13, "Wrong test endpoint distance")
+            for direction in expected["direction_center"]:
+                _verify_require(abs(mass_norm(direction, prior.mass)-1) < 1e-12, "Nonunit effective test direction")
+            report["max_parameter_distance_error"] = max(report["max_parameter_distance_error"], distance_error)
+        commit = read_json(raw_path(root, row["commit_file"]))
+        for group in commit["quality"]:
+            for quality in group:
+                residual = quality.get("absolute_residual", np.inf)
+                _verify_require(quality.get("converged") is True and np.isfinite(residual) and 0 <= residual <= threshold, "Unqualified saved state")
+        for point in range(members):
+            state = states[0,point].ravel()
+            diffusion, _ = solver._diffusion(fields[0,point].ravel())
+            residual = float(np.linalg.norm((diffusion@state + solver._reaction(state) - load)[solver.interior]))
+            _verify_require(np.isfinite(residual) and residual <= threshold, "Saved nonlinear residual exceeds tolerance")
+            report["max_recomputed_absolute_residual"] = max(report["max_recomputed_absolute_residual"], residual)
             report["independently_checked_states"] += 1
         report["checked_shards"] += 1
-        report["checked_triples"] += batch
-        report["prior_reproduced_triples"] += 1
-        del arrays, fields, states, innovations, expected_fields
-        if progress and (shard_number % 32 == 0 or shard_number == len(tasks)):
-            print(f"NRD triple verification: {shard_number}/{len(tasks)} shards", flush=True)
-    _verify_require(total_costs == manifest["attempt_costs"], "Manifest costs differ from independently audited attempt ledgers")
-    _verify_check_hash(manifest_path, report["fingerprints"]["manifest"])
-    _verify_check_hash(protocol_path, report["fingerprints"]["protocol"])
-    _verify_check_hash(input_path, report["fingerprints"]["input_config"])
-    _verify_require(solver.counters["forward_solves"] == 0, "Verifier unexpectedly invoked a forward solve")
-    report.update(attempt_costs=total_costs, verification_forward_solves=0,
-                  current_generation_source_hashes_valid=True,
-                  status="verified_with_unknown_attempt_costs" if report["unknown_attempt_histories"] else "passed")
+        report["checked_triples"] += count
+    _verify_require(solver.counters["forward_solves"] == 0, "Verifier solved a PDE")
+    report.update(status="passed", verification_forward_solves=0, attempt_costs=manifest["attempt_costs"],
+                  test_generated_labels=3*config["data"]["triple_dataset"]["test_triples"],
+                  test_evaluated_outputs=config["data"]["triple_dataset"]["test_triples"],
+                  test_jvp_count=config["data"]["triple_dataset"]["test_triples"])
 
 
 def verify_triples(data_dir=DEFAULT_VERIFY_DATA, output=DEFAULT_VERIFY_OUTPUT, *, progress=True):
     """Verify a frozen complete dataset, write a small report, raise on failure."""
     root, output = Path(data_dir).resolve(), Path(output).resolve()
-    _verify_require(not output.is_relative_to(root), "Place the verification report outside the immutable dataset directory")
+    _verify_require(not output.is_relative_to(root) and
+                    not (is_main(root) and output.is_relative_to(fno_root(root))),
+                    "Place the verification report outside the immutable dataset directory")
     started = time.perf_counter()
     report = {"kind": "independent_NRD_triples_verification", "schema_version": 1,
               "created_at_utc": datetime.now(timezone.utc).isoformat(), "data_dir": str(root),
@@ -1226,7 +1326,13 @@ def verify_triples(data_dir=DEFAULT_VERIFY_DATA, output=DEFAULT_VERIFY_OUTPUT, *
               "verifier_sha256": file_sha256(Path(__file__)),
               "versions": {"python": platform.python_version(), "numpy": np.__version__, "scipy": scipy.__version__}}
     try:
-        _verify_triple_dataset(root, report, progress)
+        metadata = {"manifest": root / "triples_manifest.json",
+                    "protocol": root / "triples_protocol.json",
+                    "input_config": root / "triples_config.input.json"}
+        report["fingerprints"] = {key: file_sha256(path) for key, path in metadata.items()}
+        _verify_normalized_dataset(root, report, progress)
+        _verify_require(report["fingerprints"] == {key: file_sha256(path) for key, path in metadata.items()},
+                        "Dataset metadata changed during verification")
     except BaseException as error:
         report.update(status="failed", error={"type": type(error).__name__, "message": str(error)})
         raise

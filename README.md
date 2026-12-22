@@ -1,59 +1,55 @@
 # Derivative-Informed Operator Learning
 
-This repository contains the reusable one-dimensional FNO in `src/fno1d.py` and a reproducible NACA0012 comparison in `script/NACA/`. The experiment trains output-only FNOs and both chord and DT variants of three-neighbor **Derivative-Informed Operator Learning (DIOL)** FNOs (`M=3`, OU time `t=0.0025`, no training base input) with equal numbers of SU2 pressure labels. The NACA-specific generation, training, evaluation, optimization, and plotting code stays in `script/NACA/`; `src/` has no NACA-specific code.
+This repository trains Fourier neural operators (FNOs) on two problems. The nonlinear reaction–diffusion (NRD) experiment recovers a log-diffusivity field from sparse observations. The NACA0012 experiment minimizes drag subject to aerodynamic and geometric constraints. Both use simulator outputs at correlated inputs to supervise directional derivatives.
 
-The repository contains a **recipe, not precomputed results**. Starting from an empty `data/NACA/data/m3_t2p5e-3/`, the workflow selects 8,192 accepted three-neighbor groups from at most 16,384 DIOL candidates and 24,576 independent FNO single points from at most 32,768 candidates, independently generates the original validation and test triples, derives x1/x2/x4/x8 subsets, trains five seeds for each method and scale (60 FNOs), evaluates those ensembles, and searches with a three-standard-deviation drag-risk objective from eight starts per group (zero plus seven fixed Sobol points). After freezing all searches, it verifies all 96 endpoints with SU2 and selects the lowest true drag among the quality-passing, physically feasible candidates in each group. A group with no feasible candidate retains that status and missing selected values. No historical datasets, weights, or reports are required or treated as results of this run. Exact numerical outcomes depend on the SU2 case, mesh, installed software, and hardware.
+## Current methods
 
-See the [Chinese NACA walkthrough](script/NACA/README.md) for the commands, data selection and split rules, training losses, checkpoint layout, search constraints, and interpretation of failed SU2 verifications.
+For two Ornstein–Uhlenbeck neighbors, set $q_t=\sqrt{(1+e^{-2t})/2}$. Rescale the midpoint about the prior mean by $1/q_t$. The endpoint difference used as the direction keeps its original scale.
 
-The [NRD experiment](script/NRD/README.md) adds the nonlinear diffusion–reaction inverse problem from section 6.2 of [Yao et al., arXiv v2 (March 15, 2026)](https://arxiv.org/pdf/2512.14086v2#page=27). It uses a native NumPy/SciPy triangular P1 solver on 64 cells per axis, a full 4,225-degree-of-freedom Gaussian parameter field on 65×65 nodes, 100 point observations, and the spatial L² output metric. The fixed truth has a low-diffusivity arc, a high-diffusivity square, and a medium-diffusivity background. As requested, their log-diffusivity values are the nominal integers −4, +2, and −2 shown in the v2 figure. The solver, restartable OU data generation, PDE reference MAP objective, FNO/DIOL-FNO training, ensemble evaluation, and surrogate MAP comparison are implemented. See the [NRD README](script/NRD/README.md) for provenance, reconstruction assumptions, data generation and subset commands, and a Figure 3-style visualization from one prior sample. NRD shares the NACA Python environment and requires no additional packages.
+| Experiment | Model | Derivative evaluation |
+| --- | --- | --- |
+| [NRD](script/NRD/README.md) | `diol` | Rescaled midpoint of two zero-mean Gaussian fields |
+| [NACA](script/NACA/README.md) | `diol_dt` | Transport the rescaled latent midpoint and apply $D\mathcal T$ to the latent difference |
+| NACA | `diol` | Rescale the physical midpoint about the baseline airfoil and use the geometry difference |
+| Both | `output` | FNO trained on output labels only |
 
-The NRD training protocol uses **three OU neighbors with no training base input (`M=3`, `t=0.0025`)**. DIOL uses all three neighbor states and all three midpoint JVP edges; output-only FNO uses the first neighbor from each of `3N` independent groups. The four scales x0.25/x0.5/x1/x2 retain equal per-arm label budgets of 768/1,536/3,072/6,144, five seeds and 500 epochs. Losses remain per-sample relative finite-element L². Since the FE Gaussian prior map is linear, chord and DT midpoint constructions coincide. Data and results use `data/NRD/data/m3_t2p5e-3/`.
+**Every NACA figure uses `diol_dt` for DIOL-FNO.** The full CSV tables also include the physical-space variant for comparison. The two DIOL variants share the same pressure labels.
 
-The NRD dataset contains 24,576 training groups of three neighbors at `t=0.0025`. Validation retains 512 base-plus-two OU triples at `t=0.00125`, and testing retains 64 symmetric triples at `t=0.005`. The base used to construct a training group is never sent to the PDE solver or included among its three training endpoints. Run `python -m script.NRD.generate_data --triples --generate --workers 4` to generate or resume the new cohort, and `python -m script.NRD.generate_data --verify --data-dir data/NRD/data/m3_t2p5e-3 --output data/NRD/checks/m3_t2p5e-3_verification.json` to audit it without PDE solves. Add `--dry-run` to preview the plan. Generation, nested subsets, shared scale utilities, and independent verification are implemented in `generate_data.py` and `data_utility.py`; the new manifest is `data/NRD/data/m3_t2p5e-3/triples_manifest.json`.
+## Setup
 
-To plot the source, one random prior field, and its PDE state with observation locations, run `python -m script.NRD.plot_results --visualization_sample` in the shared environment. It performs one forward solve and writes `data/NRD/data/m3_t2p5e-3/figures/NRD_visualization_sample.png`, `.svg`, and `.json`; it does not generate a training dataset. Use `--seed` to choose another sample; the default uses the configured seed and independent random stream 50.
-
-## Layout
-
-| Path | Role |
-| --- | --- |
-| `src/fno1d.py` | Reusable FNO architecture. |
-| `src/fno2d.py` | Reusable two-dimensional FNO with JVP and double-precision support. |
-| `script/NACA/generate_data.py` | Restartable SU2 generation for three-neighbor training groups, independent FNO points, and original validation/test triples. |
-| `script/NACA/data_utility.py` | Generation helpers and deterministic equal-label subset extraction. |
-| `script/NACA/train_fno.py`, `train_utility.py` | Single-model or serial 60-model training and shared losses. |
-| `script/NACA/evaluate_ensembles.py` | Test accuracy of the newly trained five-member ensembles. |
-| `script/NACA/optimize_risk.py` | Surrogate-only risk search and global freeze. |
-| `script/NACA/verify_all_candidates.py` | SU2 verification of all 96 endpoints and minimum true feasible drag selection. |
-| `script/NACA/plot_results.py` | Sample, test-error, and selected airfoil/pressure figures, plus optimization metrics. |
-| `data/NACA/config.input.json` | Versioned physical, data, model, and training protocol. |
-| `data/NACA/data/m3_t2p5e-3/` | Current no-base data, checkpoints, metrics, searches, and true-candidate selection; ignored by Git. |
-| `data/NACA/data/m3_t2p5e-3/figures/` | Test-error and selected airfoil/pressure figures and CSV tables. |
-| `script/NRD/fem_solver.py` | Nonlinear triangular P1 FEM with discrete tangent and adjoint. |
-| `script/NRD/data_utility.py`, `generate_data.py` | Full FE Gaussian prior, observations, deterministic OU triples, restartable parallel generation, shared scale utilities, nested subsets, and independent dataset audit via `--verify`. |
-| `script/NRD/optimize_risk.py` | Standard PDE/surrogate MAP with Gaussian prior, Newton-CG, eight fixed initial fields including zero, candidate freeze, selected-only PDE verification, and restart checks. |
-| `script/NRD/train_fno.py`, `train_utility.py` | Single-model or serial 40-model FNO/DIOL-FNO training from authenticated subsets, relative FE L² losses, and checkpoint recovery. |
-| `script/NRD/evaluate_ensembles.py` | State/JVP relative L² errors of five-member mean predictions and sample prediction disagreement on authenticated test subsets. |
-| `script/NRD/run_experiment.py` | Resumable training, evaluation, MAP, verification, and plotting pipeline. |
-| `script/NRD/plot_results.py` | Sample and four-panel inversion figures, training curves, test errors, and MAP comparisons. |
-| `script/NRD/configs/nrd_triples.json` | Physical protocol, prior, observations, and training/validation/test triple construction and counts. |
-| `script/NRD/configs/training_nrd_subsets.json` | Training and MAP protocol for x0.25/x0.5/x1/x2; use `--scale` to train one scale. |
-| `data/NRD/` | Local NRD outputs; ignored by Git. |
-
-## Requirements
-
-Python 3.12, the packages in `requirements.txt`, and enough storage and compute for many SU2 evaluations and 60 five-hundred-epoch FNO fits are needed for a full run. A CUDA-capable GPU is recommended. SU2 8.5.0's `SU2_CFD` and `SU2_DEF`, its NACA0012 optimization case configuration, and the matching mesh are external inputs; they are **not** bundled in this repository. The `.cfg` and `.su2` are case/mesh files, not files in SU2's binary directory. The generator records hashes of these inputs so reruns cannot silently mix them.
-
-On Windows PowerShell, from this repository root:
+Run the following commands in PowerShell from the repository root. Use Python 3.12 and a CUDA-capable GPU for the full training runs.
 
 ```powershell
 python -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\Activate.ps1
+python -m pip install -r requirements.txt
 ```
 
-The full generation, training, evaluation, optimization, and plotting commands are in [script/NACA/README.md](script/NACA/README.md). NACA generation, subset extraction, training, evaluation, search, and plotting defaults point to `data/NACA/data/m3_t2p5e-3/`. The controller produces test-error figures and finishes with all-candidate SU2 verification. Run `python -m script.NACA.plot_results --optimization` separately once a direct-SU2 optimization reference is available in `reference_su2_8starts/` (or set `--reference-root`). It compares that reference with the x8 DIOL-DT selection from `selection_all_candidates_su2/selection_report.json`: a 2-by-2 layout shows the baseline and selected airfoils, surface Cp, and two true SU2 pressure fields. Missing volume-pressure caches are filled by replaying the two selected designs with SU2. The figures and optimization metrics CSV files are written to `figures/`, including metrics for all twelve neural-operator groups.
+NRD uses a triangular finite-element solver implemented with NumPy and SciPy. NACA data generation, design verification and pressure-field reconstruction require SU2, a case configuration and a matching mesh. The [NACA guide](script/NACA/README.md) lists the external inputs.
 
-## Experimental limits
+## Reproduce the figures
 
-The comparison equalizes *training pressure-label counts*, not the distribution of input locations: DIOL uses three correlated OU neighbors of a sampling-only base, while the output-only arm uses independently sampled Sobol points. No base pressure label is generated for DIOL training, and the arms share no training labels. Validation retains base-plus-two OU triples at t=0.00125; testing retains centered triples at t=0.005. Quality-based rejection can disrupt exact Sobol balance. The ensemble standard deviation measures disagreement across five fitted models, not a calibrated confidence interval. Optimization verification uses SU2 only after all twelve group searches and their 96 endpoints are frozen. Every endpoint is verified, regardless of optimizer convergence or proxy feasibility, and each group's final choice is the lowest true feasible drag among quality-passing candidates. Failed quality checks and infeasible results remain recorded; no extra search endpoint is generated to replace them. The best candidate in each finite eight-start search is not a certified global optimum.
+The commands below assume completed local runs. Training data, checkpoints and solver outputs are stored under `data/` and are not bundled with the source code. For new runs follow the [NRD](script/NRD/README.md) or [NACA](script/NACA/README.md) guide.
+
+```powershell
+python -m script.NRD.run_reference_experiment --verify-only
+python -m script.NRD.plot_results --visualization-sample --seed 123
+python -m script.NRD.plot_results --test-errors
+python -m script.NRD.plot_results --inversion --scale 2
+
+python -m script.NACA.run_experiment --verify-only
+python -m script.NACA.plot_results --visualization-sample
+python -m script.NACA.plot_results --test-error
+python -m script.NACA.plot_results --optimization
+python -m script.NACA.plot_results
+```
+
+Both problems store DIOL-FNO data and models in `data/<problem>/data/m3_t2p5e-3_val512_test512_d1e-3/` and write plots to its `figures/` subdirectory. Each problem keeps its FNO data and weights in `data/<problem>/data/fno/`. The [NRD guide](script/NRD/README.md) also covers selecting sensitivity experiments with `--M` and `--t`.
+
+The [NACA guide](script/NACA/README.md) describes how `diol` and `diol_dt` share the same pressure labels and keep separate weights in `training/`. Plots use `diol_dt` for DIOL-FNO. The airfoil comparison also uses the direct SU2 reference under `reference_su2_8starts/`. Missing pressure fields are reconstructed by replaying the selected designs in SU2.
+
+## Experimental design
+
+The main experiments use $M=3$ neighbors, $t=0.0025$, five initializations per method and four training budgets. Each group provides three labeled outputs and three pairwise differences. The sampling base requires no simulator evaluation. Training budgets count successful simulator labels. Output-only FNO uses independent groups in NRD and a separate scrambled Sobol design in NACA. The two DIOL variants share a validation set. Output-only FNO uses an independent validation set. All methods use the same 512 test centers within each problem.
+
+NRD uses a spatial $L^2$ norm and NACA uses surface-weighted $L^1$ errors for pressure and directional derivatives. Finite-difference references include truncation and solver errors. In NACA, the ensemble spread describes disagreement among the five fitted models. SU2 verifies all eight search endpoints per method and budget. The selected design has the lowest verified drag among the feasible candidates that pass the solver quality checks.

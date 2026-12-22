@@ -8,7 +8,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 from script.NRD.data_utility import (GaussianFEMPrior, boundary_mass_matrix, inclusion_truth,
-    l2_norm_squared, load_config, observation_matrix, ou_triple, sensor_coordinates, standard_normal)
+    l2_norm_squared, load_config, observation_matrix, sensor_coordinates, standard_normal)
 from script.NRD.fem_solver import NRDFEMSolver
 from script.NRD.optimize_risk import MAPObjective
 
@@ -54,18 +54,6 @@ def test_observation_is_triangular_p1_not_bilinear():
     np.testing.assert_allclose(H.sum(axis=1), 1)
     with pytest.raises(ValueError):
         observation_matrix(nodes, [[1.1, 0.5]])
-
-
-def test_ou_sampling_is_keyed_and_uses_prior_innovations():
-    p = prior(NRDFEMSolver(cells_per_axis=3))
-    fields, innovations = ou_triple(p, 42, [10, 11, 12], 3, 0.00125)
-    np.testing.assert_array_equal(fields[0], p.sample(42, 10, 3))
-    np.testing.assert_allclose(fields[1:], np.exp(-0.00125)*fields[0]
-                               + np.sqrt(-np.expm1(-0.0025))*innovations)
-    again, _ = ou_triple(p, 42, [10, 11, 12], 3, 0.00125)
-    np.testing.assert_array_equal(again, fields)
-    with pytest.raises(ValueError):
-        ou_triple(p, 42, [10, 10, 12], 3, 0.00125)
 
 
 def test_reject_renamed_darcy_configuration(tmp_path):

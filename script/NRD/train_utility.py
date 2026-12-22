@@ -1,6 +1,6 @@
 """Physical FNO inference and per-sample FEM relative-L2 DIOL losses.
 
-DIOL follows the NACA three-edge midpoint construction.  Every output and
+DIOL uses every unordered pair in an OU-neighbor group. Every output and
 every edge secant is normalized by its own target norm, before averaging.
 This module owns single-model training, normalization, checkpointing, and
 strict resume checks. The train_fno entry point selects and serializes jobs.
@@ -24,16 +24,36 @@ from torch.func import jvp
 
 from src.fno2d import FNO2d
 from .data_utility import (
-    _exclusive_lock, _replace_with_retry, atomic_write_json, canonical_hash, file_sha256,
-    load_subset_arrays, normalization_statistics, normalize_scale, normalize_scales,
-    read_json, scale_label, scaled_triple_count,
+    PROTOCOL, _exclusive_lock, _replace_with_retry, atomic_write_json, canonical_hash, file_sha256,
+    baseline_training_root as default_baseline_root, load_subset_arrays, load_test_references,
+    normalization_statistics, normalize_scale,
+    normalize_scales, read_json, scale_label, scaled_triple_count, training_contract,
 )
 
 ROOT = Path(__file__).resolve().parents[2]
 
 
-ALL_EDGES = ((0, 1), (0, 2), (1, 2))
+def all_edges(group_size: int):
+    """All unordered endpoint pairs, in deterministic lexicographic order."""
+    if isinstance(group_size, bool) or not isinstance(group_size, int) or group_size < 2:
+        raise ValueError("OU group size must be an integer >= 2")
+    return tuple((i, j) for i in range(group_size) for j in range(i + 1, group_size))
+
+
+# Retain the public three-neighbor name used by existing callers and tests.
+ALL_EDGES = all_edges(3)
 NORMALIZATION_KEYS = ("input_mean", "input_scale", "output_mean", "output_scale")
+REFERENCE_POINT = "gaussian_reference"
+REFERENCE_DERIVATIVE = "mean_per_edge_relative_FE_L2_of_gaussian_reference_JVP_vs_state_difference"
+REFERENCE_ALGORITHM_VERSION = "gaussian_reference_v2"
+
+
+def gaussian_reference_scale(ou_time):
+    """Return q_t for the zero-mean NRD prior; never rescale the JVP direction."""
+    if (isinstance(ou_time, bool) or not isinstance(ou_time, (int, float))
+            or not math.isfinite(ou_time) or ou_time <= 0):
+        raise ValueError("Gaussian-reference linearization requires a positive finite OU time")
+    return math.sqrt((1.0 + math.exp(-2.0 * ou_time)) / 2.0)
 
 
 class PhysicalFNO2d(nn.Module):
@@ -119,49 +139,66 @@ class FEML2(nn.Module):
         return self.relative_values(prediction, target).mean()
 
 
-def batch_losses(model, fields: Tensor, states: Tensor, metric: FEML2, arm: str):
+def batch_losses(model, fields: Tensor, states: Tensor, metric: FEML2, arm: str, *,
+                 ou_time=None):
     """Return total/output/derivative losses in physical units (lambda_DF=1).
 
-    ``diol`` consumes ``[B,3,n,n]``; ``output`` accepts independent
-    ``[B,n,n]`` points or triples, which is useful for shared validation data.
-    For each edge (i,j), differentiate at (a_i+a_j)/2 along a_j-a_i and compare
-    with u_j-u_i.  Neither the direction nor the secant is divided by beta.
+    ``diol`` consumes ``[B,M,n,n]`` groups with M >= 2; ``output`` accepts
+    independent ``[B,n,n]`` points or grouped validation data.
+    For each edge (i,j), the new algorithm differentiates at (a_i+a_j)/(2*q_t)
+    along a_j-a_i and compares with u_j-u_i. The common h_t cancels
+    in the relative loss; its denominator floor is defined on the full chord.
     """
     if arm not in {"diol", "output"}:
         raise ValueError("arm must be diol or output")
     if fields.shape != states.shape or fields.ndim not in (3, 4) or fields.shape[0] < 1:
-        raise ValueError("Fields and states require matching nonempty point or triple batches")
-    if fields.ndim == 4 and fields.shape[1] != 3:
-        raise ValueError("Triple batches require exactly three members")
+        raise ValueError("Fields and states require matching nonempty point or group batches")
+    if fields.ndim == 4 and fields.shape[1] < 2:
+        raise ValueError("OU group batches require at least two members")
     if arm == "diol" and fields.ndim != 4:
-        raise ValueError("DIOL requires [batch,3,x,y] triples")
+        raise ValueError("DIOL requires [batch,M,x,y] groups")
     n, m = fields.shape[-2:]
     predictions = model(fields.reshape(-1, n, m))
     output = metric.relative_l2(predictions, states.reshape(-1, n, m))
     derivative = output.new_zeros(())
     if arm == "diol":
-        midpoints = torch.cat([(fields[:, i] + fields[:, j])/2 for i, j in ALL_EDGES])
-        directions = torch.cat([fields[:, j] - fields[:, i] for i, j in ALL_EDGES])
-        differences = torch.cat([states[:, j] - states[:, i] for i, j in ALL_EDGES])
+        edges = all_edges(fields.shape[1])
+        midpoints = torch.cat([(fields[:, i] + fields[:, j])/2 for i, j in edges])
+        midpoints = midpoints / gaussian_reference_scale(ou_time)
+        directions = torch.cat([fields[:, j] - fields[:, i] for i, j in edges])
+        differences = torch.cat([states[:, j] - states[:, i] for i, j in edges])
         _, tangents = jvp(model, (midpoints,), (directions,))
         derivative = metric.relative_l2(tangents, differences)
     return {"total": output + derivative, "output": output, "derivative": derivative}
 
 
-def evaluate_model(model, fields, states, metric: FEML2, beta: float, batch_size=16):
-    """Evaluate endpoint states and centered-difference JVP references.
+def centered_references(fields, states, metric):
+    """Compute effective mass-unit directions and FD targets before dtype conversion."""
+    fields = torch.as_tensor(fields).double()
+    states = torch.as_tensor(states).double()
+    delta = fields[:,2] - fields[:,1]
+    distance = metric.norm(delta)
+    if not torch.isfinite(distance).all() or bool((distance <= 0).any()):
+        raise ValueError("Centered tests require finite, nonzero endpoint distance")
+    return {"direction_center": delta/distance[:,None,None],
+            "state_derivative_center": (states[:,2]-states[:,1])/distance[:,None,None],
+            "endpoint_distance": distance}
+
+
+def evaluate_model(model, fields, states, metric: FEML2, batch_size=16, *, test_references=None):
+    """Evaluate center states and normalized centered-difference JVP references.
 
     Test triples must have order center/minus/plus.  Primary summaries are
     per-sample relative-L2 mean/median/p90/max; pooled ratios are separate.
     This routine does not solve PDEs or choose checkpoints.
     """
-    if not math.isfinite(beta) or beta <= 0:
-        raise ValueError("beta must be finite and positive")
     if isinstance(batch_size, bool) or not isinstance(batch_size, int) or batch_size < 1:
         raise ValueError("batch_size must be a positive integer")
     fields, states = torch.as_tensor(fields), torch.as_tensor(states)
     if fields.ndim != 4 or fields.shape[1] != 3 or fields.shape != states.shape or not len(fields):
         raise ValueError("Evaluation requires matching nonempty [batch,3,x,y] test triples")
+    if test_references is None:
+        test_references = centered_references(fields, states, metric)
     reference = next(model.parameters(), None)
     if reference is None:
         reference = next(model.buffers(), fields)
@@ -178,11 +215,11 @@ def evaluate_model(model, fields, states, metric: FEML2, beta: float, batch_size
                 a = fields[start:start+batch_size].to(device=device, dtype=dtype)
                 u = states[start:start+batch_size].to(device=device, dtype=dtype)
                 n, m = a.shape[-2:]
-                prediction = model(a.reshape(-1, n, m))
-                target = u.reshape(-1, n, m)
-                direction = (a[:, 2] - a[:, 1]) / beta
+                prediction = model(a[:,0])
+                target = u[:,0]
+                direction = torch.as_tensor(test_references["direction_center"][start:start+batch_size], device=device, dtype=dtype)
                 _, tangent = jvp(model, (a[:, 0],), (direction,))
-                secant = (u[:, 2] - u[:, 1]) / beta
+                secant = torch.as_tensor(test_references["state_derivative_center"][start:start+batch_size], device=device, dtype=dtype)
                 for name, predicted, true in (("state", prediction, target), ("jvp", tangent, secant)):
                     relative = metric.relative_values(predicted, true)
                     if not torch.isfinite(relative).all():
@@ -192,7 +229,8 @@ def evaluate_model(model, fields, states, metric: FEML2, beta: float, batch_size
                     energies[name][1] += float(metric.norm_squared(true.double()).sum())
     finally:
         model.train(was_training)
-    result = {"endpoint_count": 3*len(fields), "jvp_count": len(fields)}
+    result = dict(endpoint_count=len(fields), generated_labels=3*len(fields), evaluated_outputs=len(fields),
+                  jvp_count=len(fields), reference_method="centered_finite_difference", parameter_norm="consistent_P1_FE_L2")
     for name in values:
         relative = torch.cat(values[name])
         for statistic, value in (("mean", relative.mean()), ("median", relative.quantile(.5)),
@@ -285,40 +323,135 @@ def _checkpoint(model, protocol, epoch, validation, state=None):
             "epoch": epoch, "validation": validation}
 
 
-M3_DATASET_CONTRACT = {
-    "training_construction": "three_OU_neighbors_without_base",
-    "train_time": .0025,
-    "validation_time": .00125,
-    "test_time": .005,
-    "output_training_selection": "first_neighbor_of_independent_triples",
-}
+NORMALIZED_DATASET_CONTRACT = {
+    "training_construction": "three_OU_neighbors_without_base", "train_time": .0025,
+    "validation_time": .0025, "output_training_selection": "first_neighbor_of_independent_triples",
+    "heldout_protocol": PROTOCOL, "test_distance": .001,
+    "validation_output_construction": "independent_first_neighbors_grouped_for_storage"}
+# Public name retained for callers using the unchanged default M=3 protocol.
+M3_DATASET_CONTRACT = NORMALIZED_DATASET_CONTRACT
+
+
+def _training_contract_parameters(config):
+    """Validate the configured sampling contract without changing frozen M=3 metadata."""
+    contract = config.get("training_dataset_contract")
+    if not isinstance(contract, dict):
+        raise ValueError("Unsupported NRD training dataset contract")
+    group_size = contract.get("neighbors_per_center", 3)
+    all_edges(group_size)
+    expected = dict(NORMALIZED_DATASET_CONTRACT)
+    if group_size != 3:
+        expected.update(training_construction="OU_neighbors_without_base",
+                        neighbors_per_center=group_size)
+    for key in ("train_time", "validation_time"):
+        value = contract.get(key)
+        if (isinstance(value, bool) or not isinstance(value, (int, float))
+                or not math.isfinite(value) or value <= 0):
+            raise ValueError(f"NRD training dataset contract {key} must be positive and finite")
+        expected[key] = value
+    if contract != expected:
+        raise ValueError("Unsupported NRD training dataset contract")
+    return contract, group_size
 
 
 def validate_training_dataset(config, physical_config):
-    """Bind training to the three-neighbor cohort and its held-out protocol."""
-    contract = config.get("training_dataset_contract")
-    if contract != M3_DATASET_CONTRACT:
-        raise ValueError("Unsupported NRD training dataset contract")
+    """Bind the configured group size and OU times to the authenticated data."""
+    contract, group_size = _training_contract_parameters(config)
+    if physical_config.get("prior", {}).get("mean", 0) != 0:
+        raise ValueError("Gaussian-reference NRD training requires a centered prior")
     data = physical_config.get("data", {})
-    triples = data.get("triple_dataset", {})
-    if (any(triples.get(key) != contract[key] for key in
-            ("training_construction", "train_time", "validation_time", "test_time"))
-            or data.get("neighbors_per_center") != 3 or data.get("ou_time") != contract["train_time"]):
-        raise ValueError("NRD training dataset contract requires three OU neighbors without a base at t=0.0025")
+    try:
+        actual = training_contract(physical_config)
+    except (KeyError, TypeError, ValueError):
+        actual = None
+    if (actual != contract
+            or data.get("neighbors_per_center") != group_size
+            or data.get("ou_time") != contract["train_time"]):
+        count = "three" if group_size == 3 else str(group_size)
+        raise ValueError(f"NRD training dataset contract requires {count} OU neighbors "
+                         f"without a base at t={contract['train_time']}")
+
+
+def validate_reference_loss(loss):
+    """Reject missing or inconsistent DIOL provenance before reading any weights."""
+    if (loss.get("linearization_point") != REFERENCE_POINT
+            or loss.get("algorithm_version") != REFERENCE_ALGORITHM_VERSION
+            or loss.get("derivative") != REFERENCE_DERIVATIVE):
+        raise ValueError("DIOL algorithm version/linearization point differs from gaussian_reference_v2")
+
+
+# Model locations and algorithm checks shared by evaluation, inversion and plots.
+def default_training_root(data_dir):
+    return Path(data_dir) / "training"
+
+
+def model_root(arm, training_root, baseline_training_root=None):
+    if arm not in ("diol", "output"):
+        raise ValueError(f"Unknown NRD arm: {arm}")
+    return Path(baseline_training_root if arm == "output" and baseline_training_root is not None
+                else training_root).resolve()
+
+
+def resolve_model_roots(data_root, training_root=None, baseline_training_root=None):
+    """Published cases share the FNO baseline. Custom training roots can hold both arms."""
+    source = Path(data_root).resolve()
+    if training_root is None:
+        training_root = default_training_root(source)
+        baseline_training_root = baseline_training_root or default_baseline_root(source)
+    training_root = Path(training_root).resolve()
+    return training_root, model_root("output", training_root, baseline_training_root)
+
+
+def arm_identity(arm):
+    if arm not in ("diol", "output"):
+        raise ValueError(f"Unknown NRD arm: {arm}")
+    return {"linearization_point": REFERENCE_POINT if arm == "diol" else None,
+            "algorithm_version": REFERENCE_ALGORITHM_VERSION if arm == "diol" else "output_only"}
+
+
+def validate_algorithm(protocol, arm):
+    """Only DIOL uses a derivative rule. FNO checkpoints may predate the updated point."""
+    if arm == "diol":
+        validate_reference_loss(protocol.get("training_config", {}).get("loss", {}))
+    return arm_identity(arm)
+
+
+def comparison_training_config(config):
+    """Allow only derivative-rule fields and the already permitted scale schedule to differ."""
+    result = deepcopy(config)
+    result.pop("scales", None)
+    if "loss" in result:
+        for key in ("linearization_point", "algorithm_version", "derivative"):
+            result["loss"].pop(key, None)
+    return result
+
+
+def selection_metadata(training_root, baseline_training_root):
+    return {"linearization_point": REFERENCE_POINT, "training_root": str(Path(training_root).resolve()),
+            "baseline_training_root": str(model_root("output", training_root, baseline_training_root)),
+            "arms": {arm: {**arm_identity(arm),
+                           "training_root": str(model_root(arm, training_root, baseline_training_root))}
+                     for arm in ("diol", "output")}}
 
 
 def validate_training_config(config):
     config = deepcopy(config)
-    if config.get("training_dataset_contract") != M3_DATASET_CONTRACT:
-        raise ValueError("Unsupported NRD training dataset contract")
+    _, group_size = _training_contract_parameters(config)
+    validate_reference_loss(config["loss"])
+    for key in ("train_time", "validation_time"):
+        gaussian_reference_scale(config["training_dataset_contract"][key])
     for key in ("epochs", "base_diol_triples", "batch_triples", "batch_points", "validation_triples", "test_triples", "cpu_threads"):
         if isinstance(config[key], bool) or not isinstance(config[key], int) or config[key] <= 0:
             raise ValueError(f"{key} must be a positive integer")
-    if config["batch_points"] != 3 * config["batch_triples"]:
-        raise ValueError("Equal-label comparison requires three times as many output points per batch")
-    if (config["loss"]["edges"] != [[0, 1], [0, 2], [1, 2]] or config["loss"]["lambda_df"] != 1
+    if "validation_output_triples" in config:
+        value = config["validation_output_triples"]
+        if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+            raise ValueError("validation_output_triples must be a positive integer")
+    if config["batch_points"] != group_size * config["batch_triples"]:
+        raise ValueError("Equal-label comparison requires batch_points = M * batch_triples")
+    if (config["loss"]["edges"] != [list(edge) for edge in all_edges(group_size)] or config["loss"]["lambda_df"] != 1
             or config["loss"]["squared_relative_error"] or config["dtype"] != "float32"):
-        raise ValueError("This trainer implements three-edge DIOL with unsquared relative L2")
+        raise ValueError("This trainer requires all unordered group edges and unsquared relative L2")
     if config["optimizer"]["kind"] != "Adam" or config["scheduler"]["kind"] != "OneCycleLR":
         raise ValueError("The NRD protocol requires Adam and OneCycleLR")
     config["scales"] = list(normalize_scales(config["scales"]))
@@ -366,6 +499,11 @@ def _read_completed_job(root, expected_protocol):
             if normalize_scale(value["scale"]) not in configured:
                 raise ValueError("Completed model actual scale is absent from its configured schedule")
             value["training_config"].pop("scales")
+            # Output-only members predate the change in the DIOL rule. No
+            # derivative loss is evaluated for these training or validation jobs.
+            if value.get("arm") == "output":
+                for key in ("derivative", "algorithm_version", "linearization_point"):
+                    value["training_config"]["loss"].pop(key, None)
         if frozen_math != expected_math:
             raise ValueError("Completed model training protocol changed; use another output directory")
         epochs = expected_protocol["epochs"]
@@ -393,7 +531,8 @@ def _read_completed_job(root, expected_protocol):
     return metrics
 
 
-def _epoch(model, fields, states, metric, arm, batch_size, *, generator=None, optimizer=None, scheduler=None):
+def _epoch(model, fields, states, metric, arm, batch_size, *, generator=None, optimizer=None, scheduler=None,
+           ou_time=None):
     training = optimizer is not None
     model.train(training)
     indices = torch.randperm(len(fields), generator=generator) if training else torch.arange(len(fields))
@@ -404,7 +543,8 @@ def _epoch(model, fields, states, metric, arm, batch_size, *, generator=None, op
             a, u = fields[selection], states[selection]
             if training:
                 optimizer.zero_grad(set_to_none=True)
-            losses = batch_losses(model, a, u, metric, arm)
+            losses = batch_losses(model, a, u, metric, arm,
+                                  ou_time=ou_time)
             if not torch.isfinite(losses["total"]).item():
                 raise FloatingPointError("Nonfinite training or validation loss")
             if training:
@@ -426,6 +566,7 @@ def run_job(config, subsets_root, fingerprint, physical_config, output_root, *, 
     """
     config = validate_training_config(config)
     validate_training_dataset(config, physical_config)
+    _, group_size = _training_contract_parameters(config)
     scale = normalize_scale(scale)
     if scale not in config["scales"] or arm not in config["arms"] or seed not in config["seeds"]:
         raise ValueError("Job is not part of this training protocol")
@@ -444,16 +585,21 @@ def run_job(config, subsets_root, fingerprint, physical_config, output_root, *, 
     random.seed(seed)
     if device.type == "cuda":
         torch.cuda.manual_seed_all(seed)
-    sample_count = scaled_triple_count(config["base_diol_triples"], scale) * (3 if arm == "output" else 1)
+    sample_count = scaled_triple_count(config["base_diol_triples"], scale) * (group_size if arm == "output" else 1)
     batch_size = config["batch_points"] if arm == "output" else config["batch_triples"]
     if sample_count % batch_size:
         raise ValueError("Training sample count must be exactly divisible by the batch size")
     fields, states = load_subset_arrays(subsets_root, scale, arm, "train")
-    if len(fields) != sample_count or states.shape != fields.shape:
+    if (len(fields) != sample_count or states.shape != fields.shape
+            or (arm == "diol" and (fields.ndim != 4 or fields.shape[1] != group_size))
+            or (arm == "output" and fields.ndim != 3)):
         raise ValueError("Materialized training subset does not match the configured sample count")
     normalization = normalization_statistics(fields, states)
     validation = load_subset_arrays(subsets_root, scale, arm, "validation")
-    if len(validation[0]) != config["validation_triples"] or validation[1].shape != validation[0].shape:
+    validation_count = (config.get("validation_output_triples", config["validation_triples"])
+                        if arm == "output" else config["validation_triples"])
+    if (len(validation[0]) != validation_count or validation[1].shape != validation[0].shape
+            or validation[0].ndim != 4 or validation[0].shape[1] != (3 if arm == "output" else group_size)):
         raise ValueError("Materialized validation subset does not match the configured sample count")
     model = PhysicalFNO2d(FNO2d(**config["model"]), normalization).to(device)
     # Make the protocol's duplicate normalization agree with saved float buffers.
@@ -462,7 +608,7 @@ def run_job(config, subsets_root, fingerprint, physical_config, output_root, *, 
     protocol = {"schema_version": 1, "kind": "NRD_FNO_training", "scale": scale, "arm": arm, "seed": seed,
         "epochs": config["epochs"], "training_config": config, "dataset_fingerprint": fingerprint,
         "normalization": normalization, "training_samples": sample_count,
-        "training_forward_labels": sample_count * (3 if arm == "diol" else 1),
+        "training_forward_labels": sample_count * (group_size if arm == "diol" else 1),
         "steps_per_epoch": sample_count // batch_size, "device": str(device),
         "code_sha256": {**{name: file_sha256(source_dir / name) for name in
             ("train_fno.py", "train_utility.py", "data_utility.py")}, "fno2d.py": file_sha256(ROOT / "src/fno2d.py")},
@@ -529,11 +675,14 @@ def run_job(config, subsets_root, fingerprint, physical_config, output_root, *, 
             "best_validation_total": best["validation"]["total"] if best else None,
             "best_checkpoint": "best.pt", "training_wall_seconds": elapsed_before}
         end = config["epochs"] if max_new_epochs is None else min(config["epochs"], completed + max_new_epochs)
+        contract = config["training_dataset_contract"]
         for epoch in range(completed+1, end+1):
             tick = time.perf_counter()
             training_values = _epoch(model, a, u, metric, arm, batch_size,
-                generator=generator, optimizer=optimizer, scheduler=scheduler)
-            validation_values = _epoch(model, av, uv, metric, arm, config["batch_triples"])
+                generator=generator, optimizer=optimizer, scheduler=scheduler,
+                ou_time=contract["train_time"])
+            validation_values = _epoch(model, av, uv, metric, arm, config["batch_triples"],
+                ou_time=contract["validation_time"])
             if not all(math.isfinite(x) for x in (*training_values.values(), *validation_values.values())):
                 raise FloatingPointError(f"Nonfinite metrics at epoch {epoch}")
             history.append({"epoch": epoch, **{f"train_{k}": v for k, v in training_values.items()},
@@ -560,11 +709,12 @@ def run_job(config, subsets_root, fingerprint, physical_config, output_root, *, 
         if completed == config["epochs"]:
             model.load_state_dict(best["model_state"])
             test_a, test_u = load_subset_arrays(subsets_root, scale, arm, "test")
-            if len(test_a) != config["test_triples"] or test_u.shape != test_a.shape:
+            if (len(test_a) != config["test_triples"] or test_u.shape != test_a.shape
+                    or test_a.ndim != 4 or test_a.shape[1] != 3):
                 raise ValueError("Materialized test subset does not match the configured sample count")
-            t = physical_config["data"]["triple_dataset"]["test_time"]
-            test = evaluate_model(model, test_a, test_u, metric, float(np.sqrt(-np.expm1(-2*t))),
-                                  batch_size=config["batch_triples"])
+            references = load_test_references(subsets_root, scale, arm)
+            test = evaluate_model(model, test_a, test_u, metric,
+                                  batch_size=config["batch_triples"], test_references=references)
             metrics.update(status="complete", test=test,
                 best_checkpoint_sha256=file_sha256(root / "best.pt"),
                 training_wall_seconds=elapsed_before+time.perf_counter()-started)

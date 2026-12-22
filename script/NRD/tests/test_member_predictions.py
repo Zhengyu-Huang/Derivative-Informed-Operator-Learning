@@ -1,6 +1,7 @@
 """CPU-only posthoc prediction tests with real file/array authentication."""
 from copy import deepcopy
 from pathlib import Path
+import shutil
 from types import SimpleNamespace
 import sys
 
@@ -130,6 +131,27 @@ def test_completed_export_and_reader_reuse_zero_compute_and_preserve_bytes(predi
     assert opt.export_member_predictions([f.root], f.output, progress=False) == report
     assert opt.read_member_predictions(f.output)[1] == report
     assert before == {str(p): (file_sha256(p), p.stat().st_mtime_ns) for p in f.output.rglob("*") if p.is_file()}
+
+
+def test_moved_predictions_authenticate_original_protocol_then_locate_flat_map(prediction_fixture, monkeypatch):
+    f = prediction_fixture
+    data = f.root.parent / "data/NRD/data" / opt.DEFAULT_DATA.name
+    legacy = data / "gaussian_reference_v2/optimization_map_8starts"
+    current = data / "optimization_map_8starts"
+    shutil.copytree(f.root, legacy)
+    report = opt.export_member_predictions([legacy], f.output, progress=False)
+    legacy.rename(current)
+    before = (f.output / "protocol.json").read_bytes()
+    monkeypatch.setattr(opt, "_load_models", lambda *_: pytest.fail("Reusing old predictions must not run inference"))
+    protocol, saved = opt.read_member_predictions(f.output)
+    assert saved == report
+    assert protocol["specification"]["source_roots"] == [str(legacy)]
+    assert saved["protocol_hash"] == canonical_hash(protocol)
+    assert opt.export_member_predictions([current], f.output, progress=False) == report
+    assert (f.output / "protocol.json").read_bytes() == before
+    (current / f.group / "map.npz").write_bytes(b"modified")
+    with pytest.raises(ValueError, match="SHA256"):
+        opt.read_member_predictions(f.output)
 
 
 def test_partial_committed_group_resumes_without_forward(prediction_fixture, monkeypatch):

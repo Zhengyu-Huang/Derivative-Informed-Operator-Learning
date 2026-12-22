@@ -21,12 +21,12 @@ def source(tmp_path):
     root = tmp_path / "source"
     config = {"pde": {"cells_per_axis": 4}, "data": {"triple_dataset": {
         "training_construction": "three_OU_neighbors_without_base",
-        "test_time": .005, "train_triples": 24, "validation_triples": 2, "test_triples": 2}}}
+        "heldout_protocol": "arm_specific_validation_normalized_FE_L2_test_v1", "test_distance": .001, "train_triples": 24, "validation_triples": 2, "validation_output_triples": 2, "test_triples": 2}}}
     protocol = {"config": config, "synthetic_test_fixture": True}
     digest = data.canonical_hash(protocol)
     data.atomic_write_json(root / "triples_protocol.json", {"protocol": protocol, "protocol_hash": digest})
     data.atomic_write_json(root / "triples_config.input.json", config)
-    counts = {"train": 24, "validation": 2, "test": 2}
+    counts = {"train": 24, "validation": 2, "validation_output":2, "test": 2}
     manifest = {"protocol_hash": digest, "status": "complete", "accepted_triples": counts, "shards": []}
     for index, (split, count) in enumerate(counts.items()):
         for start in range(0, count, 2):
@@ -36,6 +36,9 @@ def source(tmp_path):
             fields = ids[:, None, None, None] + np.arange(75).reshape(1, 3, 5, 5)/77 + index*100
             states = fields**2 / 13
             arrays = dict(ids=ids, log_diffusivity=fields, state=states)
+            if split == "test":
+                from script.NRD.train_utility import FEML2, centered_references
+                arrays.update({key:value.numpy() for key,value in centered_references(fields,states,FEML2(5)).items()})
             data.atomic_write_npz(root / (relative + ".npz"), **arrays)
             ledger = root / (relative + ".attempts.jsonl")
             ledger.write_text("".join(json.dumps({"protocol_hash": digest, "split": split,
@@ -101,7 +104,7 @@ def test_plan_is_read_only_and_hashes_only_used_source_shards(source, tmp_path):
                             validation_triples=2, test_triples=2)
     assert not output.exists()
     assert plan["status"] == "planned"
-    assert len(plan["specification"]["used_shards"]) == 4
+    assert len(plan["specification"]["used_shards"]) == 5
     assert "triples_config.input.json" in plan["specification"]["source_files"]
 
 

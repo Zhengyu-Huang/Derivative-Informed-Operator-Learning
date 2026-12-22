@@ -21,7 +21,7 @@ from script.NACA import optimize_risk
 
 
 def test_default_output_root_is_in_data_directory() -> None:
-    assert optimize_risk.DEFAULT_DATA_ROOT == REPOSITORY_ROOT / "data/NACA/data/m3_t2p5e-3"
+    assert optimize_risk.DEFAULT_DATA_ROOT == REPOSITORY_ROOT / "data/NACA/data/m3_t2p5e-3_val512_test512_d1e-3"
     assert optimize_risk.DEFAULT_OUTPUT_ROOT == (
         optimize_risk.DEFAULT_DATA_ROOT / "optimization_risk_8starts_3sigma"
     )
@@ -38,7 +38,23 @@ def _dummy_inputs(root: Path) -> optimize_risk.Inputs:
     )
 
 
-def test_prepare_inputs_binds_one_generated_run(tmp_path: Path) -> None:
+@pytest.mark.parametrize("config", [{}, {"heldout_protocol": {"version": 1}},
+                                   {"heldout_protocol": {"version": 3}}])
+def test_optimization_requires_current_heldout_protocol(config: dict) -> None:
+    with pytest.raises(ValueError, match="held-out protocol version 2"):
+        optimize_risk._heldout_split_names(config)
+
+
+@pytest.mark.parametrize("reuse_training", [False, True])
+def test_prepare_inputs_binds_one_generated_run(tmp_path: Path, reuse_training: bool) -> None:
+    # The published cohort reuses the original labels and separates the FNO
+    # baseline. Independent runs can keep every method under their own root.
+    baseline = tmp_path
+    if reuse_training:
+        baseline = tmp_path / "fno"
+        baseline.mkdir()
+        tmp_path = tmp_path / optimize_risk.DEFAULT_DATA_ROOT.name
+        tmp_path.mkdir()
     config = {
         "shape": {"dimension": 38,
                   "primary_training_and_optimization_bounds_chords": [-0.005, 0.005]},
@@ -48,14 +64,19 @@ def test_prepare_inputs_binds_one_generated_run(tmp_path: Path) -> None:
                                              "fno_points": 24576, "fno_candidate_pool": 32768},
         "optimization": {"constraints": {"CL_min": 0.327, "CMz_min": 0,
                                           "maximum_thickness_over_chord_min": 0.12}},
+        "heldout_protocol": {"version": 2},
     }
+    heldout_splits = optimize_risk._heldout_split_names(config)
     config_path = tmp_path / "config.input.json"
     config_path.write_text(json.dumps(config), encoding="utf-8")
     source_hashes = {"config": optimize_risk._sha256(config_path)}
+    source_paths = {}
     for name, filename in (("full_triples", "train.npz"),
                            ("fno_pool", "fno_train.npz"),
-                           ("validation", "validation.npz"), ("test", "test.npz")):
-        path = tmp_path / filename
+                           *((split, f"{split}.npz") for split in heldout_splits)):
+        path = (baseline / filename[4:] if reuse_training and filename.startswith("fno_")
+                else tmp_path / filename)
+        source_paths[name] = path
         path.write_bytes(name.encode())
         source_hashes[name] = optimize_risk._sha256(path)
     layout = {"schema_version": 2, "training_layout": "three_neighbors_without_base",
@@ -68,6 +89,14 @@ def test_prepare_inputs_binds_one_generated_run(tmp_path: Path) -> None:
                 "planned_total_training_endpoint_labels": 49152,
                 "source_hashes": {name: name * 8 for name in
                                   ("template", "mesh", "SU2_DEF", "SU2_CFD")}}
+    if reuse_training:
+        protocol["fresh_training_solves"] = False
+        protocol["training_source"] = {
+            "root": str(tmp_path / "original_run"),
+            "manifest_sha256": "a" * 64, "protocol_sha256": "b" * 64,
+            "config_sha256": "c" * 64, "train_sha256": source_hashes["full_triples"],
+            "fno_train_sha256": source_hashes["fno_pool"],
+        }
     protocol_path = tmp_path / "protocol.json"
     protocol_path.write_text(json.dumps(protocol), encoding="utf-8")
     manifest = {
@@ -81,15 +110,26 @@ def test_prepare_inputs_binds_one_generated_run(tmp_path: Path) -> None:
                               "successful_endpoint_labels": 24576,
                               "attempted_candidates": 8195} if name == "train" else {})}
                    for name, key in (("train", "full_triples"),
-                                     ("validation", "validation"), ("test", "test"))},
+                                     *((split, split) for split in heldout_splits))},
     }
+    if reuse_training:
+        manifest["training_source"] = deepcopy(protocol["training_source"])
     manifest["splits"]["fno_train"] = {
         "sha256": source_hashes["fno_pool"], "points": 24576, "candidate_pool": 32768,
         "attempted_candidates": 24580, "sampling_kind": "independent_scrambled_sobol",
-        "protocol_sha256": optimize_risk._sha256(protocol_path),
+        "protocol_sha256": (protocol["training_source"]["protocol_sha256"] if reuse_training
+                            else optimize_risk._sha256(protocol_path)),
     }
     (tmp_path / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
     plan = {**layout, "training_time": 0.0025, "source_sha256": source_hashes, "scales": {}}
+    physical_root = tmp_path / "training"
+    dt_root = tmp_path / "training"
+    roots = {"diol": physical_root, "diol_dt": dt_root, "output": baseline / "training"}
+    identities = {
+        "diol": {"linearization_point": "transported_chord", "algorithm_version": "transported_chord_v4"},
+        "diol_dt": {"linearization_point": "gaussian_reference", "algorithm_version": "gaussian_reference_v2"},
+        "output": {},
+    }
     for scale in optimize_risk.SCALES:
         expected_points = 3072 * scale
         plan["scales"][str(scale)] = {
@@ -102,24 +142,31 @@ def test_prepare_inputs_binds_one_generated_run(tmp_path: Path) -> None:
         }
         for arm in optimize_risk.ARMS:
             dataset_arm = "diol" if arm == "diol_dt" else arm
-            dataset = tmp_path / "subsets" / f"x{scale}" / dataset_arm
+            validation_key = "fno_validation" if dataset_arm == "output" else "validation"
+            parent = baseline if dataset_arm == "output" else tmp_path
+            dataset = parent / "subsets" / f"x{scale}" / dataset_arm
             dataset.mkdir(parents=True, exist_ok=True)
             (dataset / "config.input.json").write_bytes(config_path.read_bytes())
             for split in ("validation", "test"):
-                (dataset / f"{split}.npz").write_bytes((tmp_path / f"{split}.npz").read_bytes())
+                source_split = validation_key if split == "validation" else split
+                (dataset / f"{split}.npz").write_bytes(source_paths[source_split].read_bytes())
             train = dataset / "train.npz"
             train.write_bytes(f"x{scale}/{dataset_arm}".encode())
             train_hash = optimize_risk._sha256(train)
             plan["scales"][str(scale)]["train_sha256"][dataset_arm] = train_hash
             for seed in optimize_risk.SEEDS:
-                model = tmp_path / "training" / f"x{scale}" / arm / f"seed{seed}" / arm / "best.pt"
+                model = roots[arm] / f"x{scale}" / arm / f"seed{seed}" / arm / "best.pt"
                 model.parent.mkdir(parents=True)
                 model.write_bytes(f"x{scale}/{arm}/{seed}".encode())
+                (model.parent.parent / "config.resolved.json").write_text(json.dumps({"seed": seed,
+                    "training": {"epochs": 500, "derivative_geometry": identities[arm]}}))
+                (model.parent / "history.json").write_text(json.dumps([{"epoch": n} for n in range(1, 501)]))
                 (model.parent / "metrics.json").write_text(json.dumps({
+                    **identities[arm],
                     "method": arm, "seed": seed,
                     "data_sha256": {
                         "train": train_hash,
-                        "validation": source_hashes["validation"],
+                        "validation": source_hashes[validation_key],
                         "test": source_hashes["test"],
                     },
                     "checkpoint_sha256": optimize_risk._sha256(model),
@@ -136,15 +183,73 @@ def test_prepare_inputs_binds_one_generated_run(tmp_path: Path) -> None:
     assert not (tmp_path / "subsets/x1/diol_dt").exists()
     assert optimize_risk._fingerprint(inputs, 1, "diol")["subset_plan_sha256"] == inputs.subset_plan_sha256
     assert optimize_risk._fingerprint(inputs, 1, "diol")["objective_normalization_scale"] == 0.02
+    assert inputs.heldout_sha256 == {split: source_hashes[split] for split in heldout_splits}
 
-    dt_metrics_path = tmp_path / "training/x1/diol_dt/seed20260920/diol_dt/metrics.json"
+    for arm, model_root in roots.items():
+        assert all(p.is_relative_to(model_root) for p in inputs.checkpoints[1, arm])
+    assert inputs.model_selection["dt_training_root"] == str(dt_root)
+    for arm, expected_point, expected_version in (
+            ("diol", "transported_chord", "transported_chord_v4"),
+            ("diol_dt", "gaussian_reference", "gaussian_reference_v2"),
+            ("output", None, "output_only")):
+        fingerprint = optimize_risk._fingerprint(inputs, 1, arm)
+        assert fingerprint["linearization_point"] == expected_point
+        assert fingerprint["algorithm_version"] == expected_version
+        assert fingerprint["starts"] == 8 and fingerprint["risk_multiplier"] == 3
+        assert fingerprint["training_root"] == inputs.model_selection["arms"][arm]["training_root"]
+    wrong_chord = physical_root / "x1/diol/seed20260920/diol/metrics.json"
+    metadata = json.loads(wrong_chord.read_text())
+    wrong_chord.write_text(json.dumps({**metadata, **identities["diol_dt"]}))
+    with pytest.raises(ValueError, match="algorithm version"):
+        optimize_risk.prepare_inputs(tmp_path, training_root=physical_root,
+            dt_training_root=dt_root, linearization_point="transported_chord")
+    wrong_chord.write_text(json.dumps(metadata))
+
+    wrong_version = dt_root / "x1/diol_dt/seed20260920/diol_dt/metrics.json"
+    metadata = json.loads(wrong_version.read_text())
+    wrong_version.write_text(json.dumps({**metadata, "algorithm_version": "midpoint_v1"}))
+    with pytest.raises(ValueError, match="algorithm version"):
+        optimize_risk.prepare_inputs(tmp_path)
+    wrong_version.write_text(json.dumps(metadata))
+
+    output_validation = baseline / "subsets/x1/output/validation.npz"
+    output_validation.write_bytes((tmp_path / "validation.npz").read_bytes())
+    with pytest.raises(ValueError, match="x1 output subset differs"):
+        optimize_risk.prepare_inputs(tmp_path)
+    output_validation.write_bytes(source_paths["fno_validation"].read_bytes())
+
+    output_metrics_path = baseline / "training/x1/output/seed20260920/output/metrics.json"
+    output_metrics = json.loads(output_metrics_path.read_text(encoding="utf-8"))
+    stale_metrics = deepcopy(output_metrics)
+    stale_metrics["data_sha256"]["validation"] = source_hashes["validation"]
+    output_metrics_path.write_text(json.dumps(stale_metrics), encoding="utf-8")
+    with pytest.raises(ValueError, match="output.*does not match its training data"):
+        optimize_risk.prepare_inputs(tmp_path)
+    output_metrics_path.write_text(json.dumps(output_metrics), encoding="utf-8")
+
+    del manifest["splits"]["fno_validation"]
+    (tmp_path / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    with pytest.raises(ValueError, match="required held-out splits"):
+        optimize_risk.prepare_inputs(tmp_path)
+    manifest["splits"]["fno_validation"] = {"sha256": source_hashes["fno_validation"]}
+    (tmp_path / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+    if reuse_training:
+        manifest["training_source"]["train_sha256"] = "d" * 64
+        (tmp_path / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+        with pytest.raises(ValueError, match="Training reuse provenance"):
+            optimize_risk.prepare_inputs(tmp_path)
+        manifest["training_source"] = deepcopy(protocol["training_source"])
+        (tmp_path / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+    dt_metrics_path = dt_root / "x1/diol_dt/seed20260920/diol_dt/metrics.json"
     dt_metrics = json.loads(dt_metrics_path.read_text(encoding="utf-8"))
     dt_metrics_path.write_text(json.dumps({**dt_metrics, "method": "diol"}), encoding="utf-8")
     with pytest.raises(ValueError, match="diol_dt.*does not match its training data"):
         optimize_risk.prepare_inputs(tmp_path)
     dt_metrics_path.write_text(json.dumps(dt_metrics), encoding="utf-8")
 
-    stale = tmp_path / "training/x1/diol/seed20260920/diol/metrics.json"
+    stale = physical_root / "x1/diol/seed20260920/diol/metrics.json"
     metrics = json.loads(stale.read_text(encoding="utf-8"))
     metrics["data_sha256"]["train"] = "0" * 64
     stale.write_text(json.dumps(metrics), encoding="utf-8")
@@ -179,7 +284,7 @@ def test_prepare_inputs_binds_one_generated_run(tmp_path: Path) -> None:
     plan["scales"]["8"]["output_points"] = 24576
     (tmp_path / "subsets" / "subset_plan.json").write_text(json.dumps(plan), encoding="utf-8")
 
-    (tmp_path / "subsets/x2/output/train.npz").write_bytes(b"different")
+    (baseline / "subsets/x2/output/train.npz").write_bytes(b"different")
     with pytest.raises(ValueError, match="subset differs"):
         optimize_risk.prepare_inputs(tmp_path)
 
@@ -346,6 +451,21 @@ def test_registered_starts_and_fingerprint(tmp_path: Path) -> None:
             optimize_risk.SearchSettings(risk_multiplier=multiplier)
 
 
+def test_mapped_fingerprints_distinguish_old_training_arms(tmp_path: Path) -> None:
+    source = tmp_path / optimize_risk.DEFAULT_DATA_ROOT.name
+    physical = source / "physical_reference_v3/training_physical_reference_v3"
+    gaussian = source / "gaussian_reference_v2/training_gaussian_reference_v2"
+    for arm, original in (("diol", physical), ("diol_dt", gaussian), ("output", source / "training")):
+        identity = {"arm": arm, "training_root": str(original), "checkpoint_sha256": ["keep"]}
+        local = optimize_risk.local_fingerprint(identity)
+        expected = tmp_path / "fno/training" if arm == "output" else source / "training"
+        assert local == {**identity, "training_root": str(expected)}
+        assert identity["training_root"] == str(original)
+        assert optimize_risk.local_fingerprint(local) == local
+    with pytest.raises(ValueError, match="archived training root"):
+        optimize_risk.local_fingerprint({"arm": "diol", "training_root": str(gaussian)})
+
+
 def test_global_freeze_detects_one_changed_search(tmp_path: Path,
                                                   monkeypatch: pytest.MonkeyPatch) -> None:
     """Every group hash is bound before any later verification can run."""
@@ -376,7 +496,7 @@ def test_global_freeze_detects_one_changed_search(tmp_path: Path,
 def test_cli_dry_run_does_not_load_models_or_write_outputs(tmp_path: Path,
                                                           monkeypatch: pytest.MonkeyPatch,
                                                           capsys: pytest.CaptureFixture[str]) -> None:
-    monkeypatch.setattr(optimize_risk, "prepare_inputs", lambda _: _dummy_inputs(tmp_path))
+    monkeypatch.setattr(optimize_risk, "prepare_inputs", lambda _, **kwargs: _dummy_inputs(tmp_path))
     monkeypatch.setattr(optimize_risk, "search",
                         lambda *_: pytest.fail("dry-run launched the optimizer"))
     output = tmp_path / "data" / "NACA" / "data" / "optimization_risk"
@@ -390,6 +510,23 @@ def test_cli_dry_run_does_not_load_models_or_write_outputs(tmp_path: Path,
     assert not summary["models_loaded"]
     assert summary["su2_calls"] == 0
     assert not output.exists()
+
+
+def test_mixed_search_cli_forwards_dt_root_and_isolates_default_output(tmp_path, monkeypatch, capsys):
+    dt_root = tmp_path / "old_dt"
+    calls = []
+    def prepare(root, **kwargs):
+        calls.append(kwargs)
+        return replace(_dummy_inputs(root), linearization_point="transported_chord")
+    monkeypatch.setattr(optimize_risk, "prepare_inputs", prepare)
+    monkeypatch.setattr(optimize_risk, "search", lambda *_: pytest.fail("dry-run launched search"))
+    optimize_risk.main(["search", "--data-root", str(tmp_path), "--dt-training-root", str(dt_root),
+                        "--linearization-point", "transported_chord", "--dry-run"])
+    assert calls[0]["dt_training_root"] == dt_root
+    assert calls[0]["linearization_point"] == "transported_chord"
+    result = json.loads(capsys.readouterr().out)
+    assert Path(result["output_root"]) == tmp_path / "optimization_risk_8starts_3sigma"
+    assert not Path(result["output_root"]).exists()
 
 
 @pytest.mark.parametrize("obsolete", [

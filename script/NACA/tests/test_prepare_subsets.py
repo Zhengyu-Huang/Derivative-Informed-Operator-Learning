@@ -18,7 +18,7 @@ from script.NACA import data_utility as subsets
 
 
 def test_x8_uses_8192_neighbor_groups_and_24576_independent_fno_points() -> None:
-    config = subsets.load_config(REPOSITORY_ROOT / "data" / "NACA" / "config.input.json")
+    config = subsets.load_config(REPOSITORY_ROOT / "script/NACA/configs/naca_normalized_test.json")
     source_rows = config["data"]["local_pair_triples"]["train"]
     x8_diol_rows = subsets.TRIPLES_PER_SCALE * max(subsets.SCALES)
     x8_output_rows = 3 * x8_diol_rows
@@ -80,14 +80,17 @@ def _sample_archives(tmp_path: Path) -> dict[str, Path]:
     }
     paths = {
         name: tmp_path / name
-        for name in ("triples.npz", "pool.npz", "validation.npz", "test.npz", "config.json")
+        for name in ("triples.npz", "pool.npz", "validation.npz", "fno_validation.npz", "test.npz", "config.json")
     }
     np.savez_compressed(paths["triples.npz"], **source)
     np.savez_compressed(paths["pool.npz"], **pool)
     np.savez_compressed(paths["validation.npz"], **heldout)
-    np.savez_compressed(paths["test.npz"], **heldout)
+    np.savez_compressed(paths["test.npz"], **{k: v+.0001 for k, v in heldout.items()})
+    fno_validation = {**pool, "amplitude": pool["amplitude"]+.0045}
+    np.savez_compressed(paths["fno_validation.npz"], **fno_validation)
     paths["config.json"].write_text(json.dumps({
         "shape": {"dimension": 38},
+        "heldout_protocol": {"version": 2, "fno_validation_points": 12},
         "training_neighbors_without_base": {
             "enabled": True, "count": 3, "time": 0.0025, "fno_seed": 20261102,
         },
@@ -114,6 +117,7 @@ def test_portable_subsets_preserve_prefix_and_rejection_count(
     plan = subsets.prepare(
         source_triples=paths["triples.npz"], fno_pool=paths["pool.npz"],
         validation_npz=paths["validation.npz"], test_npz=paths["test.npz"],
+        fno_validation_npz=paths["fno_validation.npz"],
         config=paths["config.json"], output_root=target,
         scales=(1, 2), triples_per_scale=2,
     )
@@ -141,6 +145,7 @@ def test_portable_subsets_preserve_prefix_and_rejection_count(
         subsets.prepare(
             source_triples=paths["triples.npz"], fno_pool=paths["pool.npz"],
             validation_npz=paths["validation.npz"], test_npz=paths["test.npz"],
+        fno_validation_npz=paths["fno_validation.npz"],
             config=paths["config.json"], output_root=target,
             scales=(1, 2), triples_per_scale=2,
         )
@@ -232,6 +237,7 @@ def test_subsets_cannot_be_written_outside_generated_data_tree(
         subsets.prepare(
             source_triples=paths["triples.npz"], fno_pool=paths["pool.npz"],
             validation_npz=paths["validation.npz"], test_npz=paths["test.npz"],
+        fno_validation_npz=paths["fno_validation.npz"],
             config=paths["config.json"], output_root=tmp_path / "data/NACA" / outside_name,
             scales=(1,), triples_per_scale=2,
         )
@@ -248,37 +254,85 @@ def test_data_root_is_not_an_output_target(
         subsets.prepare(
             source_triples=paths["triples.npz"], fno_pool=paths["pool.npz"],
             validation_npz=paths["validation.npz"], test_npz=paths["test.npz"],
+        fno_validation_npz=paths["fno_validation.npz"],
             config=paths["config.json"], output_root=data_root,
             scales=(1,), triples_per_scale=2,
         )
 
 
-def test_fresh_cohort_subsets_stay_beside_their_own_inputs(
+def test_main_subsets_keep_the_combined_plan_and_split_fno_outputs(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     data_root = tmp_path / "data/NACA/data"
-    cohort = data_root / "m3_t2p5e-3"
+    cohort = data_root / "m3_t2p5e-3_val512_test512_d1e-3"
     cohort.mkdir(parents=True)
-    paths = _sample_archives(cohort)
+    paths = _sample_archives(tmp_path)
+    fno = data_root / "fno"
+    fno.mkdir()
+    for name, destination in (("triples.npz", cohort / "train.npz"),
+                              ("pool.npz", fno / "train.npz"),
+                              ("validation.npz", cohort / "validation.npz"),
+                              ("fno_validation.npz", fno / "validation.npz"),
+                              ("test.npz", cohort / "test.npz"),
+                              ("config.json", cohort / "config.input.json")):
+        destination.write_bytes(paths[name].read_bytes())
     monkeypatch.setattr(subsets, "DATA_ROOT", data_root)
-    monkeypatch.setattr(subsets, "SUBSETS_ROOT", data_root / "subsets")
-    result = subsets.prepare(
-        source_triples=paths["triples.npz"], fno_pool=paths["pool.npz"],
-        validation_npz=paths["validation.npz"], test_npz=paths["test.npz"],
-        config=paths["config.json"], output_root=cohort / "subsets",
-        scales=(1, 2), triples_per_scale=2,
-    )
+    monkeypatch.setattr(subsets, "SUBSETS_ROOT", cohort / "subsets")
+    original_prepare = subsets.prepare
+    monkeypatch.setattr(subsets, "prepare", lambda **kw:
+                        original_prepare(**kw, scales=(1, 2), triples_per_scale=2))
+    subsets.subsets_main([])
+    result = json.loads((cohort / "subsets/subset_plan.json").read_text())
     assert result["scales"]["2"]["output_points"] == 12
     assert (cohort / "subsets/x2/diol/train.npz").is_file()
+    assert not (cohort / "subsets/x2/output").exists()
+    assert not (fno / "subsets/x2/diol").exists()
+    assert subsets._sha256(fno / "subsets/x2/output/train.npz") == result["scales"]["2"]["train_sha256"]["output"]
+    for root, arm in ((cohort, "diol"), (fno, "output")):
+        directory = root / "subsets/x2" / arm
+        assert (directory / "validation.npz").read_bytes() == (root / "validation.npz").read_bytes()
+        assert (directory / "test.npz").read_bytes() == (cohort / "test.npz").read_bytes()
     assert not (data_root / "subsets").exists()
+    with pytest.raises(FileExistsError):
+        subsets.subsets_main(["--data-root", str(cohort)])
+
+
+def test_split_publication_rejects_existing_fno_tree(tmp_path, monkeypatch):
+    cohort = tmp_path / subsets.RUN_ROOT.name
+    cohort.mkdir()
+    paths = _sample_archives(tmp_path)
+    monkeypatch.setattr(subsets, "DATA_ROOT", tmp_path)
+    monkeypatch.setattr(subsets, "SUBSETS_ROOT", cohort / "subsets")
+    args = dict(source_triples=paths["triples.npz"], fno_pool=paths["pool.npz"],
+                validation_npz=paths["validation.npz"], test_npz=paths["test.npz"],
+                fno_validation_npz=paths["fno_validation.npz"], config=paths["config.json"],
+                output_root=cohort / "subsets", scales=(1,), triples_per_scale=2)
+    fno = tmp_path / "fno/subsets"
+    # A failure between the two commits leaves no published partial cohort.
+    rename = subsets.os.rename
+    def fail_manifest(source, target):
+        if target == cohort / "subsets":
+            raise PermissionError("locked")
+        rename(source, target)
+    with monkeypatch.context() as context:
+        context.setattr(subsets.os, "rename", fail_manifest)
+        with pytest.raises(PermissionError, match="locked"):
+            subsets.prepare(**args)
+    assert not (cohort / "subsets").exists() and not fno.exists()
+    fno.mkdir()
+    (fno / "existing").write_bytes(b"keep")
+    with pytest.raises(FileExistsError):
+        subsets.prepare(**args)
+    assert (fno / "existing").read_bytes() == b"keep"
+    assert not (cohort / "subsets").exists()
 
 
 def test_subsets_cli_defaults_to_data_directory(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    assert subsets.SUBSETS_ROOT == REPOSITORY_ROOT / "data/NACA/data/m3_t2p5e-3/subsets"
-    data_root = tmp_path / "data/NACA/data/m3_t2p5e-3"
+    assert subsets.SUBSETS_ROOT == REPOSITORY_ROOT / "data/NACA/data/m3_t2p5e-3_val512_test512_d1e-3/subsets"
+    data_root = tmp_path / "data/NACA/data/m3_t2p5e-3_val512_test512_d1e-3"
     monkeypatch.setattr(subsets, "SUBSETS_ROOT", data_root / "subsets")
     selected: dict[str, Path] = {}
 
@@ -291,9 +345,17 @@ def test_subsets_cli_defaults_to_data_directory(
         "--source-triples", str(tmp_path / "train.npz"),
         "--fno-pool", str(tmp_path / "fno_train.npz"),
         "--validation-npz", str(tmp_path / "validation.npz"),
+        "--fno-validation-npz", str(tmp_path / "fno_validation.npz"),
         "--test-npz", str(tmp_path / "test.npz"),
         "--config", str(tmp_path / "config.input.json"),
     ])
     assert selected["output_root"] == data_root / "subsets"
     assert selected["fno_pool"] == tmp_path / "fno_train.npz"
     assert json.loads(capsys.readouterr().out)["output_root"] == str((data_root / "subsets").resolve())
+    custom = tmp_path / "cohort"
+    subsets.subsets_main(["--data-root", str(custom)])
+    assert selected["fno_pool"] == custom / "fno_train.npz"
+    assert selected["fno_validation_npz"] == custom / "fno_validation.npz"
+    assert selected["output_root"] == custom / "subsets"
+    with pytest.raises(SystemExit):
+        subsets.subsets_main(["--source-triples", str(custom / "train.npz")])

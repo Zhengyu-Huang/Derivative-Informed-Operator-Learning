@@ -1,8 +1,8 @@
 {
   "schema_version": 2,
   "problem": "nonlinear_reaction_diffusion",
-  "experiment_name": "nrd_m3_without_base_t2p5e-3_24576_train_512_validation_64_centered_test",
-  "status": "neighbor_only_training_data_and_midpoint_three_edge_training",
+  "experiment_name": "nrd_m3_val512_per_arm_test512_normalized_distance1e-3",
+  "status": "stationary_OU_neighbors_gaussian_reference_v2",
   "reference": {
     "paper": "https://arxiv.org/pdf/2512.14086v2",
     "version": 2,
@@ -16,7 +16,7 @@
     "source_figure": "Figure 3, PDF page 27, v2",
     "truth_figure": "Figure 5, PDF page 29, v2"
   },
-  "output_dir": "data/NRD/data/m3_t2p5e-3",
+  "output_dir": "data/NRD/data/m3_t2p5e-3_val512_test512_d1e-3",
   "seed": 20261004,
   "pde": {
     "equation": "-div(exp(a)*grad(u)) + u^3 = f",
@@ -170,7 +170,7 @@
     "center_pool_size": 24576,
     "centers_with_neighbors": 24576,
     "validation_triples": 512,
-    "test_centers": 64,
+    "test_centers": 512,
     "shard_size": 128,
     "ou_time": 0.0025,
     "neighbors_per_center": 3,
@@ -188,16 +188,19 @@
     "triple_dataset": {
       "train_triples": 24576,
       "validation_triples": 512,
-      "test_triples": 64,
+      "test_triples": 512,
       "train_time": 0.0025,
-      "validation_time": 0.00125,
-      "test_time": 0.005,
+      "validation_time": 0.0025,
       "shard_size": 128,
       "quality_policy": "require_all_three_converged_residual_and_finite",
       "max_attempts_per_slot": 16,
-      "test_construction": "center_minus_plus_with_half_beta_prior_innovation",
+      "test_construction": "center_minus_plus_normalized_prior_direction",
       "failure_policy": "record_rejected_whole_triple_and_fill_slot_with_deterministic_candidate",
-      "training_construction": "three_OU_neighbors_without_base"
+      "training_construction": "three_OU_neighbors_without_base",
+      "heldout_protocol": "arm_specific_validation_normalized_FE_L2_test_v1",
+      "validation_output_time": 0.0025,
+      "validation_output_triples": 512,
+      "test_distance": 0.001
     }
   },
   "model_plan": {
@@ -226,9 +229,9 @@
     "batch_triples": 16,
     "batch_points": 48,
     "lambda_df": 1.0,
-    "derivative_loss": "midpoint_three_edge_JVP_along_full_neighbor_chord_vs_state_difference",
+    "derivative_loss": "gaussian_reference_v2_JVP_along_full_neighbor_chord_vs_state_difference",
     "common_normalization": "relative_P1_FE_L2_per_sample",
-    "midpoint_three_edge": "main_training_objective_all_three_neighbor_edges",
+    "edges": "all_unordered_neighbor_pairs",
     "true_tangent_labels": "evaluation_only",
     "paper_difference": "Equal-forward-label OU experiment following local Paper/main.tex and NACA budget. The v2 reference trains both methods for 500 epochs, but uses derivative-supervised DIFNO rather than our OU secant targets."
   }

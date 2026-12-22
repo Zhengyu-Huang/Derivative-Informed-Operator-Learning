@@ -22,15 +22,16 @@ if str(REPOSITORY_ROOT) not in sys.path:
 from script.NACA import train_fno, train_utility
 from script.NACA.evaluate_ensembles import load_model
 from src.fno1d import FNO1d, PhysicalFNO1d
-from script.NACA.transport import evaluate_transport, fit_geometry_transport, prepare_dt_edges, transport_jvp
+from script.NACA.transport import evaluate_transport, fit_geometry_transport, prepare_transport_edges, transport_jvp
 
 
 def test_training_defaults_use_generated_subsets_and_runs_under_data() -> None:
     args = train_fno.build_parser().parse_args([
         "--scale", "1", "--arm", "diol", "--seed", "20260920",
     ])
-    assert args.data_root == train_fno.REPOSITORY_ROOT / "data/NACA/data/m3_t2p5e-3/subsets"
-    assert args.output_root == train_fno.REPOSITORY_ROOT / "data/NACA/data/m3_t2p5e-3/training"
+    assert args.data_root == train_fno.REPOSITORY_ROOT / "data/NACA/data/m3_t2p5e-3_val512_test512_d1e-3/subsets"
+    assert args.linearization_point is None
+    assert train_fno.plan_jobs(args)[0].output_dir.is_relative_to(train_fno.RUN_ROOT / "training")
 
 
 def test_training_plan_covers_all_paper_members(tmp_path: Path) -> None:
@@ -142,9 +143,7 @@ def test_training_job_dispatches_to_matching_utility_method(
         assert args.expected_train_points == 3072 * job.scale
 
 
-def test_three_edge_jvp_loss_matches_exact_linear_pressure() -> None:
-    """DIOL compares a midpoint JVP to each matching pressure secant."""
-
+def test_three_edge_jvp_rejects_batches_without_reference_geometry() -> None:
     class LinearPressure(torch.nn.Module):
         def forward(self, geometry: torch.Tensor) -> torch.Tensor:
             return geometry[:, :2, :]
@@ -163,38 +162,25 @@ def test_three_edge_jvp_loss_matches_exact_linear_pressure() -> None:
         **{f"geometry_{name}": value for name, value in geometries.items()},
         **{f"pressure_{name}": value[:, :2, :] for name, value in geometries.items()},
     }
-    total, pressure, derivative, drag = train_utility._batch_losses(
-        LinearPressure(), batch, method="diol", derivative_weight=1.0,
-        edges=train_utility.ALL_EDGES,
-    )
-    assert len(train_utility.ALL_EDGES) == 3
-    assert float(total) == pytest.approx(0.0, abs=1e-6)
-    assert float(pressure) == pytest.approx(0.0, abs=1e-6)
-    assert float(derivative) == pytest.approx(0.0, abs=1e-6)
-    assert float(drag) == 0.0
+    with pytest.raises(KeyError, match="edge_location"):
+        train_utility._batch_losses(LinearPressure(), batch, method="diol", derivative_weight=1.0)
 
 
 def test_no_base_training_uses_three_neighbors_and_ignores_base_metadata(tmp_path: Path) -> None:
-    x = np.linspace(0.05, 0.95, 16)[None, :]
-    fields = {}
-    for index, suffix in enumerate(train_utility.SUFFIXES, 1):
-        geometry = np.stack((0.1 * x + index * 0.01, -0.1 * x, x), axis=1)
-        fields.update({f"geometry_{suffix}": geometry,
-                       f"pressure_{suffix}": geometry[:, :2],
-                       f"lift_{suffix}": np.zeros(1), f"drag_{suffix}": np.zeros(1)})
-    fields.update(training_layout=np.asarray("three_neighbors_without_base"),
-                  endpoint_roles=np.asarray(["neighbor_1", "neighbor_2", "neighbor_3"]),
-                  training_time=np.asarray(0.0025), rho=np.asarray(math.exp(-0.0025)),
-                  beta=np.asarray(math.sqrt(-math.expm1(-0.005))),
-                  geometry_base=np.full((1, 3, 16), np.nan),
-                  pressure_base=np.full((1, 2, 16), np.nan))
     path = tmp_path / "train.npz"
+    transport = _transport_archive(path)
+    with np.load(path) as archive:
+        fields = dict(archive)
+    for suffix in train_utility.SUFFIXES:
+        fields[f"pressure_{suffix}"] = fields[f"geometry_{suffix}"][:, :2]
+    fields.update(geometry_base=np.full_like(fields["geometry_center"], np.nan),
+                  pressure_base=np.full_like(fields["pressure_center"], np.nan))
     np.savez_compressed(path, **fields)
     config = {"training_neighbors_without_base": {"enabled": True, "count": 3, "time": 0.0025}}
     train_utility.validate_training_layout(path, config, "diol")
-    data = train_utility.LocalPairTripleDataset(path)
+    data = train_utility.LocalPairTripleDataset(path, edge_transport=transport)
     assert "geometry_base" not in data.data and "pressure_base" not in data.data
-    assert sum(data.data[f"geometry_{s}"].shape[0] for s in train_utility.SUFFIXES) == 3
+    assert sum(data.data[f"geometry_{s}"].shape[0] for s in train_utility.SUFFIXES) == 3*len(data)
 
     class LinearPressure(torch.nn.Module):
         def forward(self, geometry: torch.Tensor) -> torch.Tensor:
@@ -233,15 +219,15 @@ def test_generated_test_metadata_is_read_from_npz(tmp_path: Path) -> None:
         **{f"drag_{suffix}": np.zeros(1) for suffix in train_utility.SUFFIXES},
         "direction_center": np.zeros((1, 3, 8)),
         "pressure_derivative_center": np.zeros((1, 2, 8)),
-        "rho": np.asarray(math.exp(-0.005)),
-        "beta": np.asarray(math.sqrt(-math.expm1(-0.01))),
-        "half_step": np.asarray(math.sqrt(-math.expm1(-0.01)) / 2),
-        "sampling_kind": np.asarray("uniform_center_symmetric_probit_tangent"),
+        "test_distance": np.asarray(.001), "endpoint_distance": np.asarray([.001]),
+        "amplitude_minus": np.zeros((1, 38)),
+        "amplitude_plus": np.eye(1, 38)*.001,
+        "sampling_kind": np.asarray("normalized_centered_probit_tangent"),
     }
     np.savez_compressed(path, **fields)
     test = train_utility.TripleDataset(path)
-    assert test.sampling_kind == "uniform_center_symmetric_probit_tangent"
-    assert test.ou_time == pytest.approx(0.005)
+    assert test.sampling_kind == "normalized_centered_probit_tangent"
+    assert test.test_distance == pytest.approx(.001)
 
 
 def test_fno_checkpoint_loads_with_same_pressure(tmp_path: Path) -> None:
@@ -273,9 +259,10 @@ def test_fno_checkpoint_loads_with_same_pressure(tmp_path: Path) -> None:
 def _transport_archive(path: Path, *, dimension: int = 3, count: int = 12) -> dict:
     rng = np.random.default_rng(41)
     points = 16
-    x = np.linspace(0, 1, points)
+    x = (np.arange(points)+0.5)/points
     baseline = np.stack((0.1 * np.sin(np.pi * x), -0.1 * np.sin(np.pi * x), x))
     basis = rng.normal(size=(dimension, 3, points))
+    basis *= 0.1*np.sin(np.pi*x)
     basis[:, 2] = 0.
     transport = {"baseline": baseline, "basis": basis, "bound": 0.005}
     arrays = {"uniform_bound_chords": np.asarray(0.005),
@@ -313,19 +300,20 @@ def test_discrete_transport_fit_and_analytic_jvp_match_finite_difference(tmp_pat
     np.testing.assert_allclose(analytic, fd, atol=1e-11, rtol=1e-7)
 
 
-def test_dt_pairs_use_latent_midpoint_half_differences_and_no_base(tmp_path: Path) -> None:
+def test_dt_pairs_use_normalized_latent_midpoint_full_differences_and_no_base(tmp_path: Path) -> None:
     path = tmp_path / "train.npz"
     transport = _transport_archive(path)
-    edges = prepare_dt_edges(path, transport)
+    edges = prepare_transport_edges(path, transport, method="diol_dt")
     with np.load(path) as a:
         left, right = a["latent_center"], a["latent_minus"]
-        midpoint = (left + right) / 2
-        np.testing.assert_allclose(edges["dt_location_center_minus"], evaluate_transport(midpoint, **transport))
-        np.testing.assert_allclose(edges["dt_direction_center_minus"], transport_jvp(
-            midpoint, (left - right) / 2, basis=transport["basis"], bound=transport["bound"]))
-        np.testing.assert_allclose(edges["dt_target_center_minus"], (a["pressure_center"] - a["pressure_minus"]) / 2)
-        assert not np.allclose(edges["dt_location_center_minus"], (a["geometry_center"] + a["geometry_minus"]) / 2)
-    dataset = train_utility.LocalPairTripleDataset(path, dt_transport=transport)
+        q = math.sqrt((1 + math.exp(-.005))/2)
+        midpoint = (left + right) / (2*q)
+        np.testing.assert_allclose(edges["edge_location_center_minus"], evaluate_transport(midpoint, **transport))
+        np.testing.assert_allclose(edges["edge_direction_center_minus"], transport_jvp(
+            midpoint, right - left, basis=transport["basis"], bound=transport["bound"]))
+        np.testing.assert_allclose(edges["edge_target_center_minus"], a["pressure_minus"] - a["pressure_center"])
+        assert not np.allclose(edges["edge_location_center_minus"], (a["geometry_center"] + a["geometry_minus"]) / 2)
+    dataset = train_utility.LocalPairTripleDataset(path, edge_transport=transport, method="diol_dt")
     assert "latent_base" not in dataset.data
     model = FNO1d(modes=4, width=8, layers=2, padding=2, projection_width=12)
     loss, *_ = train_utility._batch_losses(model, dataset.data, method="diol_dt", derivative_weight=1.)
@@ -337,9 +325,10 @@ def test_dt_pairs_use_latent_midpoint_half_differences_and_no_base(tmp_path: Pat
 @pytest.mark.parametrize("edge_mode,drag_weight", (("one", 0.), ("center_two", 0.), ("all_three", 1.)))
 def test_training_rejects_partial_edges_and_extra_drag_loss(tmp_path, edge_mode, drag_weight):
     path = tmp_path / "train.npz"
-    _transport_archive(path)
-    dataset = train_utility.LocalPairTripleDataset(path)
-    config = json.loads((REPOSITORY_ROOT / "data/NACA/config.input.json").read_text())
+    transport = _transport_archive(path)
+    dataset = train_utility.LocalPairTripleDataset(path, edge_transport=transport)
+    config = json.loads((REPOSITORY_ROOT / "script/NACA/configs/naca_normalized_test.json").read_text())
+    config["training"]["linearization_point"] = "transported_chord"
     config["model"].update(modes=4, width=8, layers=2, padding=2, projection_width=12)
     config["training"]["local_secant_edges"] = edge_mode
     config["training"]["functional_loss"]["lambda_drag"] = drag_weight
@@ -357,7 +346,7 @@ def test_transport_rejects_incompatible_latent_and_rank_deficiency(tmp_path: Pat
     arrays["latent_minus"] = arrays["latent_minus"] + .01
     np.savez_compressed(path, **arrays)
     with pytest.raises(ValueError, match="does not reconstruct"):
-        prepare_dt_edges(path, transport)
+        prepare_transport_edges(path, transport, method="diol_dt")
     for suffix in train_utility.SUFFIXES:
         arrays[f"amplitude_{suffix}"][:] = 0.
     np.savez_compressed(path, **arrays)
@@ -365,30 +354,34 @@ def test_transport_rejects_incompatible_latent_and_rank_deficiency(tmp_path: Pat
         fit_geometry_transport(path)
 
 
-def test_dt_training_resume_checkpoint_and_test_smoke(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Exercise the public DT trainer with all 38 design variables and CPU FNO."""
+@pytest.mark.parametrize("method", ["diol", "diol_dt"])
+def test_dt_training_resume_checkpoint_and_test_smoke(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, method) -> None:
+    """Exercise both new reference rules with all 38 variables and CPU FNO."""
     dataset = tmp_path / "dataset"
     dataset.mkdir()
-    _transport_archive(dataset / "train.npz", dimension=38, count=16)
+    transport = _transport_archive(dataset / "train.npz", dimension=38, count=16)
     with np.load(dataset / "train.npz") as archive:
         arrays = {key: archive[key] for key in archive.files}
-    validation = {**arrays, "rho": np.asarray(math.exp(-.00125)),
-                  "beta": np.asarray(math.sqrt(-math.expm1(-.0025)))}
-    np.savez_compressed(dataset / "validation.npz", **validation)
-    beta = math.sqrt(-math.expm1(-.01))
-    test = {**arrays, "rho": np.asarray(math.exp(-.005)), "beta": np.asarray(beta),
-            "half_step": np.asarray(beta / 2),
-            "sampling_kind": np.asarray("uniform_center_symmetric_probit_tangent"),
-            "direction_center": (arrays["geometry_plus"] - arrays["geometry_minus"]) / beta,
-            "pressure_derivative_center": (arrays["pressure_plus"] - arrays["pressure_minus"]) / beta}
+    np.savez_compressed(dataset / "validation.npz", **arrays)
+    from script.NACA.generate_data import centered_samples
+    samples = centered_samples(count=16, dimension=38, bound=.005, test_distance=.001, seed=71)
+    test = {**arrays, **samples, "test_distance": np.asarray(.001),
+            "sampling_kind": np.asarray("normalized_centered_probit_tangent")}
+    for suffix in train_utility.SUFFIXES:
+        geom = transport["baseline"] + np.einsum("id,dcn->icn", samples[f"amplitude_{suffix}"], transport["basis"])
+        test[f"geometry_{suffix}"] = geom
+        test[f"pressure_{suffix}"] = geom[:, :2]**2+.2
+    test["direction_center"] = np.einsum("id,dcn->icn", samples["amplitude_direction"], transport["basis"])
+    test["pressure_derivative_center"] = (test["pressure_plus"]-test["pressure_minus"])/samples["endpoint_distance"][:,None,None]
     np.savez_compressed(dataset / "test.npz", **test)
-    config = json.loads((REPOSITORY_ROOT / "data/NACA/config.input.json").read_text())
+    config = json.loads((REPOSITORY_ROOT / "script/NACA/configs/naca_normalized_test.json").read_text())
+    config["data"]["local_pair_triples"]["validation"] = 16
     config["model"].update(modes=4, width=8, layers=2, padding=2, projection_width=12)
     config["training"].update(batch_size_pairs=4, epochs=2)
     path = dataset / "config.input.json"
     path.write_text(json.dumps(config))
     args = argparse.Namespace(config=path, dataset_dir=dataset, output_dir=tmp_path / "training",
-                              methods=["diol_dt"], epochs=2, seed=20260920, edge_mode="all_three",
+                              methods=[method], epochs=2, seed=20260920, edge_mode="all_three",
                               model_kind="fno", lambda_df=1., lambda_drag=0., restartable_fno=True,
                               device="cpu")
     original_epoch = train_utility._epoch
@@ -404,18 +397,28 @@ def test_dt_training_resume_checkpoint_and_test_smoke(tmp_path: Path, monkeypatc
     monkeypatch.setattr(train_utility, "_epoch", interrupt_second_epoch)
     with pytest.raises(RuntimeError, match="simulated training interruption"):
         train_utility.train_diol_fno(args)
-    last_path = args.output_dir / "diol_dt/last.pt"
+    last_path = args.output_dir / method / "last.pt"
     assert torch.load(last_path, weights_only=False)["completed_epoch"] == 1
     monkeypatch.setattr(train_utility, "_epoch", original_epoch)
     result = train_utility.train_diol_fno(args)
-    assert result["methods"]["diol_dt"]["method"] == "diol_dt"
+    assert result["methods"][method]["method"] == method
+    point, version = (("transported_chord", "transported_chord_v4") if method == "diol"
+                      else ("gaussian_reference", "gaussian_reference_v2"))
+    assert result["methods"][method]["algorithm_version"] == version
     last = torch.load(last_path, weights_only=False)
     assert last["completed_epoch"] == 2 and len(last["history"]) == 2
-    checkpoint = args.output_dir / "diol_dt/best.pt"
+    checkpoint = args.output_dir / method / "best.pt"
     model, payload = load_model(checkpoint, torch.device("cpu"))
-    assert payload["method"] == "diol_dt"
+    assert payload["method"] == method
+    assert payload["linearization_point"] == point
     transport_record = payload["experiment_config"]["training"]["derivative_geometry"]
     assert transport_record["fit_rank"] == 39 and len(transport_record["transport_sha256"]) == 64
+    assert transport_record["algorithm_version"] == version
+    assert transport_record["direction_scale"] == 1.0
     train_utility.train_diol_fno(args)
     resumed = torch.load(last_path, weights_only=False)
     assert resumed["history"] == last["history"]
+    args.linearization_point = "midpoint"
+    with pytest.raises(ValueError, match="config differs|resume plan differs"):
+        train_utility.train_diol_fno(args)
+    assert torch.load(last_path, weights_only=False)["history"] == last["history"]

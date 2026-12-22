@@ -105,15 +105,16 @@ def test_physical_wrapper_denormalizes_and_masks_mean_at_boundary_with_correct_j
     assert model.normalization == dict(input_mean=1., input_scale=2., output_mean=5., output_scale=4.)
 
 
-def test_three_midpoint_edges_have_exact_polynomial_loss_and_parameter_gradient():
-    # An algebraic constant-field toy isolates the three midpoint formulas;
+def test_three_reference_edges_have_exact_polynomial_loss_and_parameter_gradient():
+    # An algebraic constant-field toy isolates the three corrected points;
     # the true response a^3 intentionally differs from the learned theta*a^2.
     amplitudes = torch.tensor([1., 2., 4.], dtype=torch.float64)
     fields = amplitudes.reshape(1, 3, 1, 1).expand(1, 3, 4, 4).clone()
     states = fields**3
     model = ScalarModel(.5, power=2)
-    losses = batch_losses(model, fields, states, FEML2(4), "diol")
+    losses = batch_losses(model, fields, states, FEML2(4), "diol", ou_time=.0025)
     ratios = np.array([(2**2-1)/(2**3-1), (4**2-1)/(4**3-1), (4**2-2**2)/(4**3-2**3)])
+    ratios /= np.sqrt((1 + np.exp(-.005)) / 2)
     expected_output = np.mean(1 - .5/np.array([1., 2., 4.]))
     expected_derivative = np.mean(1 - .5*ratios)
     assert losses["output"].item() == pytest.approx(expected_output)
@@ -127,7 +128,7 @@ def test_linear_toy_exact_diol_fit_has_no_nan_parameter_gradient():
     generator = torch.Generator().manual_seed(12)
     fields = torch.randn(2, 3, 5, 5, generator=generator, dtype=torch.float64)
     model = ScalarModel(1.)
-    losses = batch_losses(model, fields, fields.clone(), FEML2(5), "diol")
+    losses = batch_losses(model, fields, fields.clone(), FEML2(5), "diol", ou_time=.0025)
     assert losses["total"].item() == 0
     losses["total"].backward()
     assert torch.isfinite(model.gain.grad)
@@ -151,7 +152,7 @@ def test_small_fno_three_edge_jvp_loss_backpropagates_to_spectral_imaginary_weig
     model = PhysicalFNO2d(core, dict(input_mean=.2, input_scale=1.1, output_mean=.3, output_scale=.8))
     fields = torch.randn(2, 3, 5, 5, dtype=torch.float64)
     states = torch.sin(fields)
-    losses = batch_losses(model, fields, states, FEML2(5), "diol")
+    losses = batch_losses(model, fields, states, FEML2(5), "diol", ou_time=.0025)
     losses["derivative"].backward()
     gradients = [parameter.grad for name, parameter in model.named_parameters()
                  if "weight_positive" in name or "weight_negative" in name]
@@ -159,7 +160,7 @@ def test_small_fno_three_edge_jvp_loss_backpropagates_to_spectral_imaginary_weig
     assert any(torch.count_nonzero(value[..., 1]) > 0 for value in gradients)
 
 
-def test_evaluation_counts_192_endpoints_and_64_center_jvps_and_restores_training_mode():
+def test_evaluation_counts_centers_and_restores_training_mode():
     generator = torch.Generator().manual_seed(2)
     center = torch.randn(64, 4, 4, dtype=torch.float64, generator=generator)
     direction = torch.randn(64, 4, 4, dtype=torch.float64, generator=generator)
@@ -167,9 +168,9 @@ def test_evaluation_counts_192_endpoints_and_64_center_jvps_and_restores_trainin
     fields = torch.stack((center, center-beta*direction/2, center+beta*direction/2), dim=1)
     model = ScalarModel(2.)
     model.train()
-    metrics = evaluate_model(model, fields, 4*fields, FEML2(4), beta, batch_size=7)
+    metrics = evaluate_model(model, fields, 4*fields, FEML2(4), batch_size=7)
     assert model.training
-    assert metrics["endpoint_count"] == 192 and metrics["jvp_count"] == 64
+    assert metrics["endpoint_count"] == 64 and metrics["jvp_count"] == 64
     for key, value in metrics.items():
         if "relative_l2" in key:
             assert value == pytest.approx(.5, rel=1e-13)

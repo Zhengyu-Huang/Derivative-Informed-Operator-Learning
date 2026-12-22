@@ -1,10 +1,9 @@
-"""Plot NRD prior samples (Figure 3) or saved inverse solutions (Figure 5).
+"""Plot NRD results in the selected dataset's figures directory.
 
-Run ``python -m script.NRD.plot_results --visualization_sample`` from the
-repository root. This performs one forward solve, without generating a dataset.
-Use ``--inversion`` to plot existing MAP results without solving the PDE.
-``--comparison`` reads completed training, ensemble and frozen MAP artifacts;
-missing results are reported explicitly. Smoke figures require their own folder.
+Only --visualization-sample performs a forward solve. Use --seed 123 for
+the manuscript sample. --test-errors reads per-model test means, including
+DIOL-only sweeps with a shared FNO baseline. --comparison and --inversion
+read saved ensemble and MAP results.
 """
 from __future__ import annotations
 
@@ -31,17 +30,18 @@ if __package__ in (None, ""):
     __package__ = "script.NRD"
 
 from .data_utility import (
-    DEFAULT_CONFIG, SUPPORTED_SCALES, GaussianFEMPrior, atomic_write_json, canonical_hash,
-    file_sha256, load_config, load_npz, make_solver, normalize_scale, normalize_scales,
-    observation_matrix, scale_label, sensor_coordinates,
+    DEFAULT_CONFIG, DEFAULT_DATA, SUPPORTED_SCALES, atomic_write_json, canonical_hash,
+    dataset_arms, file_sha256, GaussianFEMPrior, load_config, load_npz, make_solver,
+    normalize_scale, normalize_scales, observation_matrix, resolve_data_dir, saved_path,
+    scale_label, sensor_coordinates,
 )
+from .train_utility import resolve_model_roots, validate_algorithm
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
-DEFAULT_DATA = PROJECT_ROOT / "data/NRD/data/m3_t2p5e-3"
 DEFAULT_OUTPUT = DEFAULT_DATA / "figures"
 DEFAULT_RESULTS = DEFAULT_DATA / "optimize_risk_newton_cg_8starts"
-DEFAULT_SURROGATE = DEFAULT_DATA / "optimization_map_x0.25_x0.5_x1_x2_8starts"
-DEFAULT_MEMBER_PREDICTIONS = DEFAULT_DATA / "member_predictions_at_ensemble_map_x0.25_x0.5_x1_x2"
+DEFAULT_SURROGATE = DEFAULT_DATA / "optimization_map_8starts"
+DEFAULT_MEMBER_PREDICTIONS = DEFAULT_DATA / "member_predictions_at_ensemble_map"
 COMPARISON_SCALES = (.25, .5, 1, 2)
 ACCURACY_COLUMNS = ("scale", "training", "labels", "state_l2_percent", "jvp_l2_percent",
                     "state_prediction_std_percent", "jvp_prediction_std_percent")
@@ -185,15 +185,24 @@ def _read_evaluation(path, *, authenticate_history=True):
         statistics = entry.get("prediction_statistics")
         if statistics is not None:
             if (not isinstance(statistics, dict) or not isinstance(statistics.get("file"), str)
-                    or not Path(statistics["file"]).is_absolute() or not Path(statistics["file"]).is_file()
-                    or file_sha256(statistics["file"]) != statistics.get("sha256")):
+                    or not Path(statistics["file"]).is_absolute() or not saved_path(statistics["file"]).is_file()
+                    or file_sha256(saved_path(statistics["file"])) != statistics.get("sha256")):
                 raise ValueError("Evaluation prediction statistics checksum mismatch")
         for member in entry["members"]:
+            if "protocol_file" in member:
+                protocol_path = saved_path(member["protocol_file"])
+                if file_sha256(protocol_path) != member["protocol_file_sha256"]:
+                    raise ValueError(f"Evaluation training protocol checksum mismatch: {protocol_path}")
+                envelope = _read_json(protocol_path)
+                protocol = envelope["protocol"]
+                if canonical_hash(protocol) != member["protocol_hash"] or protocol.get("arm") != entry["arm"]:
+                    raise ValueError(f"Evaluation training protocol mismatch: {protocol_path}")
+                validate_algorithm(protocol, entry["arm"])
             for key, hash_key in (("checkpoint", "checkpoint_sha256"), ("metrics_file", "metrics_sha256"),
                                   ("history_file", "history_sha256")):
                 if key == "history_file" and not authenticate_history:
                     continue
-                if key in member and file_sha256(member[key]) != member[hash_key]:
+                if key in member and file_sha256(saved_path(member[key])) != member[hash_key]:
                     raise ValueError(f"Evaluation source checksum mismatch: {member[key]}")
     return report
 
@@ -238,7 +247,7 @@ def _ensemble_test_rows(evaluation, scales):
     return rows, accuracy
 
 
-def _training_histories(training_root, evaluation, scales, missing):
+def _training_histories(training_root, baseline_training_root, evaluation, scales, missing):
     rows, sources = [], []
     members = ([member for entry in evaluation["results"] for member in entry["members"]]
                if evaluation is not None else [])
@@ -247,7 +256,8 @@ def _training_histories(training_root, evaluation, scales, missing):
         for scale in scales:
             for arm in ("diol", "output"):
                 for seed in SEEDS:
-                    directory = training_root / f"x{scale_label(scale)}" / arm / f"seed{seed}"
+                    model_root = training_root if arm == "diol" else baseline_training_root
+                    directory = model_root / f"x{scale_label(scale)}" / arm / f"seed{seed}"
                     names = ("metrics.json", "protocol.json", "history.json", "best.pt")
                     if any(not (directory / name).is_file() for name in names):
                         missing.append(f"Missing completed training history: {directory}")
@@ -256,6 +266,7 @@ def _training_histories(training_root, evaluation, scales, missing):
                     if metrics.get("status") != "complete":
                         missing.append(f"Training is not complete: {directory}")
                         continue
+                    validate_algorithm(envelope["protocol"], arm)
                     digest = canonical_hash(envelope["protocol"])
                     if (envelope.get("protocol_hash") != digest or metrics.get("protocol_hash") != digest
                             or file_sha256(directory / "best.pt") != metrics.get("best_checkpoint_sha256")):
@@ -269,7 +280,7 @@ def _training_histories(training_root, evaluation, scales, missing):
         if "history_file" not in member:
             missing.append(f"Missing history for x{member['scale']} {member['arm']} seed {member['seed']}")
             continue
-        path = Path(member["history_file"])
+        path = saved_path(member["history_file"])
         if file_sha256(path) != member["history_sha256"]:
             raise ValueError(f"Training history checksum mismatch: {path}")
         history = _read_json(path)
@@ -284,6 +295,30 @@ def _training_histories(training_root, evaluation, scales, missing):
             rows.append({"scale": member["scale"], "arm": member["arm"], "seed": member["seed"], **item})
         sources.append({"file": str(path), "sha256": member["history_sha256"]})
     return rows, sources
+
+
+def _check_evaluation_map_members(evaluation, members, group):
+    """Bind plotted test and inverse results to the same trained networks.
+
+    Checkpoints may be copied or stored under separate roots; their content and
+    complete training protocols, including the derivative algorithm, must agree.
+    """
+    evaluated = evaluation["members"]
+    by_seed = {member.get("seed"): member for member in evaluated}
+    inverse_by_seed = {member.get("seed"): member for member in members}
+    if (len(by_seed) != len(evaluated) or len(inverse_by_seed) != len(members)
+            or set(by_seed) != set(inverse_by_seed)):
+        raise ValueError(f"MAP and ensemble evaluation member identities differ for {group}")
+    for seed, member in inverse_by_seed.items():
+        tested = by_seed[seed]
+        protocol = member.get("protocol")
+        digest = canonical_hash(protocol) if isinstance(protocol, dict) else None
+        if (not isinstance(member.get("sha256"), str)
+                or tested.get("checkpoint_sha256") != member["sha256"]
+                or digest is None or member.get("protocol_hash", digest) != digest
+                or tested.get("protocol_hash") != digest):
+            raise ValueError(
+                f"MAP and ensemble evaluation checkpoint/training protocol differ for {group} seed {seed}")
 
 
 def _map_comparisons(roots, results_dir, data_dir, evaluation, scales, missing):
@@ -308,7 +343,7 @@ def _map_comparisons(roots, results_dir, data_dir, evaluation, scales, missing):
             raise ValueError("Frozen MAP cohorts use different PDE references, datasets or formal/smoke modes")
         shared_identity, mode = identity, current_mode
         reference_data = protocol["reference"].get("data_dir")
-        if reference_data is not None and Path(reference_data).resolve() != Path(data_dir).resolve():
+        if reference_data is not None and saved_path(reference_data) != Path(data_dir).resolve():
             raise ValueError("Frozen MAP cohort uses a different data directory")
         if evaluation is not None and (evaluation["dataset_fingerprint"] != protocol["dataset_fingerprint"]
                                        or evaluation["mode"] != mode):
@@ -360,6 +395,8 @@ def _map_comparisons(roots, results_dir, data_dir, evaluation, scales, missing):
                 matching = next((item for item in evaluation["results"]
                                  if item["scale"] == scale and item["arm"] == arm), None) if evaluation else None
                 members = entry["members"]
+                if matching is not None and "members" in matching and members:
+                    _check_evaluation_map_members(matching, members, group)
                 budget = (members[0]["protocol"]["training_forward_labels"] if members
                           else matching["training_forward_labels"] if matching else None)
                 if isinstance(budget, bool) or not isinstance(budget, int) or budget < 1:
@@ -376,7 +413,7 @@ def _map_comparisons(roots, results_dir, data_dir, evaluation, scales, missing):
     return rows, baseline, mode, sources, cohorts
 
 
-def ensemble_inversion(results_dir=DEFAULT_RESULTS, output_dir=DEFAULT_OUTPUT, *,
+def ensemble_inversion(results_dir=DEFAULT_RESULTS, output_dir=None, *,
                        surrogate_results_dir=None, member_predictions_dir=None,
                        additional_surrogate_results_dirs=(), scales=COMPARISON_SCALES, scale=2, dpi=250):
     """Plot one ensemble MAP scale and tabulate all requested frozen scales.
@@ -391,18 +428,11 @@ def ensemble_inversion(results_dir=DEFAULT_RESULTS, output_dir=DEFAULT_OUTPUT, *
     scale, scales = normalize_scale(scale), normalize_scales(scales)
     if scale not in scales:
         raise ValueError("The plotted --scale must be included in --scales")
-    reference, output = Path(results_dir).resolve(), Path(output_dir).resolve()
-    primary = (Path(surrogate_results_dir).resolve() if surrogate_results_dir is not None
-               else reference.parent / f"optimization_map_x{scale_label(scale)}_8starts")
-    predictions = (Path(member_predictions_dir).resolve() if member_predictions_dir is not None
-                   else reference.parent / "member_predictions_at_ensemble_map")
-    if reference.parent.name == "m3_t2p5e-3":
-        from .run_experiment import cohort_paths
-        paths = cohort_paths(reference.parent, scales)
-        if member_predictions_dir is None:
-            predictions = paths["member_predictions"]
-        if surrogate_results_dir is None:
-            primary = paths["optimization"]
+    reference = Path(results_dir).resolve()
+    run_root = reference.parent
+    output = Path(output_dir or run_root / "figures").resolve()
+    primary = Path(surrogate_results_dir or run_root / "optimization_map_8starts").resolve()
+    predictions = Path(member_predictions_dir or run_root / "member_predictions_at_ensemble_map").resolve()
     prediction_protocol, prediction_report = read_member_predictions(predictions)
     specification = prediction_protocol["specification"]
     expected = {f"x{scale_label(value)}/{arm}" for value in scales for arm in ("output", "diol")}
@@ -411,17 +441,17 @@ def ensemble_inversion(results_dir=DEFAULT_RESULTS, output_dir=DEFAULT_OUTPUT, *
             or not expected.issubset(prediction_report["groups"])
             or not expected.issubset(specification["groups"])):
         raise ValueError("Ensemble inversion requires complete same-input predictions for every requested scale")
-    source_roots = {Path(path).resolve() for path in specification["source_roots"]}
+    source_roots = {saved_path(path) for path in specification["source_roots"]}
     roots = [primary, *(Path(path).resolve() for path in additional_surrogate_results_dirs)]
     if len(roots) != len(set(roots)):
         raise ValueError("Duplicate surrogate result directories")
     if any(root not in source_roots for root in roots):
         raise ValueError("Requested surrogate directory is absent from the authenticated prediction sources")
-    if any(Path(specification["groups"][f"x{scale_label(scale)}/{arm}"]["source_root"]).resolve() != primary
+    if any(saved_path(specification["groups"][f"x{scale_label(scale)}/{arm}"]["source_root"]) != primary
            for arm in ("output", "diol")):
         raise ValueError("The plotted scale is not bound to the requested surrogate directory")
     for group in sorted(expected):
-        root = Path(specification["groups"][group]["source_root"]).resolve()
+        root = saved_path(specification["groups"][group]["source_root"])
         if root not in source_roots:
             raise ValueError("Prediction group uses an unregistered source directory")
         if root not in roots:
@@ -513,7 +543,7 @@ def ensemble_inversion(results_dir=DEFAULT_RESULTS, output_dir=DEFAULT_OUTPUT, *
             labels = budgets[0]
             if (isinstance(labels, bool) or not isinstance(labels, int) or labels <= 0
                     or any(value != labels for value in budgets)
-                    or Path(binding["source_root"]).resolve() != root or binding["freeze_hash"] != freeze_hash
+                    or saved_path(binding["source_root"]) != root or binding["freeze_hash"] != freeze_hash
                     or binding["source_protocol_hash"] != canonical_hash(protocol)
                     or binding["source_validation_report_sha256"] != file_sha256(root / "true_validation/report.json")
                     or binding["members"] != members
@@ -523,7 +553,7 @@ def ensemble_inversion(results_dir=DEFAULT_RESULTS, output_dir=DEFAULT_OUTPUT, *
             candidate, path = checked_arrays(root, selected["map_file"], selected["files"][selected["map_file"]])
             true_state, _ = checked_arrays(root / "true_validation" / group, checked["file"], checked["sha256"])
             arrays, _ = checked_arrays(predictions, record["arrays_file"], record["arrays_sha256"])
-            if (Path(binding["selected_map_file"]).resolve() != path
+            if (saved_path(binding["selected_map_file"]) != path
                     or binding["selected_map_sha256"] != selected["files"][selected["map_file"]]
                     or int(candidate["selected_start"]) != selected["selected_start"]
                     or not np.array_equal(arrays["seeds"], SEEDS)
@@ -582,8 +612,8 @@ def ensemble_inversion(results_dir=DEFAULT_RESULTS, output_dir=DEFAULT_OUTPUT, *
               max(2., *(float(field.max()) for field in fields.values())))
     colorbar_ticks = [-4., -3., -2., -1., 0., 1., 2.]
     triangulation = tri.Triangulation(solver.coordinates[:, 0], solver.coordinates[:, 1], triangles=solver.triangles)
-    titles = ("Data-generating\ninput field (true)", "Inverse solution\nby PDE (MAP reference)",
-              "Inverse solution by FNO\nensemble MAP", "Inverse solution by DIOL-FNO\nensemble MAP")
+    titles = ("Truth", "MAP reference",
+              "FNO", "DIOL-FNO")
     output.mkdir(parents=True, exist_ok=True)
     files = {"png": str(output / f"NRD_inversion_x{scale_label(scale)}.png"),
              "errors_csv": str(output / f"NRD_inversion_errors_x{scale_label(scale)}.csv"),
@@ -677,8 +707,8 @@ def member_predictions(predictions_dir=None, output_dir=None, *, scales=COMPARIS
     groups = [f"x{scale_label(scale)}/{arm}" for scale in scales for arm in ("output", "diol")]
     if not set(groups).issubset(report.get("groups", {})):
         raise ValueError("Member prediction export lacks requested scale/method groups")
-    output = Path(output_dir or DEFAULT_OUTPUT).resolve()
-    if output == DEFAULT_OUTPUT.resolve():
+    output = Path(output_dir or root.parent / "figures").resolve()
+    if output == root.parent / "figures" or output == DEFAULT_OUTPUT.resolve():
         output /= "member_predictions_at_ensemble_map"
         if set(scales) != set(COMPARISON_SCALES):
             output /= "_vs_".join(f"x{scale_label(scale)}" for scale in scales)
@@ -866,23 +896,35 @@ def _check_test_plot_cohort(output, scales):
             raise ValueError("Refusing to overwrite plots from a different scale cohort")
 
 
-def test_errors(data_dir=DEFAULT_DATA, output_dir=DEFAULT_OUTPUT, *, ensemble_metrics_path=None,
+def _evaluation_path(root, scales):
+    full = root / "ensemble_metrics.json"
+    if full.is_file() or set(scales) == set(COMPARISON_SCALES):
+        return full
+    cohort = "_".join(f"x{scale_label(scale)}" for scale in scales)
+    return root / f"ensemble_metrics_{cohort}.json"
+
+
+def test_errors(data_dir=DEFAULT_DATA, output_dir=None, *, ensemble_metrics_path=None,
                 scales=COMPARISON_SCALES, dpi=250):
     """Write one mean±SD PNG and one CSV of authenticated model-error statistics."""
-    from .evaluate_ensembles import member_test_error_statistics
+    from .evaluate_ensembles import member_test_error_statistics, sensitivity_member_statistics
 
     if isinstance(dpi, bool) or not isinstance(dpi, int) or dpi <= 0:
         raise ValueError("dpi must be a positive integer")
     scales = normalize_scales(scales)
-    root, output = Path(data_dir).resolve(), Path(output_dir).resolve()
-    source = Path(ensemble_metrics_path).resolve() if ensemble_metrics_path else root / "ensemble_metrics.json"
-    if ensemble_metrics_path is None and root.name == "m3_t2p5e-3":
-        from .run_experiment import cohort_paths
-        source = cohort_paths(root, scales)["evaluation"]
-    if not source.is_file():
+    root = Path(data_dir).resolve()
+    output = Path(output_dir or root / "figures").resolve()
+    source = Path(ensemble_metrics_path or _evaluation_path(root, scales)).resolve()
+    config = root / "triples_config.input.json"
+    if ensemble_metrics_path is None and config.is_file() and dataset_arms(_read_json(config)) == ("diol",):
+        statistics = sensitivity_member_statistics(root)
+    elif source.is_file():
+        report = _read_json(source)
+        if "data_dir" in report and saved_path(report["data_dir"]) != root:
+            raise ValueError("The selected evaluation uses a different dataset")
+        statistics = member_test_error_statistics(report)
+    else:
         raise FileNotFoundError(f"Missing ensemble evaluation: {source}")
-    evaluation = _read_json(source)
-    statistics = member_test_error_statistics(evaluation)
     if not set(scales).issubset(statistics["scales"]):
         raise ValueError("Requested plots include scales outside the ensemble evaluation cohort")
     if statistics["mode"] == "smoke" and output.is_relative_to(DEFAULT_OUTPUT.resolve()):
@@ -938,13 +980,13 @@ def test_errors(data_dir=DEFAULT_DATA, output_dir=DEFAULT_OUTPUT, *, ensemble_me
                 ax.grid(alpha=.25)
                 
 
-            dino_data = np.load("data/NRD/poisson_results.npz")
-            axes[0].plot(dino_data["n_train_values"], 100*dino_data["dino_mixed_res_l2"], marker="s", linestyle="--", color="C1", label="DINO Mixed Res")
-            axes[0].plot(dino_data["n_train_values"], 100*dino_data["dino_subspace_l2"], marker="^", linestyle="--", color="C2", label="DINO KLE-POD")
-            axes[0].plot(dino_data["n_train_values"], 100*dino_data["dino_as_l2"], marker="d", linestyle="--", color="C7", label="DINO DIS")
-            axes[1].plot(dino_data["n_train_values"], 100*dino_data["dino_mixed_res_jac"], marker="s", linestyle="--", color="C1", label="DINO Mixed Res")
-            axes[1].plot(dino_data["n_train_values"], 100*dino_data["dino_subspace_jac"], marker="^", linestyle="--", color="C2", label="DINO KLE-POD")
-            axes[1].plot(dino_data["n_train_values"], 100*dino_data["dino_as_jac"], marker="d", linestyle="--", color="C7", label="DINO DIS")
+            dino_data = np.load(PROJECT_ROOT / "data/NRD/poisson_results.npz")
+            axes[0].plot(dino_data["n_train_values"], 100*dino_data["dino_mixed_res_l2"], marker="s", linestyle="--", color="C1", label="DIFNO Mixed Res")
+            axes[0].plot(dino_data["n_train_values"], 100*dino_data["dino_subspace_l2"], marker="^", linestyle="--", color="C2", label="DIFNO KLE-POD")
+            axes[0].plot(dino_data["n_train_values"], 100*dino_data["dino_as_l2"], marker="d", linestyle="--", color="C7", label="DIFNO DIS")
+            axes[1].plot(dino_data["n_train_values"], 100*dino_data["dino_mixed_res_jac"], marker="s", linestyle="--", color="C1", label="DIFNO Mixed Res")
+            axes[1].plot(dino_data["n_train_values"], 100*dino_data["dino_subspace_jac"], marker="^", linestyle="--", color="C2", label="DIFNO KLE-POD")
+            axes[1].plot(dino_data["n_train_values"], 100*dino_data["dino_as_jac"], marker="d", linestyle="--", color="C7", label="DIFNO DIS")
             axes[0].legend()
             # axes[1].legend()
 
@@ -957,11 +999,12 @@ def test_errors(data_dir=DEFAULT_DATA, output_dir=DEFAULT_OUTPUT, *, ensemble_me
             "member_count": statistics["member_count"], "ddof": statistics["ddof"],
             "statistical_unit": statistics["statistical_unit"],
             "error_bars_are_standard_errors_or_confidence_intervals": False,
-            "pde_solves": 0, "model_forward_calls": 0, "training_histories_read": False}
+            "pde_solves": 0, "model_forward_calls": 0,
+            "training_histories_read": statistics.get("training_histories_read", False)}
 
 
-def comparison(data_dir=DEFAULT_DATA, output_dir=DEFAULT_OUTPUT, *, training_root=None,
-               ensemble_metrics_path=None, surrogate_results_dir=None, results_dir=DEFAULT_RESULTS,
+def comparison(data_dir=DEFAULT_DATA, output_dir=None, *, training_root=None, baseline_training_root=None,
+               ensemble_metrics_path=None, surrogate_results_dir=None, results_dir=None,
                scales=COMPARISON_SCALES, dpi=250, additional_surrogate_results_dirs=()):
     """Plot recorded learning curves, test ensemble errors and true-PDE MAP checks.
 
@@ -973,21 +1016,16 @@ def comparison(data_dir=DEFAULT_DATA, output_dir=DEFAULT_OUTPUT, *, training_roo
     if isinstance(dpi, bool) or not isinstance(dpi, int) or dpi <= 0:
         raise ValueError("dpi must be a positive integer")
     scales = normalize_scales(scales)
-    root, output = Path(data_dir).resolve(), Path(output_dir).resolve()
-    cohort = "_".join(f"x{scale_label(scale)}" for scale in scales)
+    root = Path(data_dir).resolve()
+    output = Path(output_dir or root / "figures").resolve()
     full_cohort = set(scales) == set(COMPARISON_SCALES)
-    if not full_cohort and output == DEFAULT_OUTPUT.resolve():
+    if not full_cohort and output == root / "figures":
         output = output / "_vs_".join(f"x{scale_label(scale)}" for scale in scales)
     _check_test_plot_cohort(output, scales)
-    training_root = Path(training_root).resolve() if training_root else root / "training"
-    ensemble_name = "ensemble_metrics.json" if full_cohort else f"ensemble_metrics_{cohort}.json"
-    map_name = "optimization_map_8starts" if full_cohort else f"optimization_map_{cohort}_8starts"
-    if root.name == "m3_t2p5e-3":
-        from .run_experiment import cohort_paths
-        paths = cohort_paths(root, scales)
-        ensemble_name, map_name = paths["evaluation"].name, paths["optimization"].name
-    ensemble_path = Path(ensemble_metrics_path).resolve() if ensemble_metrics_path else root / ensemble_name
-    surrogate_root = Path(surrogate_results_dir).resolve() if surrogate_results_dir else root / map_name
+    results_dir = Path(results_dir or root / "optimize_risk_newton_cg_8starts").resolve()
+    training_root, baseline_training_root = resolve_model_roots(root, training_root, baseline_training_root)
+    ensemble_path = Path(ensemble_metrics_path or _evaluation_path(root, scales)).resolve()
+    surrogate_root = Path(surrogate_results_dir or root / "optimization_map_8starts").resolve()
     missing, files, sources = [], {}, []
     accuracy_csv = None
     missing_disagreement = []
@@ -995,10 +1033,12 @@ def comparison(data_dir=DEFAULT_DATA, output_dir=DEFAULT_OUTPUT, *, training_roo
     if evaluation is None:
         missing.append(f"Missing ensemble evaluation: {ensemble_path}")
     else:
+        if "data_dir" in evaluation and saved_path(evaluation["data_dir"]) != root:
+            raise ValueError("The selected evaluation uses a different dataset")
         if "scales" in evaluation and not set(scales).issubset(evaluation["scales"]):
             raise ValueError("Requested plots include scales outside the ensemble evaluation cohort")
         sources.append({"file": str(ensemble_path), "sha256": file_sha256(ensemble_path)})
-    histories, history_sources = _training_histories(training_root, evaluation, scales, missing)
+    histories, history_sources = _training_histories(training_root, baseline_training_root, evaluation, scales, missing)
     sources.extend(history_sources)
     map_rows, baseline, map_mode, map_sources, map_cohorts = _map_comparisons(
         [surrogate_root, *additional_surrogate_results_dirs], results_dir, root, evaluation, scales, missing)
@@ -1094,12 +1134,15 @@ def main(argv=None):
                        help="Write NRD_test_error_mean_std.png and NRD_test_error_statistics.csv directly in --output-dir")
     modes.add_argument("--member-predictions", action="store_true",
                        help="Plot saved five-member physical predictions at each frozen ensemble MAP input")
-    parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
-    parser.add_argument("--output-dir", type=Path, default=DEFAULT_OUTPUT)
-    parser.add_argument("--results-dir", type=Path, default=DEFAULT_RESULTS,
+    parser.add_argument("--config", type=Path, help="Override DATA_DIR/triples_config.input.json for the sample plot")
+    parser.add_argument("--output-dir", type=Path, help="Figure directory (default: DATA_DIR/figures)")
+    parser.add_argument("--results-dir", type=Path,
                         help="Existing MAP results for --inversion; its frozen config defines the mesh")
-    parser.add_argument("--data-dir", type=Path, default=DEFAULT_DATA)
+    parser.add_argument("--data-dir", type=Path)
+    parser.add_argument("--M", type=int, help="Select the NRD dataset by OU group size")
+    parser.add_argument("--t", type=float, help="Select the NRD dataset by OU time")
     parser.add_argument("--training-root", type=Path)
+    parser.add_argument("--baseline-training-root", type=Path)
     parser.add_argument("--ensemble-metrics", type=Path)
     parser.add_argument("--surrogate-results-dir", type=Path,
                         help="Frozen surrogate MAP root; optional for inversion and inferred for comparison")
@@ -1121,6 +1164,14 @@ def main(argv=None):
         return None
     if args.dpi <= 0 or args.sample_id < 0 or (args.seed is not None and args.seed < 0):
         parser.error("dpi must be positive; seed and sample-id must be nonnegative")
+    selected_case = any(value is not None for value in (args.data_dir, args.M, args.t))
+    args.data_dir = resolve_data_dir(args.data_dir, args.M, args.t)
+    args.output_dir = args.output_dir or args.data_dir / "figures"
+    args.results_dir = args.results_dir or args.data_dir / "optimize_risk_newton_cg_8starts"
+    if args.member_predictions or (args.inversion and selected_case):
+        args.member_predictions_dir = args.member_predictions_dir or args.data_dir / "member_predictions_at_ensemble_map"
+    if args.inversion and selected_case:
+        args.surrogate_results_dir = args.surrogate_results_dir or args.data_dir / "optimization_map_8starts"
     if args.test_errors:
         result = test_errors(args.data_dir, args.output_dir, ensemble_metrics_path=args.ensemble_metrics,
                              scales=args.scales, dpi=args.dpi)
@@ -1130,6 +1181,7 @@ def main(argv=None):
         summary_keys = ("status", "groups", "files")
     elif args.comparison:
         result = comparison(args.data_dir, args.output_dir, training_root=args.training_root,
+                            baseline_training_root=args.baseline_training_root,
                             ensemble_metrics_path=args.ensemble_metrics,
                             surrogate_results_dir=args.surrogate_results_dir, results_dir=args.results_dir,
                             scales=args.scales, dpi=args.dpi,
@@ -1142,7 +1194,10 @@ def main(argv=None):
             additional_surrogate_results_dirs=args.additional_surrogate_results_dir)
         summary_keys = ("status", "mode", "scale", "scales", "files", "errors", "objectives")
     else:
-        result = visualization_sample(load_config(args.config), args.output_dir,
+        config = args.data_dir / "triples_config.input.json"
+        if not selected_case and not config.is_file():
+            config = DEFAULT_CONFIG
+        result = visualization_sample(load_config(args.config or config), args.output_dir,
                                       seed=args.seed, sample_id=args.sample_id, dpi=args.dpi)
         summary_keys = ("seed", "stream", "sample_id", "observation_count", "solver_quality", "files")
     print(json.dumps({key: result[key] for key in summary_keys}, indent=2))

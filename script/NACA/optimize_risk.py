@@ -40,10 +40,16 @@ REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
 if str(REPOSITORY_ROOT) not in sys.path:
     sys.path.insert(0, str(REPOSITORY_ROOT))
 
-from script.NACA.data_utility import _read_numeric_csv, _set_option, canonicalize_surface
+from script.NACA.data_utility import (
+    RUN_ROOT, _read_numeric_csv, _set_option, canonicalize_surface, raw_path, saved_path, subset_path,
+)
 from script.NACA.train_utility import _surface_quadrature_weights
+from script.NACA.transport import CHORD_POINT, LEGACY_POINT
+from script.NACA.evaluate_ensembles import (ALGORITHM_VERSIONS, LINEARIZATION_POINTS,
+                                           arm_linearization_point, model_root, model_selection_metadata,
+                                           resolve_model_roots, validate_algorithm, validate_training_completion)
 
-DEFAULT_DATA_ROOT = REPOSITORY_ROOT / "data" / "NACA" / "data" / "m3_t2p5e-3"
+DEFAULT_DATA_ROOT = RUN_ROOT
 DEFAULT_OUTPUT_ROOT = DEFAULT_DATA_ROOT / "optimization_risk_8starts_3sigma"
 DEFAULT_REFERENCE_ROOT = DEFAULT_DATA_ROOT / "reference_su2_8starts"
 SCALES = (1, 2, 4, 8)
@@ -461,11 +467,51 @@ class Inputs:
     train_sha256: dict[tuple[int, str], str]
     checkpoints: dict[tuple[int, str], tuple[Path, ...]]
     checkpoint_sha256: dict[tuple[int, str], tuple[str, ...]]
+    linearization_point: str = CHORD_POINT
+    model_selection: dict[str, Any] | None = None
 
 
-def prepare_inputs(data_root: Path) -> Inputs:
+def _heldout_split_names(config: dict[str, Any]) -> tuple[str, ...]:
+    """Require the independent validation splits and normalized centered test."""
+    if config.get("heldout_protocol", {}).get("version") != 2:
+        raise ValueError("NACA optimization requires held-out protocol version 2")
+    return ("validation", "fno_validation", "test")
+
+
+def _training_protocol_hash(protocol: dict[str, Any], manifest: dict[str, Any],
+                            source_hashes: dict[str, str], current_hash: str) -> str:
+    """Authenticate copied labels against the recorded original protocol."""
+    source = protocol.get("training_source")
+    if source is None:
+        if manifest.get("training_source") is not None or protocol.get("fresh_training_solves") is False:
+            raise ValueError("Training reuse provenance is missing or inconsistent")
+        return current_hash
+    required_hashes = ("manifest_sha256", "protocol_sha256", "config_sha256",
+                       "train_sha256", "fno_train_sha256")
+    if (not isinstance(source, dict)
+            or manifest.get("training_source") != source
+            or protocol.get("fresh_training_solves") is not False
+            or not isinstance(source.get("root"), str) or not source["root"]
+            or any(not isinstance(source.get(key), str)
+                   or re.fullmatch(r"[0-9a-f]{64}", source[key]) is None
+                   for key in required_hashes)
+            or source["train_sha256"] != source_hashes.get("full_triples")
+            or source["fno_train_sha256"] != source_hashes.get("fno_pool")):
+        raise ValueError("Training reuse provenance does not bind the copied training labels")
+    return source["protocol_sha256"]
+
+
+def prepare_inputs(data_root: Path, *, training_root: Path | None = None,
+                   baseline_training_root: Path | None = None,
+                   dt_training_root: Path | None = None,
+                   linearization_point: str = CHORD_POINT) -> Inputs:
     """Bind one generated source, its subsets, and all 60 trained weights."""
     data_root = data_root.resolve()
+    if linearization_point not in LINEARIZATION_POINTS:
+        raise ValueError(f"Unknown linearization point: {linearization_point}")
+    training_root, baseline_training_root, dt_training_root = resolve_model_roots(
+        data_root, training_root=training_root, baseline_training_root=baseline_training_root,
+        dt_training_root=dt_training_root, linearization_point=linearization_point)
     config_path = data_root / "config.input.json"
     manifest_path = data_root / "manifest.json"
     protocol_path = data_root / "protocol.json"
@@ -490,6 +536,10 @@ def prepare_inputs(data_root: Path) -> Inputs:
         raise ValueError("Generated configuration differs from NACA risk settings")
     source_hashes = plan["source_sha256"]
     splits = manifest["splits"]
+    heldout_splits = _heldout_split_names(config)
+    if any(split not in source_hashes or split not in splits for split in heldout_splits):
+        raise ValueError("Source manifest and subset plan lack the required held-out splits")
+    training_protocol_hash = _training_protocol_hash(protocol, manifest, source_hashes, protocol_hash)
     train_split = splits["train"]
     fno_split = splits.get("fno_train", {})
     neighbors = config.get("training_neighbors_without_base", {})
@@ -515,7 +565,7 @@ def prepare_inputs(data_root: Path) -> Inputs:
             or not SOURCE_FNO_POINTS <= int(fno_split.get("attempted_candidates", 0)) <= SOURCE_FNO_CANDIDATE_CAP
             or fno_split.get("sampling_kind") != "independent_scrambled_sobol"
             or source_hashes.get("fno_pool") != fno_split.get("sha256")
-            or fno_split.get("protocol_sha256") != protocol_hash):
+            or fno_split.get("protocol_sha256") != training_protocol_hash):
         raise ValueError("Source protocol must bind M=3 neighbors without base and the independent FNO pool")
     if (int(config["data"]["local_pair_triples"]["train"]) != SOURCE_TRAIN_TRIPLES
             or int(config["large_generation"]["candidate_pool_size"]) != SOURCE_CANDIDATE_CAP
@@ -533,13 +583,12 @@ def prepare_inputs(data_root: Path) -> Inputs:
             or source_hashes["config"] != config_hash
             or source_hashes["full_triples"] != splits["train"]["sha256"]
             or any(source_hashes[split] != splits[split]["sha256"]
-                   for split in ("validation", "test"))):
+                   for split in heldout_splits)):
         raise ValueError("Source manifest, subset plan, and 8192-triple/16384-candidate run disagree")
     for label, path in (
         ("full_triples", data_root / "train.npz"),
-        ("fno_pool", data_root / "fno_train.npz"),
-        ("validation", data_root / "validation.npz"),
-        ("test", data_root / "test.npz"),
+        ("fno_pool", raw_path(data_root, "fno_train.npz")),
+        *((split, raw_path(data_root, f"{split}.npz")) for split in heldout_splits),
     ):
         if not path.is_file():
             raise FileNotFoundError(f"Generated source input is missing: {path}")
@@ -566,7 +615,8 @@ def prepare_inputs(data_root: Path) -> Inputs:
             raise ValueError(f"x{scale} equal-label subset counts differ from the protocol")
         for arm in ARMS:
             dataset_arm = "diol" if arm == "diol_dt" else arm
-            dataset_dir = data_root / "subsets" / f"x{scale}" / dataset_arm
+            validation_key = "fno_validation" if dataset_arm == "output" else "validation"
+            dataset_dir = subset_path(data_root / "subsets", f"x{scale}/{dataset_arm}")
             train_path = dataset_dir / "train.npz"
             dataset_config = dataset_dir / "config.input.json"
             validation_path = dataset_dir / "validation.npz"
@@ -577,19 +627,19 @@ def prepare_inputs(data_root: Path) -> Inputs:
             train_hash = _sha256(train_path)
             if (train_hash != plan["scales"][str(scale)]["train_sha256"][dataset_arm]
                     or _sha256(dataset_config) != config_hash
-                    or _sha256(validation_path) != source_hashes["validation"]
+                    or _sha256(validation_path) != source_hashes[validation_key]
                     or _sha256(test_path) != source_hashes["test"]):
                 raise ValueError(f"x{scale} {arm} subset differs from source plan")
             train_hashes[scale, arm] = train_hash
             expected_data_hashes = {
                 "train": train_hash,
-                "validation": source_hashes["validation"],
+                "validation": source_hashes[validation_key],
                 "test": source_hashes["test"],
             }
             paths: list[Path] = []
             digests: list[str] = []
             for seed in SEEDS:
-                method_dir = data_root / "training" / f"x{scale}" / arm / f"seed{seed}" / arm
+                method_dir = model_root(arm, training_root, baseline_training_root, dt_training_root) / f"x{scale}" / arm / f"seed{seed}" / arm
                 path = method_dir / "best.pt"
                 metrics_path = method_dir / "metrics.json"
                 if not path.is_file():
@@ -602,6 +652,8 @@ def prepare_inputs(data_root: Path) -> Inputs:
                         or metrics.get("data_sha256") != expected_data_hashes
                         or metrics.get("checkpoint_sha256") != digest):
                     raise ValueError(f"x{scale} {arm} seed{seed} best.pt does not match its training data")
+                validate_algorithm(metrics, arm, linearization_point)
+                validate_training_completion(method_dir, arm, linearization_point)
                 paths.append(path)
                 digests.append(digest)
             checkpoints[scale, arm] = tuple(paths)
@@ -613,14 +665,20 @@ def prepare_inputs(data_root: Path) -> Inputs:
     return Inputs(data_root, manifest_hash, plan_hash, protocol_hash,
                   generation_source_hashes, geometry_fit, geometry_hash,
                   config, config_hash,
-                  {split: source_hashes[split] for split in ("validation", "test")},
-                  train_hashes, checkpoints, hashes)
+                  {split: source_hashes[split] for split in heldout_splits},
+                  train_hashes, checkpoints, hashes, linearization_point,
+                  model_selection_metadata(training_root, baseline_training_root, dt_training_root, linearization_point))
 
 
 def _fingerprint(inputs: Inputs, scale: int, arm: str,
                  settings: SearchSettings = DEFAULT_SETTINGS) -> dict[str, Any]:
+    point = arm_linearization_point(arm, inputs.linearization_point)
     return {
         "schema_version": 1, "scale": scale, "arm": arm,
+        "linearization_point": point,
+        "algorithm_version": ALGORITHM_VERSIONS[point] if arm != "output" else "output_only",
+        **({"training_root": inputs.model_selection["arms"][arm]["training_root"]}
+           if inputs.model_selection is not None else {}),
         "run_manifest_sha256": inputs.manifest_sha256,
         "subset_plan_sha256": inputs.subset_plan_sha256,
         "generation_protocol_sha256": inputs.generation_protocol_sha256,
@@ -715,9 +773,41 @@ def _validate_records(records: list[dict[str, Any]], *, complete: bool,
             raise ValueError(f"Saved start {index} has changed feasibility")
 
 
+def local_fingerprint(document: dict[str, Any]) -> dict[str, Any]:
+    """Resolve the location of one archived arm without changing its signed record."""
+    if "training_root" not in document:
+        return document
+    arm = document.get("arm")
+    root = Path(document["training_root"])
+    local = saved_path(root, legacy=arm == "output")
+    if local != root and arm in ARMS:
+        # The two historical DIOL roots map to the same directory. Never
+        # accept a swapped pair of roots as evidence for the same algorithm.
+        point = arm_linearization_point(arm, LEGACY_POINT)
+        if arm == "output":
+            if root.name != "training":
+                raise ValueError("Unexpected archived FNO training root")
+        elif root.name != "training_" + ALGORITHM_VERSIONS[point]:
+            raise ValueError(f"Unexpected archived training root for {arm}")
+    return {**document, "training_root": str(local)}
+
+
+def local_model_selection(selection: dict[str, Any]) -> dict[str, Any]:
+    """Map the old per-method roots and require their nested identities to agree."""
+    result = {**selection, "arms": dict(selection["arms"])}
+    arms = selection["arms"]
+    for arm, key in (("diol", "training_root"), ("diol_dt", "dt_training_root"),
+                     ("output", "baseline_training_root")):
+        if selection[key] != arms[arm]["training_root"]:
+            raise ValueError(f"Model selection inputs differ for {arm}")
+        result[key] = local_fingerprint({"arm": arm, "training_root": selection[key]})["training_root"]
+        result["arms"][arm] = {**arms[arm], "training_root": result[key]}
+    return result
+
+
 def _validate_search(document: dict[str, Any], expected: dict[str, Any],
                      settings: SearchSettings = DEFAULT_SETTINGS) -> None:
-    if (document.get("fingerprint") != expected
+    if (local_fingerprint(document.get("fingerprint", {})) != expected
             or document.get("su2_calls_during_search") != 0
             or document.get("nearest_training_data_queries_during_search") != 0
             or document.get("strategy") != "mean_std"
@@ -833,7 +923,7 @@ def _search_group(output_root: Path, inputs: Inputs, scale: int, arm: str,
         "completed_start_wall_seconds": 0.0,
         "records": [],
     })
-    if progress["fingerprint"] != expected:
+    if local_fingerprint(progress["fingerprint"]) != expected:
         raise ValueError(f"Saved progress has different inputs: {progress_path}")
     _validate_records(progress["records"], complete=False,
                       sobol_starts=settings.sobol_starts)
@@ -916,6 +1006,7 @@ def _expected_freeze(output_root: Path, inputs: Inputs,
         "searches": searches,
         "sobol_starts": settings.sobol_starts,
         "risk_multiplier": settings.risk_multiplier,
+        **({"model_selection": inputs.model_selection} if inputs.model_selection is not None else {}),
     }
 
 
@@ -925,7 +1016,10 @@ def _load_frozen(output_root: Path, inputs: Inputs,
     if not path.is_file():
         raise FileNotFoundError("Run search to freeze all twelve groups before all-candidate verification")
     frozen = _read_json(path)
-    if frozen != _expected_freeze(output_root, inputs, settings):
+    local = dict(frozen)
+    if "model_selection" in frozen:
+        local["model_selection"] = local_model_selection(frozen["model_selection"])
+    if local != _expected_freeze(output_root, inputs, settings):
         raise ValueError("Frozen selections or one of the twelve search hashes changed")
     return frozen
 
@@ -933,6 +1027,8 @@ def _load_frozen(output_root: Path, inputs: Inputs,
 def search(output_root: Path, inputs: Inputs, device_name: str,
            settings: SearchSettings = DEFAULT_SETTINGS) -> dict[str, Any]:
     """Complete every surrogate search, then make the global freeze barrier."""
+    if (output_root / "frozen_searches.json").exists():
+        return _load_frozen(output_root, inputs, settings)
     with _output_lock(output_root):
         if (output_root / "frozen_searches.json").exists():
             return _load_frozen(output_root, inputs, settings)
@@ -1000,6 +1096,7 @@ def _reference_inputs(data_root: Path, su2_python: Path) -> tuple[dict[str, Any]
     config = _read_json(paths["config.input.json"])
     protocol = _read_json(paths["protocol.json"])
     manifest = _read_json(paths["manifest.json"])
+    heldout_splits = _heldout_split_names(config)
     limits = config["optimization"]["constraints"]
     if (config["shape"]["dimension"] != DIMENSION
             or config["shape"]["primary_training_and_optimization_bounds_chords"]
@@ -1032,7 +1129,7 @@ def _reference_inputs(data_root: Path, su2_python: Path) -> tuple[dict[str, Any]
         "protocol_sha256": _sha256(paths["protocol.json"]),
         "manifest_sha256": _sha256(paths["manifest.json"]),
         "heldout_sha256": {split: manifest["splits"][split]["sha256"]
-                            for split in ("validation", "test")},
+                            for split in heldout_splits},
         "assets_sha256": hashes,
         "su2_bin": str(runner.su2_bin),
         "su2_python": str(su2_python),
@@ -1434,7 +1531,14 @@ def build_parser() -> argparse.ArgumentParser:
     commands = parser.add_subparsers(dest="command")
     command = commands.add_parser("search")
     command.add_argument("--data-root", type=Path, default=DEFAULT_DATA_ROOT)
-    command.add_argument("--output-root", type=Path, default=DEFAULT_OUTPUT_ROOT)
+    command.add_argument("--training-root", type=Path,
+                         help="Physical secant models (default: data-root/training)")
+    command.add_argument("--baseline-training-root", type=Path,
+                         help="Output-only FNO models (default for the published experiment: sibling fno/training)")
+    command.add_argument("--dt-training-root", type=Path,
+                         help="Gaussian-reference DT models (default: data-root/training)")
+    command.add_argument("--linearization-point", choices=LINEARIZATION_POINTS, default=CHORD_POINT)
+    command.add_argument("--output-root", type=Path)
     command.add_argument("--risk-multiplier", type=float, default=RISK_MULTIPLIER,
                          choices=(RISK_MULTIPLIER,), help="Sample standard-deviation multiplier (3)")
     command.add_argument("--dry-run", action="store_true",
@@ -1465,8 +1569,11 @@ def main(argv: list[str] | None = None) -> int:
     if args.reference_dry_run:
         parser.error("--reference-dry-run requires --reference")
     settings = SearchSettings(risk_multiplier=args.risk_multiplier)
-    inputs = prepare_inputs(args.data_root)
-    output_root = args.output_root.resolve()
+    inputs = prepare_inputs(args.data_root, training_root=args.training_root,
+                            baseline_training_root=args.baseline_training_root,
+                            **({"dt_training_root": args.dt_training_root} if args.dt_training_root is not None else {}),
+                            linearization_point=args.linearization_point)
+    output_root = (args.output_root or args.data_root / "optimization_risk_8starts_3sigma").resolve()
     if args.dry_run:
         summary: dict[str, Any] = {
             "command": args.command, "groups": len(SCALES) * len(ARMS),
@@ -1479,6 +1586,7 @@ def main(argv: list[str] | None = None) -> int:
             "output_root": str(output_root),
             "global_freeze_exists": (output_root / "frozen_searches.json").is_file(),
             "models_loaded": False, "su2_calls": 0,
+            **({"model_selection": inputs.model_selection} if inputs.model_selection is not None else {}),
         }
         print(json.dumps(summary, indent=2))
         return 0

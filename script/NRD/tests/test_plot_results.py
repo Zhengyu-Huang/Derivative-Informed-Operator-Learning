@@ -7,6 +7,7 @@ import numpy as np
 import pytest
 
 from script.NRD import plot_results as plotting
+from script.NRD.tests.test_evaluate_ensembles import REFERENCE_LOSS
 from script.NRD.data_utility import atomic_write_json, atomic_write_npz, canonical_hash, file_sha256, load_config, scale_label
 from script.NRD.fem_solver import NRDFEMSolver
 
@@ -52,7 +53,7 @@ def make_saved_results(tmp_path, monkeypatch, *, scale=1, formal=False, referenc
             members[group].append({"seed": seed, "file": str(checkpoint), "sha256": file_sha256(checkpoint),
                 "metrics_file": str(directory / "metrics.json"), "metrics_sha256": file_sha256(directory / "metrics.json"),
                 "protocol": {"scale": scale, "arm": arm, "seed": seed, "epochs": 500 if formal else 2,
-                             "training_config": {"base_diol_triples": 1024},
+                             "training_config": {"base_diol_triples": 1024, "loss": REFERENCE_LOSS.copy()},
                              "training_samples": int(scale * (1024 if arm == "diol" else 3072)),
                              "training_forward_labels": int(3072 * scale)}})
     protocol = {"expected_groups": list(members), "members": members, "reference": identity,
@@ -235,7 +236,7 @@ def test_ensemble_inversion_plots_x2_and_exports_all_eight_errors_and_seventeen_
     assert result["scale"] == 2 and result["scales"] == [.25, .5, 1, 2]
     assert {path.name for path in output.iterdir()} == {"NRD_inversion_x2.png", "NRD_inversion_errors_x2.csv",
                                                        "NRD_inversion_objectives_x2.csv"}
-    assert len(captured) == 4 and all("ensemble map" in panel["title"].lower() for panel in captured[2:])
+    assert [panel["title"] for panel in captured] == ["Truth", "MAP reference", "FNO", "DIOL-FNO"]
     for arm, panel in zip(("output", "diol"), captured[2:]):
         np.testing.assert_array_equal(panel["field"], expected[f"x2/{arm}"]["field"])
     assert all(panel["color_limits"] == pytest.approx((-4., 2.4)) for panel in captured)
@@ -378,17 +379,20 @@ def test_comparison_writes_all_three_figure_sets_and_csv_with_authentication(sav
         atomic_write_json(validation / "report.json", verified)
     data = tmp_path / "data"
     results = []
+    inverse_members = json.loads((surrogate / "protocol.json").read_text())["protocol"]["members"]
     for arm in ("diol", "output"):
         members = []
-        for seed in range(5):
-            directory = data / "training" / "x1" / arm / f"seed{seed}"
+        for index, source in enumerate(inverse_members[f"x1/{arm}"]):
+            seed = source["seed"]
+            directory = data / "training" / "x1" / arm / f"seed{index}"
             directory.mkdir(parents=True)
-            (directory / "best.pt").write_bytes(f"plot-only fixture {arm}/{seed}".encode())
+            (directory / "best.pt").write_bytes(Path(source["file"]).read_bytes())
             atomic_write_json(directory / "metrics.json", {"fixture": True})
             atomic_write_json(directory / "history.json", [
                 {"epoch": 1, "train_total": .8, "validation_total": .9},
                 {"epoch": 2, "train_total": .4, "validation_total": .5}])
             members.append({"scale": 1, "arm": arm, "seed": seed,
+                            "protocol_hash": canonical_hash(source["protocol"]),
                             **{key: str(directory / name) for name, key in
                                (("best.pt", "checkpoint"), ("metrics.json", "metrics_file"), ("history.json", "history_file"))},
                             **{key: file_sha256(directory / name) for name, key in
@@ -438,6 +442,7 @@ def comparison_evaluation(path, roots, fingerprint):
                 atomic_write_json(history, [{"epoch": 1, "train_total": .8, "validation_total": .9},
                                            {"epoch": 500, "train_total": .4, "validation_total": .5}])
                 members.append({"scale": p["scale"], "arm": p["arm"], "seed": p["seed"],
+                                "protocol_hash": canonical_hash(p),
                                 "checkpoint": record["file"], "checkpoint_sha256": record["sha256"],
                                 "metrics_file": record["metrics_file"], "metrics_sha256": record["metrics_sha256"],
                                 "history_file": str(history), "history_sha256": file_sha256(history)})
@@ -446,6 +451,75 @@ def comparison_evaluation(path, roots, fingerprint):
                             "metrics": {"state_sample_relative_l2_mean": .2, "jvp_sample_relative_l2_mean": .3}})
     atomic_write_json(path, {"kind": "NRD_five_member_physical_mean_evaluation", "status": "complete", "mode": "formal",
                             "scales": scales, "dataset_fingerprint": fingerprint, "test": {"endpoint_count": 192}, "results": results})
+
+
+@pytest.mark.parametrize("mismatch", ["checkpoint", "training_protocol"])
+def test_comparison_rejects_new_evaluation_with_old_map_members(tmp_path, monkeypatch, mismatch):
+    reference, surrogate, fingerprint = make_saved_results(tmp_path, monkeypatch, formal=True)
+    evaluation_file = tmp_path / "evaluation.json"
+    comparison_evaluation(evaluation_file, [surrogate], fingerprint)
+    evaluation = json.loads(evaluation_file.read_text())
+    entry = next(entry for entry in evaluation["results"] if entry["arm"] == "diol")
+    member = entry["members"][0]
+    if mismatch == "checkpoint":
+        checkpoint = tmp_path / "new_training" / "best.pt"
+        checkpoint.parent.mkdir()
+        checkpoint.write_bytes(b"a separately trained network")
+        member.update(checkpoint=str(checkpoint), checkpoint_sha256=file_sha256(checkpoint))
+    else:
+        protocol = json.loads((surrogate / "protocol.json").read_text())["protocol"]["members"]["x1/diol"][0]["protocol"]
+        protocol["training_config"]["loss"] = {
+            "linearization_point": "gaussian_reference", "algorithm_version": "gaussian_reference_v2"}
+        member["protocol_hash"] = canonical_hash(protocol)
+    atomic_write_json(evaluation_file, evaluation)
+    output = tmp_path / "rejected_figures"
+    with pytest.raises(ValueError, match="checkpoint/training protocol differ"):
+        plotting.comparison(tmp_path, output, ensemble_metrics_path=evaluation_file,
+                            surrogate_results_dir=surrogate, results_dir=reference, scales=(1,), dpi=40)
+    assert not output.exists()
+
+
+def test_comparison_accepts_matching_new_diol_and_old_fno_training_roots(tmp_path, monkeypatch):
+    reference, surrogate, fingerprint = make_saved_results(tmp_path, monkeypatch, formal=True)
+    protocol = json.loads((surrogate / "protocol.json").read_text())["protocol"]
+    for group, members in protocol["members"].items():
+        arm = group.split("/")[1]
+        training_root = tmp_path / ("case/training" if arm == "diol" else "fno/training")
+        for member in members:
+            directory = training_root / group / f"seed{member['seed']}"
+            directory.mkdir(parents=True)
+            for key, filename in (("file", "best.pt"), ("metrics_file", "metrics.json")):
+                path = directory / filename
+                path.write_bytes(Path(member[key]).read_bytes())
+                member[key] = str(path)
+            if arm == "diol":
+                member["protocol"]["training_config"]["loss"] = REFERENCE_LOSS.copy()
+            member["protocol_hash"] = canonical_hash(member["protocol"])
+    digest = write_envelope(surrogate / "protocol.json", protocol)
+    frozen = json.loads((surrogate / "all_candidates_frozen.json").read_text())["freeze"]
+    frozen["protocol_hash"] = digest
+    freeze_hash = canonical_hash(frozen)
+    atomic_write_json(surrogate / "all_candidates_frozen.json", {"freeze": frozen, "freeze_hash": freeze_hash})
+    validation = surrogate / "true_validation"
+    validation_protocol = json.loads((validation / "protocol.json").read_text())["protocol"]
+    validation_protocol["freeze_hash"] = freeze_hash
+    validation_digest = write_envelope(validation / "protocol.json", validation_protocol)
+    verified = json.loads((validation / "report.json").read_text())
+    verified.update(protocol_hash=validation_digest, freeze_hash=freeze_hash)
+    for group, row in verified["groups"].items():
+        row["protocol_hash"] = validation_digest
+        atomic_write_json(validation / group / "metrics.json", row)
+    atomic_write_json(validation / "report.json", verified)
+    evaluation_file = tmp_path / "new_evaluation.json"
+    comparison_evaluation(evaluation_file, [surrogate], fingerprint)
+    result = plotting.comparison(tmp_path, tmp_path / "new_figures",
+                                 training_root=tmp_path / "intentionally_absent_training_root",
+                                 ensemble_metrics_path=evaluation_file, surrogate_results_dir=surrogate,
+                                 results_dir=reference, scales=(1,), dpi=40)
+    assert result["status"] == "complete" and not result["missing"]
+    with Path(result["files"]["training_validation_curves"]["csv"]).open(newline="") as stream:
+        rows = list(csv.DictReader(stream))
+    assert len(rows) == 20 and {row["arm"] for row in rows} == {"diol", "output"}
 
 
 def test_current_default_report_exports_mean_errors_and_member_disagreement_percent(tmp_path, monkeypatch):
@@ -562,8 +636,8 @@ def test_test_errors_writes_only_root_png_and_summary_csv(tmp_path, monkeypatch,
     for name in ("_training_histories", "_map_comparisons", "comparison", "make_solver", "_read_evaluation", "_save_figure"):
         monkeypatch.setattr(plotting, name, forbidden)
     monkeypatch.setattr(evaluation, "load_ensemble_members", forbidden)
-    root, output = tmp_path / "data", tmp_path / "figures"
-    monkeypatch.setattr(plotting, "DEFAULT_OUTPUT", output)
+    root = tmp_path / "data"
+    output = tmp_path / "figures" if explicit_paths else root / "figures"
     path = root / ("custom_report.json" if explicit_paths else "ensemble_metrics.json")
     original_report = {"fixture": "The statistics helper authenticates all model sources"}
     atomic_write_json(path, original_report)
@@ -868,3 +942,45 @@ def test_invalid_or_missing_pde_reference_metrics_are_not_filled_with_zero(saved
         plotting.comparison(tmp_path / "data", output, surrogate_results_dir=surrogate,
                             results_dir=reference, scales=(1,), dpi=40)
     assert not output.exists()
+
+
+def test_plot_cli_selects_case_for_all_inputs_and_figures(tmp_path, monkeypatch):
+    from script.NRD import data_utility
+    monkeypatch.setattr(data_utility, "DATA_ROOT", tmp_path)
+    data = tmp_path / data_utility.case_name(4, .025)
+    args = ["--M", "4", "--t", ".025"]
+    seen = {}
+    def capture(*inputs, **kwargs):
+        seen.clear()
+        seen.update(kwargs)
+        seen["inputs"] = inputs
+        return dict.fromkeys(("status", "mode", "scale", "scales", "files", "errors", "objectives", "missing",
+                              "groups", "seed", "stream", "sample_id", "observation_count", "solver_quality"))
+    for method in ("ensemble_inversion", "test_errors", "member_predictions", "comparison", "visualization_sample"):
+        monkeypatch.setattr(plotting, method, capture)
+    monkeypatch.setattr(plotting, "load_config", lambda config: config)
+    plotting.main(["--inversion", *args])
+    assert seen["inputs"] == (data / "optimize_risk_newton_cg_8starts", data / "figures")
+    assert seen["surrogate_results_dir"] == data / "optimization_map_8starts"
+    assert seen["member_predictions_dir"] == data / "member_predictions_at_ensemble_map"
+    plotting.main(["--member-predictions", *args])
+    assert seen["inputs"] == (data / "member_predictions_at_ensemble_map", data / "figures")
+    plotting.main(["--visualization-sample", *args])
+    assert seen["inputs"] == (data / "triples_config.input.json", data / "figures")
+    for mode in ("--test-errors", "--comparison"):
+        plotting.main([mode, *args])
+        assert seen["inputs"] == (data, data / "figures")
+
+
+def test_sensitivity_plot_rejects_missing_runs_and_cross_dataset_reports(tmp_path):
+    from script.NRD import evaluate_ensembles
+    root = tmp_path / "case"
+    atomic_write_json(root / "triples_config.input.json", {"data": {"triple_dataset": {"arms": ["diol"]}}})
+    with pytest.raises(ValueError, match="--test-errors"):
+        evaluate_ensembles.run_evaluation(root)
+    with pytest.raises(ValueError, match="four budgets and five complete"):
+        plotting.test_errors(root, scales=(1,))
+    atomic_write_json(tmp_path / "foreign.json", {"data_dir": str(tmp_path / "other")})
+    with pytest.raises(ValueError, match="different dataset"):
+        plotting.test_errors(root, ensemble_metrics_path=tmp_path / "foreign.json")
+    assert not (root / "figures").exists()

@@ -15,10 +15,12 @@ from script.NACA import plot_results
 
 
 def test_default_plot_paths_use_the_three_method_experiment() -> None:
-    root = plot_results.PROJECT_ROOT / "data/NACA/data/m3_t2p5e-3"
+    root = plot_results.PROJECT_ROOT / "data/NACA/data/m3_t2p5e-3_val512_test512_d1e-3"
     assert plot_results.RUN_ROOT == root
     assert plot_results.DEFAULT_EVALUATION == root / "ensemble_metrics.json"
     assert plot_results.DEFAULT_TRAINING_ROOT == root / "training"
+    assert plot_results.DEFAULT_DT_TRAINING_ROOT == root / "training"
+    assert plot_results.DEFAULT_BASELINE_TRAINING_ROOT == root.parent / "fno/training"
     assert plot_results.DEFAULT_TEST == root / "test.npz"
     assert plot_results.DEFAULT_SU2_CONFIG == root / "config.input.json"
     assert plot_results.DEFAULT_OUTPUT == root / "figures"
@@ -43,6 +45,12 @@ def test_risk_figure_can_show_no_selected_candidates(tmp_path: Path) -> None:
     assert output.read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
 
 
+def _branch_identity(arm):
+    return {"diol": {"linearization_point": "transported_chord", "algorithm_version": "transported_chord_v4"},
+            "diol_dt": {"linearization_point": "gaussian_reference", "algorithm_version": "gaussian_reference_v2"},
+            "output": {"linearization_point": None, "algorithm_version": "output_only"}}[arm]
+
+
 def _test_error_inputs(tmp_path: Path) -> tuple[Path, Path, Path]:
     test_path = tmp_path / "test.npz"
     # This mode verifies the archive hash; it does not load its pressure arrays.
@@ -61,15 +69,19 @@ def _test_error_inputs(tmp_path: Path) -> tuple[Path, Path, Path]:
                 checkpoint.write_bytes(f"{scale}-{arm}-{seed}".encode())
                 digest = plot_results._sha256(checkpoint)
                 hashes.append(digest)
+                _write_json(directory.parent / "config.resolved.json", {"training": {"epochs": 500, "derivative_geometry": _branch_identity(arm)}})
+                _write_json(directory / "history.json", [{"epoch": n} for n in range(1, 501)])
                 _write_json(directory / "metrics.json", {
                     "method": arm, "seed": seed,
+                    **_branch_identity(arm),
                     "checkpoint_sha256": digest, "data_sha256": {"test": test_hash},
-                    **{key: 0.01 * (index + 1)
+                    **{key: 0.01 * (index + 1) + {"diol": 0.0, "diol_dt": 0.02, "output": 0.04}[arm]
                        for _, key in plot_results.TEST_ERROR_METRICS},
                 })
             evaluation["groups"][str(scale)][arm] = {
                 "scale": scale, "arm": arm, "labels": 3072 * scale,
                 "test_sha256": test_hash, "member_checkpoint_sha256": hashes,
+                **_branch_identity(arm),
             }
     evaluation_path = tmp_path / "ensemble_metrics.json"
     _write_json(evaluation_path, evaluation)
@@ -119,10 +131,14 @@ def test_test_error_writes_two_panels_and_member_statistics(
             assert line.get_marker() == "o"
             assert line.get_markerfacecolor() == ("none" if label.startswith("DIOL-FNO") else expected_color)
             assert line.get_linestyle() == ("--" if label.endswith("($C_d$)") else "-")
+            expected_mean = 5.0 if label.startswith("DIOL-FNO") else 7.0
+            np.testing.assert_allclose(line.get_ydata(orig=False), np.full(len(plot_results.SCALES), expected_mean))
     for axis in subplot_axes[0]:
         assert axis.title.get_fontsize() == axis.xaxis.label.get_fontsize() == axis.yaxis.label.get_fontsize() == 12
         assert all(tick.get_fontsize() == 12 for tick in axis.get_xticklabels() + axis.get_yticklabels())
     assert paths["test_error_plot"].read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
+    assert paths["test_error_plot"].name == "NACA_test_error_mean_std.png"
+    assert paths["test_error_statistics"].name == "NACA_test_error_statistics.csv"
     with paths["test_error_statistics"].open(newline="", encoding="utf-8") as stream:
         rows = list(csv.DictReader(stream))
     assert len(rows) == len(plot_results.SCALES) * len(plot_results.METHODS) * 3
@@ -132,6 +148,27 @@ def test_test_error_writes_two_panels_and_member_statistics(
     assert float(cp["mean_percent"]) == pytest.approx(3.0)
     assert float(cp["sample_variance_percentage_points_squared"]) == pytest.approx(2.5)
     assert float(cp["sample_std_percentage_points"]) == pytest.approx(np.sqrt(2.5))
+
+
+def test_test_error_cli_forwards_variant(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls = []
+    monkeypatch.setattr(sys, "argv", ["plot_results", "--test_error", "--linearization-point", "transported_chord"])
+    monkeypatch.setattr(plot_results, "test_error", lambda *args, **kwargs: calls.append((args, kwargs)) or {})
+    plot_results.main()
+    assert calls == [((plot_results.DEFAULT_EVALUATION, plot_results.DEFAULT_TRAINING_ROOT,
+                       plot_results.DEFAULT_TEST, plot_results.DEFAULT_OUTPUT), {
+                           "baseline_training_root": plot_results.DEFAULT_BASELINE_TRAINING_ROOT,
+                           "dt_training_root": plot_results.DEFAULT_DT_TRAINING_ROOT,
+                           "linearization_point": "transported_chord"})]
+
+
+@pytest.mark.parametrize("flags", [["--test_error", "--chord"], ["--optimization", "--chord"]])
+def test_plot_cli_rejects_retired_chord_switch(monkeypatch: pytest.MonkeyPatch, capsys, flags) -> None:
+    monkeypatch.setattr(sys, "argv", ["plot_results", *flags])
+    with pytest.raises(SystemExit) as error:
+        plot_results.main()
+    assert error.value.code == 2
+    assert "unrecognized arguments: --chord" in capsys.readouterr().err
 
 
 def test_log_test_error_rejects_nonpositive_lower_error_bar(tmp_path: Path) -> None:
@@ -323,7 +360,8 @@ def _optimization_inputs(tmp_path: Path, *, no_feasible_x8: bool = False):
         for method_index, arm in enumerate(("output", "diol", "diol_dt")):
             checkpoints = [f"{arm}-{scale}-{seed}" for seed in range(5)]
             evaluation["groups"][str(scale)][arm] = {
-                "test_sha256": test_hash, "member_checkpoint_sha256": checkpoints}
+                "test_sha256": test_hash, "member_checkpoint_sha256": checkpoints,
+                **_branch_identity(arm)}
             records = []
             for index in range(8):
                 design = [0.001 + method_index * .0005 + (index - 2) * .00001] * 38
@@ -333,7 +371,7 @@ def _optimization_inputs(tmp_path: Path, *, no_feasible_x8: bool = False):
                     "surrogate": {"mean_drag": .014 + index * .001, "std_drag": .0001,
                                   "mean_lift": .35, "std_lift": .001,
                                   "mean_moment_z": .024, "std_moment_z": .001}})
-            search = {"fingerprint": {
+            search = {"fingerprint": {**_branch_identity(arm),
                 "config_sha256": plot_results._sha256(config_path),
                 "heldout_sha256": {"test": test_hash}, "run_manifest_sha256": manifest_hash,
                 "checkpoint_sha256": checkpoints, "physical_bounds": [-.0025, .0025],
@@ -447,13 +485,17 @@ def _optimization_reference_inputs(tmp_path: Path, config_path: Path, assets: di
         "result_sha256": plot_results._sha256(root / "box_0.0025/start_03/result.json"),
     }
     _write_json(root / "box_0.0025/best_design.json", best)
+    bindings = [{"start_index": index, "result_sha256": plot_results._sha256(
+        root / f"box_0.0025/start_{index:02d}/result.json")} for index in range(8)]
+    _write_json(root / "box_0.0025/progress.json", {
+        "plan_sha256": plan_hash, "completed_starts": 8, "results": bindings,
+    })
     _write_json(root / "reference_report.json", {
         "plan_sha256": plan_hash, "global_optimum_claimed": False,
         "boxes": {"box_0.0025": {
             "bounds": [-.0025, .0025], "best": best,
             "best_design_sha256": plot_results._sha256(root / "box_0.0025/best_design.json"),
-            "results": [{"start_index": index, "result_sha256": plot_results._sha256(
-                root / f"box_0.0025/start_{index:02d}/result.json")} for index in range(8)],
+            "results": bindings,
         }},
     })
     return root
@@ -485,8 +527,14 @@ def _fake_optimization_runner(monkeypatch, asset):
     return FakeRunner
 
 
-def test_optimization_uses_direct_su2_and_true_diol_winners(tmp_path, monkeypatch):
+@pytest.mark.parametrize("full_reference_report", [False, True], ids=["small_box_only", "full_report"])
+def test_optimization_uses_direct_su2_and_true_diol_winners(
+    tmp_path, monkeypatch, full_reference_report,
+):
     evaluation, risk, selection, config, fixture = _optimization_inputs(tmp_path)
+    reference_report = fixture["reference"] / "reference_report.json"
+    if not full_reference_report:
+        reference_report.unlink()
     runner = _fake_optimization_runner(monkeypatch, fixture["asset"])
     captured = []
     original = plot_results.plt.subplots
@@ -499,27 +547,43 @@ def test_optimization_uses_direct_su2_and_true_diol_winners(tmp_path, monkeypatc
     monkeypatch.setattr(plot_results.plt, "subplots", capture)
     outputs = plot_results.optimization(evaluation, risk, selection, config, tmp_path / "figures",
                                         reference_root=fixture["reference"])
+    arm, source_label, amplitude = "diol_dt", "DIOL-DT", .002
     assert not list(risk.rglob("verification.json"))
-    assert [path.parent.name for _, path in runner.calls] == ["SU2", "DIOL-DT"]
+    assert [path.parent.name for _, path in runner.calls] == ["SU2", source_label]
     axes = captured[0]
     assert axes.shape == (2, 2)
     assert axes[0, 0].get_legend_handles_labels()[1] == ["NACA0012", "SU2", "DIOL-FNO"]
     assert axes[0, 1].get_legend_handles_labels()[1] == ["SU2", "DIOL-FNO"]
     assert [a.get_title() for a in axes[1]] == ["(c) Pressure: SU2", "(d) Pressure: DIOL-FNO"]
-    np.testing.assert_allclose([a.collections[0].get_clim() for a in axes[1]], [(0.95, 1.4)] * 2)
+    np.testing.assert_allclose([a.collections[0].get_clim() for a in axes[1]],
+                               [(0.95, 1.2 + 100 * amplitude)] * 2)
     direct_geometry, direct_cp = _optimization_geometry_and_cp(np.full(38, .0005))
     np.testing.assert_allclose(axes[0, 0].lines[2].get_ydata(), direct_geometry[0])
     np.testing.assert_allclose(axes[0, 1].lines[0].get_ydata(), direct_cp[0])
+    diol_geometry, diol_cp = _optimization_geometry_and_cp(np.full(38, amplitude))
+    np.testing.assert_allclose(axes[0, 0].lines[4].get_ydata(), diol_geometry[0])
+    np.testing.assert_allclose(axes[0, 1].lines[2].get_ydata(), diol_cp[0])
+    np.testing.assert_allclose(axes[1, 1].collections[0].get_array(),
+                               np.array([1., 1.1, .9, 1.2]) + 100 * amplitude)
     metadata = json.loads(outputs["metadata"].read_text())
+    assert reference_report.is_file() is full_reference_report
+    assert "reference_report_sha256" not in metadata["source_sha256"]
+    assert metadata["source_sha256"]["reference_small_box_progress_sha256"] == plot_results._sha256(
+        fixture["reference"] / "box_0.0025/progress.json")
     assert metadata["layout"] == "2x2"
-    assert metadata["displayed_methods"] == ["su2", "diol_dt"]
-    assert [c["label"] for c in metadata["cases"]] == ["SU2", "DIOL-DT"]
+    assert metadata["displayed_methods"] == ["su2", arm]
+    assert [c["label"] for c in metadata["cases"]] == ["SU2", source_label]
     assert [c["start_index"] for c in metadata["cases"]] == [3, 2]
     np.testing.assert_allclose(metadata["cases"][0]["physical_design_variables"], [.0005] * 38)
-    np.testing.assert_allclose(metadata["cases"][1]["physical_design_variables"], [.002] * 38)
+    np.testing.assert_allclose(metadata["cases"][1]["physical_design_variables"], [amplitude] * 38)
     assert "selection_report_sha256" in metadata["source_sha256"]
     assert outputs["png"].read_bytes().startswith(b"\x89PNG")
     assert outputs["svg"].is_file()
+    for extension in ("png", "svg", "json"):
+        key = "metadata" if extension == "json" else extension
+        assert outputs[key].name == f"NACA_optimization.{extension}"
+    assert outputs["displayed_csv"].name == "NACA_optimization_displayed_metrics.csv"
+    assert outputs["csv"].name == "NACA_optimization_metrics.csv"
     with outputs["csv"].open(newline="") as stream:
         rows = list(csv.DictReader(stream))
     assert len(rows) == 12
@@ -530,21 +594,89 @@ def test_optimization_uses_direct_su2_and_true_diol_winners(tmp_path, monkeypatc
     assert float(rows[-1]["su2_cd"]) == pytest.approx(.012)
     with outputs["displayed_csv"].open(newline="") as stream:
         displayed = list(csv.DictReader(stream))
-    assert [row["method"] for row in displayed] == ["SU2", "DIOL-DT"]
+    assert [row["method"] for row in displayed] == ["SU2", source_label]
     assert displayed[0]["scale"] == displayed[0]["sample_size"] == ""
     assert displayed[1]["scale"] == "8" and displayed[1]["sample_size"] == "24576"
     assert float(displayed[0]["drag"]) == pytest.approx(.011)
+    assert float(displayed[1]["drag"]) == pytest.approx(.012)
 
 
-def test_optimization_reuses_authenticated_pressure_cache(tmp_path, monkeypatch):
+def test_optimization_reuses_pressure_cache_when_full_reference_report_appears(tmp_path, monkeypatch):
     evaluation, risk, selection, config, fixture = _optimization_inputs(tmp_path)
     runner = _fake_optimization_runner(monkeypatch, fixture["asset"])
+    reference_report = fixture["reference"] / "reference_report.json"
+    full_report_bytes = reference_report.read_bytes()
+    reference_report.unlink()
     args = evaluation, risk, selection, config, tmp_path / "figures"
     first = plot_results.optimization(*args, reference_root=fixture["reference"])
     metadata = first["metadata"].read_text()
+    assert [path.parent.name for _, path in runner.calls] == ["SU2", "DIOL-DT"]
+    reference_report.write_bytes(full_report_bytes)
     second = plot_results.optimization(*args, reference_root=fixture["reference"])
     assert len(runner.calls) == 2
     assert second["metadata"].read_text() == metadata
+
+
+@pytest.mark.parametrize("changed", [
+    "missing_progress", "incomplete_starts", "missing_binding", "duplicate_start",
+    "wrong_plan", "changed_result", "missing_result", "missing_best",
+])
+def test_optimization_rejects_incomplete_or_changed_small_box_without_full_report(
+    tmp_path, monkeypatch, changed,
+):
+    evaluation, risk, selection, config, fixture = _optimization_inputs(tmp_path)
+    runner = _fake_optimization_runner(monkeypatch, fixture["asset"])
+    reference = fixture["reference"]
+    (reference / "reference_report.json").unlink()
+    progress_path = reference / "box_0.0025/progress.json"
+    progress = json.loads(progress_path.read_text())
+    if changed == "missing_progress":
+        progress_path.unlink()
+    elif changed == "missing_best":
+        (reference / "box_0.0025/best_design.json").unlink()
+    elif changed in ("changed_result", "missing_result"):
+        result = reference / "box_0.0025/start_00/result.json"
+        if changed == "missing_result":
+            result.unlink()
+        else:
+            result.write_bytes(result.read_bytes() + b"\n")
+    else:
+        if changed == "incomplete_starts":
+            progress["completed_starts"] = 7
+        elif changed == "missing_binding":
+            progress["results"].pop()
+        elif changed == "duplicate_start":
+            progress["results"][-1]["start_index"] = 6
+        elif changed == "wrong_plan":
+            progress["plan_sha256"] = "different"
+        _write_json(progress_path, progress)
+    with pytest.raises((ValueError, FileNotFoundError)):
+        plot_results.optimization(evaluation, risk, selection, config, tmp_path / "figures",
+                                  reference_root=reference)
+    assert not runner.calls
+    assert not (tmp_path / "figures").exists()
+
+
+@pytest.mark.parametrize("changed", ["plan", "bounds", "best_hash", "best", "result_hash"])
+def test_optimization_reference_rejects_conflicting_optional_full_report(tmp_path, changed):
+    _, _, _, config, fixture = _optimization_inputs(tmp_path)
+    reference = fixture["reference"]
+    path = reference / "reference_report.json"
+    report = json.loads(path.read_text())
+    box = report["boxes"]["box_0.0025"]
+    if changed == "plan":
+        report["plan_sha256"] = "different"
+    elif changed == "bounds":
+        box["bounds"] = [-.005, .005]
+    elif changed == "best_hash":
+        box["best_design_sha256"] = "different"
+    elif changed == "best":
+        box["best"]["start_index"] = 0
+    else:
+        box["results"][0]["result_sha256"] = "different"
+    _write_json(path, report)
+    with pytest.raises(ValueError):
+        plot_results._optimization_reference_case(reference, config)
 
 
 @pytest.mark.parametrize("changed", ["search", "raw", "test", "config", "evaluation", "manifest", "report"])
@@ -592,14 +724,14 @@ def test_optimization_cli_routes_all_paths(tmp_path, monkeypatch, capsys):
         "evaluation.json", "searches", "selection", "config.json", "figures", "test.npz", "reference")]
     called = []
     monkeypatch.setattr(plot_results, "optimization",
-                        lambda *paths: called.append(paths) or {"png": tmp_path / "figure.png"})
+                        lambda *paths, **kwargs: called.append((paths, kwargs)) or {"png": tmp_path / "figure.png"})
     monkeypatch.setattr(sys, "argv", [
         "plot_results", "--optimization", "--evaluation", str(requested[0]),
         "--optimization-root", str(requested[1]), "--selection-root", str(requested[2]),
         "--su2-config", str(requested[3]), "--output-dir", str(requested[4]),
         "--test-npz", str(requested[5]), "--reference-root", str(requested[6])])
     plot_results.main()
-    assert called == [tuple(requested)]
+    assert called == [(tuple(requested), {"linearization_point": "transported_chord"})]
     assert "png:" in capsys.readouterr().out
 
 
@@ -648,7 +780,7 @@ def test_render_plots_exports_current_true_selection(tmp_path):
                 "test_member_prediction_std": {key: .001 for key in plot_results.PREDICTION_STD_METRICS.values()},
             })
     _write_json(evaluation, document)
-    paths = plot_results.render_plots(evaluation, risk, tmp_path / "figures", selection)
+    paths = plot_results.render_plots(evaluation, risk, tmp_path / "figures", selection, data_root=config.parent)
     with paths["risk_csv"].open(newline="") as stream:
         rows = list(csv.DictReader(stream))
     assert len(rows) == 12
@@ -691,7 +823,7 @@ def test_render_plots_authenticates_current_inputs_before_writing(tmp_path, chan
         message = "requires selection_all_candidates"
     output = tmp_path / "figures"
     with pytest.raises(ValueError, match=message):
-        plot_results.render_plots(evaluation, risk, output, selection)
+        plot_results.render_plots(evaluation, risk, output, selection, data_root=risk.parent)
     assert not output.exists()
 
 
@@ -705,3 +837,30 @@ def test_current_metrics_distinguish_strict_margin_from_solver_tolerance(tmp_pat
     row = next(row for row in rows if row["scale"] == 4 and row["training"] == "output")
     assert row["su2_feasible"] is True
     assert row["su2_strict_feasible"] is False
+
+
+def test_summary_curves_and_drag_bars_show_dt_only(tmp_path, monkeypatch):
+    values = {"output": 2., "diol": 9., "diol_dt": 1.}
+    rows = {(scale, arm): {"error": val, "su2_drag": val / 1000, "su2_feasible": True,
+                           "verification_status": "verified", "surrogate_mean_drag": val / 1000,
+                           "surrogate_std_drag": 0.00005}
+            for scale in plot_results.SCALES for arm, val in values.items()}
+    fig, axis = plot_results.plt.subplots()
+    try:
+        plot_results._line_panel(axis, rows, "error", "JVP")
+        assert axis.get_legend_handles_labels()[1] == ["FNO", "DIOL-FNO"]
+        np.testing.assert_allclose(axis.lines[1].get_ydata(), 1.)
+    finally:
+        plot_results.plt.close(fig)
+    original = plot_results.plt.subplots
+    captured = []
+    def capture(*args, **kwargs):
+        figure, axes = original(*args, **kwargs)
+        captured.append(axes)
+        return figure, axes
+    monkeypatch.setattr(plot_results.plt, "subplots", capture)
+    plot_results._plot_risk(rows, tmp_path / "risk.png")
+    left, right = captured[0]
+    for panel in (left, right):
+        assert panel.get_legend_handles_labels()[1] == ["FNO", "DIOL-FNO"]
+    np.testing.assert_allclose([bar.get_height() for bar in left.patches], [2.] * 4 + [1.] * 4)

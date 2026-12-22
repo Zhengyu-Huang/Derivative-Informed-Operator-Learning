@@ -21,20 +21,24 @@ from torch.utils.data import DataLoader
 
 from src.fno1d import FNO1d, PhysicalFNO1d
 from .train_utility import (
-    SUFFIXES,
     TripleDataset,
     _device_batch,
     _metrics,
     _pressure_force_coefficients_batch,
     _surface_sample_relative_l1_values,
 )
+from .data_utility import RUN_ROOT, baseline_training_root as default_baseline, subset_path
+from .transport import ALGORITHM_VERSIONS, ARM_POINTS, CHORD_POINT, LEGACY_POINT
+
+# A comparison always pairs the updated physical secant with the analytic DT arm.
+LINEARIZATION_POINTS = (CHORD_POINT, LEGACY_POINT)
 
 
 ROOT = Path(__file__).resolve().parents[2]
 DATA = ROOT / "data" / "NACA"
-RUN_ROOT = DATA / "data" / "m3_t2p5e-3"
 DEFAULT_DATA_ROOT = RUN_ROOT / "subsets"
 DEFAULT_TRAINING_ROOT = RUN_ROOT / "training"
+DEFAULT_BASELINE_TRAINING_ROOT = default_baseline(RUN_ROOT)
 DEFAULT_OUTPUT = RUN_ROOT / "ensemble_metrics.json"
 SCALES = (1, 2, 4, 8)
 ARMS = ("diol", "diol_dt", "output")
@@ -53,6 +57,94 @@ DISAGREEMENT_KEYS = (
     "drag_mean_sample_relative",
     "lift_mean_sample_relative",
 )
+
+
+def model_root(arm: str, training_root: Path, baseline_training_root: Path | None = None,
+               dt_training_root: Path | None = None) -> Path:
+    """Select each branch explicitly; never fall back from missing DIOL weights."""
+    if arm == "diol_dt" and dt_training_root is not None:
+        return Path(dt_training_root)
+    return Path(baseline_training_root if arm == "output" and baseline_training_root is not None
+                else training_root)
+
+
+def arm_linearization_point(arm: str, point: str) -> str | None:
+    """Only the no-DT arm differs between current and archived comparisons."""
+    if arm not in ARMS or point not in LINEARIZATION_POINTS:
+        raise ValueError(f"Unknown arm or linearization point: {arm}, {point}")
+    return point if arm == "diol" else ARM_POINTS[arm]
+
+
+def resolve_model_roots(data_root: Path, *, training_root: Path | None = None,
+                        baseline_training_root: Path | None = None,
+                        dt_training_root: Path | None = None,
+                        linearization_point: str = CHORD_POINT) -> tuple[Path, Path, Path]:
+    """Resolve the independent training roots for the current comparison."""
+    if linearization_point not in LINEARIZATION_POINTS:
+        raise ValueError(f"Unknown linearization point: {linearization_point}")
+    data_root = Path(data_root).resolve()
+    return (Path(training_root or data_root / "training").resolve(),
+            Path(baseline_training_root or default_baseline(data_root)).resolve(),
+            Path(dt_training_root or data_root / "training").resolve())
+
+
+def model_selection_metadata(training_root: Path, baseline_training_root: Path | None,
+                             dt_training_root: Path | None, point: str) -> dict[str, Any]:
+    """Describe the actual algorithm and checkpoint root of every branch."""
+    return {"linearization_point": point, "training_root": str(Path(training_root).resolve()),
+            "baseline_training_root": str(model_root("output", training_root, baseline_training_root).resolve()),
+            "dt_training_root": str(model_root("diol_dt", training_root, baseline_training_root, dt_training_root).resolve()),
+            "arms": {arm: {
+                "linearization_point": arm_linearization_point(arm, point) if arm != "output" else None,
+                "algorithm_version": ALGORITHM_VERSIONS[arm_linearization_point(arm, point)] if arm != "output" else "output_only",
+                "training_root": str(model_root(arm, training_root, baseline_training_root, dt_training_root).resolve()),
+            } for arm in ARMS}}
+
+
+def validate_algorithm(record: dict, arm: str, linearization_point: str, *, checkpoint: bool = False) -> None:
+    """Require the current per-arm algorithm in both metrics and model payloads."""
+    linearization_point = arm_linearization_point(arm, linearization_point)
+    if arm == "output":
+        return
+    source = (record.get("experiment_config", {}).get("training", {}).get("derivative_geometry", {})
+              if checkpoint else record)
+    point = source.get("linearization_point")
+    version = source.get("algorithm_version")
+    if point != linearization_point or version != ALGORITHM_VERSIONS[linearization_point]:
+        raise ValueError(f"{arm} algorithm version/linearization point differs from {linearization_point}")
+
+
+def validate_evaluation_algorithm(document: dict, linearization_point: str) -> None:
+    for groups in document.get("groups", {}).values():
+        for arm, group in groups.items():
+            validate_algorithm(group, arm, linearization_point)
+
+
+def validate_training_completion(directory: Path, arm: str, linearization_point: str) -> None:
+    """New scientific reports require the full registered 500-epoch run."""
+    config = json.loads((directory.parent / "config.resolved.json").read_text(encoding="utf-8"))
+    validate_algorithm({"experiment_config": config}, arm, linearization_point, checkpoint=True)
+    history = json.loads((directory / "history.json").read_text(encoding="utf-8"))
+    if (config.get("training", {}).get("epochs") != 500 or not isinstance(history, list)
+            or len(history) != 500 or [row.get("epoch") for row in history] != list(range(1, 501))):
+        raise ValueError(f"Incomplete 500-epoch training: {directory}")
+
+
+def authenticate_checkpoint(path: Path, *, arm: str, seed: int,
+                            expected_data_hashes: dict, linearization_point: str) -> str:
+    """Authenticate one saved member without deserializing model weights."""
+    digest = _sha256(path)
+    metadata = json.loads(path.with_name("metrics.json").read_text(encoding="utf-8"))
+    if (metadata.get("method") != arm or metadata.get("seed") != seed
+            or metadata.get("data_sha256") != expected_data_hashes
+            or metadata.get("checkpoint_sha256") != digest):
+        raise ValueError(f"Checkpoint training data or identity differs: {path}")
+    validate_algorithm(metadata, arm, linearization_point)
+    validate_training_completion(path.parent, arm, linearization_point)
+    config = json.loads((path.parent.parent / "config.resolved.json").read_text(encoding="utf-8"))
+    if config.get("seed") != seed:
+        raise ValueError(f"Checkpoint resolved seed differs: {path}")
+    return digest
 
 
 def load_model(path: Path, device: torch.device) -> tuple[PhysicalFNO1d, dict[str, Any]]:
@@ -110,7 +202,7 @@ def _member_prediction_disagreement(
     with torch.no_grad():
         for cpu_batch in DataLoader(dataset, batch_size=batch_size, shuffle=False):
             batch = _device_batch(cpu_batch, device)
-            for suffix in SUFFIXES:
+            for suffix in ("center",):
                 geometry = batch[f"geometry_{suffix}"]
                 target = batch[f"pressure_{suffix}"]
                 predictions = torch.stack([member(geometry) for member in members])
@@ -157,13 +249,20 @@ def _sha256(path: Path) -> str:
 
 def evaluate_group(scale: int, arm: str, device: torch.device, *,
                    data_root: Path = DEFAULT_DATA_ROOT,
-                   training_root: Path = DEFAULT_TRAINING_ROOT,
+                   training_root: Path | None = None,
+                   baseline_training_root: Path | None = None,
+                   dt_training_root: Path | None = None,
+                   linearization_point: str = CHORD_POINT,
                    batch_size: int = 16) -> dict[str, object]:
     """Use the same held-out metric definitions for all three training methods."""
     if scale not in SCALES or arm not in ARMS:
         raise ValueError(f"Unknown group x{scale} {arm}")
+    training_root, baseline_training_root, dt_training_root = resolve_model_roots(
+        data_root.parent, training_root=training_root, baseline_training_root=baseline_training_root,
+        dt_training_root=dt_training_root, linearization_point=linearization_point)
+    effective_point = arm_linearization_point(arm, linearization_point)
     dataset_arm = "diol" if arm == "diol_dt" else arm
-    dataset_dir = data_root / f"x{scale}" / dataset_arm
+    dataset_dir = subset_path(data_root, f"x{scale}/{dataset_arm}")
     test_path = dataset_dir / "test.npz"
     expected_data_hashes = {
         split: _sha256(dataset_dir / f"{split}.npz")
@@ -172,18 +271,13 @@ def evaluate_group(scale: int, arm: str, device: torch.device, *,
     members = []
     checkpoint_hashes = []
     for seed in SEEDS:
-        path = training_root / f"x{scale}" / arm / f"seed{seed}" / arm / "best.pt"
-        checkpoint_sha256 = _sha256(path)
-        metrics_path = path.with_name("metrics.json")
-        metadata = json.loads(metrics_path.read_text(encoding="utf-8"))
-        if (metadata.get("method") != arm or metadata.get("seed") != seed
-                or metadata.get("data_sha256") != expected_data_hashes
-                or metadata.get("checkpoint_sha256") != checkpoint_sha256):
-            raise ValueError(f"Checkpoint training data or identity differs from x{scale} "
-                             f"{arm} seed{seed}: {path}")
+        path = model_root(arm, training_root, baseline_training_root, dt_training_root) / f"x{scale}" / arm / f"seed{seed}" / arm / "best.pt"
+        checkpoint_sha256 = authenticate_checkpoint(path, arm=arm, seed=seed,
+            expected_data_hashes=expected_data_hashes, linearization_point=linearization_point)
         model, payload = load_model(path, device)
         if payload.get("method") != arm or payload.get("experiment_config", {}).get("seed") != seed:
             raise ValueError(f"Checkpoint method or seed differs from x{scale} {arm} seed{seed}: {path}")
+        validate_algorithm(payload, arm, linearization_point, checkpoint=True)
         members.append(model.requires_grad_(False))
         checkpoint_hashes.append(checkpoint_sha256)
     test = TripleDataset(test_path)
@@ -195,7 +289,13 @@ def evaluate_group(scale: int, arm: str, device: torch.device, *,
     )
     return {
         "scale": scale, "arm": arm, "labels": 3072 * scale,
+        "linearization_point": effective_point if arm != "output" else None,
+        "algorithm_version": ALGORITHM_VERSIONS[effective_point] if arm != "output" else "output_only",
+        "training_root": str(model_root(arm, training_root, baseline_training_root, dt_training_root).resolve()),
         "test_sha256": _sha256(test_path),
+        "test_counts": {key: int(metrics[key]) for key in
+            ("generated_labels", "evaluated_outputs", "jvp_count") if key in metrics},
+        "test_distance": getattr(test, "test_distance", None),
         "member_checkpoint_sha256": checkpoint_hashes,
         "test_metrics": {key: float(metrics[key]) for key in METRIC_KEYS},
         "test_member_prediction_std": {
@@ -210,10 +310,24 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
     parser.add_argument("--arm", choices=ARMS)
     parser.add_argument("--device", choices=("auto", "cpu", "cuda"), default="auto")
     parser.add_argument("--batch-size", type=int, default=16)
-    parser.add_argument("--data-root", type=Path, default=DEFAULT_DATA_ROOT)
-    parser.add_argument("--training-root", type=Path, default=DEFAULT_TRAINING_ROOT)
-    parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT)
+    parser.add_argument("--data-root", type=Path, default=DEFAULT_DATA_ROOT,
+                        help="Shared subset index directory (default: the published case/subsets)")
+    parser.add_argument("--training-root", type=Path)
+    parser.add_argument("--baseline-training-root", type=Path,
+                        help="Root of the unchanged output-only FNO baseline")
+    parser.add_argument("--dt-training-root", type=Path,
+                        help="Separate Gaussian-reference DT root for the comparison")
+    parser.add_argument("--linearization-point", choices=LINEARIZATION_POINTS, default=CHORD_POINT)
+    parser.add_argument("--output", type=Path, help="Write an independent report instead of ensemble_metrics.json")
     args = parser.parse_args(argv)
+    cohort = args.data_root.resolve().parent
+    args.training_root, args.baseline_training_root, args.dt_training_root = resolve_model_roots(
+        cohort, training_root=args.training_root, baseline_training_root=args.baseline_training_root,
+        dt_training_root=args.dt_training_root, linearization_point=args.linearization_point)
+    report = cohort / "ensemble_metrics.json"
+    args.output = args.output or report
+    if args.output.resolve() == report and (cohort / "pipeline/stages/evaluate.json").is_file():
+        parser.error("Evaluation belongs to a completed pipeline stage. Use --output for a separate evaluation.")
     if args.batch_size <= 0:
         parser.error("--batch-size must be positive")
     chosen = ("cuda" if torch.cuda.is_available() else "cpu") if args.device == "auto" else args.device
@@ -229,6 +343,9 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
         for arm in arms:
             row = evaluate_group(scale, arm, device, data_root=args.data_root,
                                  training_root=args.training_root,
+                                 baseline_training_root=args.baseline_training_root,
+                                 dt_training_root=args.dt_training_root,
+                                 linearization_point=args.linearization_point,
                                  batch_size=args.batch_size)
             test_hash = str(row["test_sha256"])
             if shared_test_hash is None:
@@ -245,9 +362,14 @@ def main(argv: list[str] | None = None) -> dict[str, Any]:
         "schema_version": 1,
         "data_root": str(args.data_root.resolve()),
         "training_root": str(args.training_root.resolve()),
+        "baseline_training_root": str(args.baseline_training_root.resolve()),
+        "linearization_point": args.linearization_point,
         "device": str(device),
         "test_sha256": shared_test_hash,
         "groups": groups,
+        "dt_training_root": str(args.dt_training_root.resolve()),
+        "model_selection": model_selection_metadata(args.training_root, args.baseline_training_root,
+                                                   args.dt_training_root, args.linearization_point),
     }
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")

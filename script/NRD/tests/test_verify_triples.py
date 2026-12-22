@@ -17,7 +17,7 @@ def tiny_dataset(tmp_path):
     config = data_utility.load_config(PROJECT_ROOT / "script/NRD/configs/nrd_triples.json")
     config["pde"]["cells_per_axis"] = 3
     config["inverse"]["parameter_dimension"] = 16
-    config["data"]["triple_dataset"].update(train_triples=2, validation_triples=1, test_triples=1, shard_size=1)
+    config["data"]["triple_dataset"].update(train_triples=2, validation_triples=1, validation_output_triples=1, test_triples=1, shard_size=1)
     root = tmp_path / "data"
     generate_data.run_triples(config, root, workers=1)
     return root
@@ -34,8 +34,8 @@ def test_verifier_reconstructs_one_triple_per_shard_without_any_PDE_solve(tiny_d
     output = tmp_path / "verification.json"
     report = data_utility.verify_triples(root, output, progress=False)
     assert report["status"] == "passed"
-    assert report["checked_shards"] == report["prior_reproduced_triples"] == 4
-    assert report["independently_checked_states"] == 12 and report["checked_triples"] == 4
+    assert report["checked_shards"] == report["prior_reproduced_triples"] == 5
+    assert report["independently_checked_states"] == 15 and report["checked_triples"] == 5
     assert report["max_recomputed_absolute_residual"] <= report["residual_threshold"]
     assert report["verification_forward_solves"] == 0
     assert report == data_utility.read_json(output)
@@ -64,6 +64,19 @@ def test_report_cannot_be_written_into_the_dataset(tiny_dataset):
     assert not (tiny_dataset / "verification.json").exists()
 
 
+def test_verifier_rejects_metadata_changed_during_check(tiny_dataset, tmp_path, monkeypatch):
+    original = data_utility._verify_normalized_dataset
+    def mutate_after_check(root, report, progress):
+        original(root, report, progress)
+        with (root / "triples_manifest.json").open("ab") as handle:
+            handle.write(b"\n")
+    monkeypatch.setattr(data_utility, "_verify_normalized_dataset", mutate_after_check)
+    output = tmp_path / "verification.json"
+    with pytest.raises(ValueError, match="metadata changed during verification"):
+        data_utility.verify_triples(tiny_dataset, output, progress=False)
+    assert data_utility.read_json(output)["status"] == "failed"
+
+
 @pytest.mark.parametrize("key", ["base_log_diffusivity", "innovations"])
 def test_verifier_rejects_forged_shared_base_or_third_innovation_even_after_checksum_update(tiny_dataset, tmp_path, key):
     root = tiny_dataset
@@ -82,5 +95,5 @@ def test_verifier_rejects_forged_shared_base_or_third_innovation_even_after_chec
     manifest = data_utility.read_json(manifest_path)
     manifest["shards"][0].update(sha256=commit["sha256"], commit_sha256=data_utility.file_sha256(commit_path))
     data_utility.atomic_write_json(manifest_path, manifest)
-    with pytest.raises(ValueError, match="Triple construction"):
+    with pytest.raises(ValueError, match="reconstruction"):
         data_utility.verify_triples(root, tmp_path / "failed.json", progress=False)

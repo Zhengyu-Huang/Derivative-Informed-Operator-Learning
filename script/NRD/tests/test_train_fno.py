@@ -26,6 +26,7 @@ from script.NRD.generate_data import run_triples
 @pytest.fixture
 def tiny_config():
     config = json.loads(train_fno.DEFAULT_CONFIG.read_text(encoding="utf-8"))
+    config["training_dataset_contract"] = deepcopy(train_utility.M3_DATASET_CONTRACT)
     config.update(scales=[1], seeds=[20260920], epochs=3, base_diol_triples=2,
                   batch_triples=1, batch_points=3, validation_triples=2, test_triples=2, cpu_threads=1)
     config["model"] = dict(width=2, modes_x=2, modes_y=2, layers=1,
@@ -77,7 +78,8 @@ def subset_reader_for_fixture(config, cache):
 
 def call_job(config, bundle, output, arm, *, scale=1, **kwargs):
     cache, fingerprint, physical = bundle
-    with patch.object(train_utility, "load_subset_arrays", subset_reader_for_fixture(config, cache)):
+    with patch.object(train_utility, "load_subset_arrays", subset_reader_for_fixture(config, cache)), \
+         patch.object(train_utility, "load_test_references", lambda *a: None):
         return train_utility.run_job(config, cache, fingerprint, physical, output,
                                  scale=scale, arm=arm, seed=config["seeds"][0], device="cpu", **kwargs)
 
@@ -112,7 +114,7 @@ def real_dataset(tmp_path):
     config["pde"]["cells_per_axis"] = 4
     config["inverse"]["parameter_dimension"] = 25
     config["data"]["triple_dataset"].update(
-        train_triples=6, validation_triples=2, test_triples=2, shard_size=2,
+        train_triples=6, validation_triples=2, validation_output_triples=2, test_triples=2, shard_size=2,
     )
     root = tmp_path / "real_pde"
     run_triples(config, root, workers=1)
@@ -473,7 +475,7 @@ def test_default_subset_config_preserves_mathematics_and_selects_four_finished_s
     current = json.loads(train_fno.DEFAULT_CONFIG.read_text())
     assert current["scales"] == [.25, .5, 1, 2]
     assert current["epochs"] == 500 and len(current["seeds"]) == 5
-    assert current["training_dataset_contract"] == train_utility.M3_DATASET_CONTRACT
+    assert current["training_dataset_contract"] == train_utility.NORMALIZED_DATASET_CONTRACT
 
 
 def test_completed_schedule_change_reuses_identical_job_without_writing(tmp_path, tiny_config, array_bundle, monkeypatch):

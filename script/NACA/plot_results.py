@@ -6,8 +6,10 @@ The default plots read those records offline and never run a model or SU2.
 airfoils and runs SU2 in a separate cache to obtain genuine volume pressure.
 ``--test_error`` summarizes five individual networks' locked-test errors;
 it reads only saved Cp, CD, and Cp-JVP metrics without model inference.
-``--optimization`` compares the direct-SU2 small-box best with x8 DIOL-DT,
-with genuine cached SU2 volume pressure in 2x2 panels.
+DIOL-FNO always denotes the DT branch. Tables retain both updated variants.
+``--optimization`` compares the direct-SU2 small-box best with x8 DIOL-FNO
+(DT), with genuine cached SU2 volume
+pressure in 2x2 panels.
 ``--optimization-data`` finds the lowest true feasible drag among all FNO
 and DIOL-DT training labels, using saved SU2 results without new solves.
 """
@@ -24,7 +26,7 @@ from pathlib import Path
 import tempfile
 from typing import Any
 from matplotlib.text import Text
-from matplotlib.ticker import FuncFormatter
+from matplotlib.ticker import FuncFormatter, LogLocator
 # Keep Matplotlib's font cache in a writable location on managed compute
 # nodes.  Honor MPLCONFIGDIR when a caller has configured one explicitly.
 _mpl_cache = Path(tempfile.gettempdir()) / "dino-naca-matplotlib"
@@ -39,26 +41,33 @@ import matplotlib.pyplot as plt
 import matplotlib.tri as mtri
 import numpy as np
 
-from .data_utility import SU2EndpointRunner
+from .data_utility import RUN_ROOT, SU2EndpointRunner, raw_path, training_records
+from .evaluate_ensembles import (CHORD_POINT, LINEARIZATION_POINTS, model_root, resolve_model_roots, validate_algorithm,
+                                 validate_evaluation_algorithm, validate_training_completion)
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
-RUN_ROOT = PROJECT_ROOT / "data" / "NACA" / "data" / "m3_t2p5e-3"
-DEFAULT_EVALUATION = RUN_ROOT / "ensemble_metrics.json"
-DEFAULT_OPTIMIZATION_ROOT = RUN_ROOT / "optimization_risk_8starts_3sigma"
-DEFAULT_SELECTION_ROOT = RUN_ROOT / "selection_all_candidates_su2"
+RESULT_ROOT = RUN_ROOT
+DEFAULT_EVALUATION = RESULT_ROOT / "ensemble_metrics.json"
+DEFAULT_OPTIMIZATION_ROOT = RESULT_ROOT / "optimization_risk_8starts_3sigma"
+DEFAULT_SELECTION_ROOT = RESULT_ROOT / "selection_all_candidates_su2"
 DEFAULT_REFERENCE_ROOT = RUN_ROOT / "reference_su2_8starts"
-DEFAULT_OUTPUT = RUN_ROOT / "figures"
+DEFAULT_OUTPUT = RESULT_ROOT / "figures"
 DEFAULT_TEST = RUN_ROOT / "test.npz"
 DEFAULT_SU2_CONFIG = RUN_ROOT / "config.input.json"
-DEFAULT_TRAINING_ROOT = RUN_ROOT / "training"
-VISUALIZATION_SEED = 20261009
+DEFAULT_TRAINING_ROOT, DEFAULT_BASELINE_TRAINING_ROOT, DEFAULT_DT_TRAINING_ROOT = resolve_model_roots(
+    RUN_ROOT, linearization_point=CHORD_POINT)
+VISUALIZATION_SEED = 20261119
 SCALES = (1, 2, 4, 8)
 METHODS = ("diol", "diol_dt", "output")
 SEEDS = tuple(range(20260920, 20260925))
+# Raw results remain keyed by the three training arms. Every displayed
+# DIOL-FNO curve and selected design uses the same DT arm.
+DIOL_ARM = "diol_dt"
+DISPLAY_ARMS = ("output", DIOL_ARM)
+SOURCE_LABEL = {"output": "FNO", "diol": "DIOL-chord", DIOL_ARM: "DIOL-DT"}
 STYLE = {
-    "diol": {"label": "DIOL-chord", "color": "#1f77b4", "marker": "o"},
-    "diol_dt": {"label": "DIOL-DT", "color": "#9467bd", "marker": "^"},
     "output": {"label": "FNO", "color": "#d62728", "marker": "s"},
+    DIOL_ARM: {"label": "DIOL-FNO", "color": "#1f77b4", "marker": "o"},
 }
 ACCURACY_COLUMNS = (
     "scale", "training", "labels", "cp_l1_percent", "cp_l2_percent",
@@ -139,9 +148,12 @@ def _test_error_summary(values: list[float]) -> dict[str, float]:
 
 def _test_error_rows(
     evaluation_path: Path, training_root: Path, test_path: Path,
+    *, baseline_training_root: Path | None = None, linearization_point: str = CHORD_POINT,
+    dt_training_root: Path | None = None,
 ) -> list[dict[str, Any]]:
     """Authenticate all members, then summarize their individual test errors."""
     evaluation = _read_json(evaluation_path)
+    validate_evaluation_algorithm(evaluation, linearization_point)
     test_hash = _sha256(test_path)
     if evaluation.get("schema_version") != 1 or evaluation.get("test_sha256") != test_hash:
         raise ValueError("Ensemble evaluation and locked test archive differ")
@@ -157,7 +169,7 @@ def _test_error_rows(
                 raise ValueError(f"Incomplete or inconsistent test group: x{scale} {arm}")
             members = []
             for index, seed in enumerate(SEEDS):
-                directory = training_root / f"x{scale}" / arm / f"seed{seed}" / arm
+                directory = model_root(arm, training_root, baseline_training_root, dt_training_root) / f"x{scale}" / arm / f"seed{seed}" / arm
                 checkpoint = directory / "best.pt"
                 checkpoint_hash = _sha256(checkpoint)
                 record = _read_json(directory / "metrics.json")
@@ -166,6 +178,8 @@ def _test_error_rows(
                         or record.get("seed") != seed or record.get("method") != arm
                         or record.get("data_sha256", {}).get("test") != test_hash):
                     raise ValueError(f"Member checkpoint/metrics/test mismatch: x{scale} {arm} seed{seed}")
+                validate_algorithm(record, arm, linearization_point)
+                validate_training_completion(directory, arm, linearization_point)
                 for name, key in TEST_ERROR_METRICS:
                     value = float(record[key])
                     if not math.isfinite(value) or value < 0:
@@ -198,8 +212,8 @@ def _plot_test_error(rows: list[dict[str, Any]], output: Path) -> None:
     indexed = {(int(row["scale"]), row["training"], row["metric"]): row for row in rows}
     figure, axes = plt.subplots(1, 2, figsize=(9, 3.5), constrained_layout=True)
     try:
-        for arm, model_label, color in (("output", "FNO", "#d62728"),
-                                         ("diol_dt", "DIOL-FNO", "#1f77b4")):
+        for arm in DISPLAY_ARMS:
+            model_label, color = STYLE[arm]["label"], STYLE[arm]["color"]
             for name, metric_label, linestyle in (("cp_l1", "$C_p$", "-"),
                                                    ("cd", "$C_d$", "--"),
                                                    ("jvp_l1", None, "-")):
@@ -219,13 +233,13 @@ def _plot_test_error(rows: list[dict[str, Any]], output: Path) -> None:
                            else f"{model_label} ({metric_label})"),
                     color=color, linestyle=linestyle,
                     marker="o", linewidth=1.5,
-                    markerfacecolor="none" if arm == "diol_dt" else color,
+                    markerfacecolor="none" if arm == DIOL_ARM else color,
                     markeredgecolor=color,
                     markersize=4.5, capsize=3, elinewidth=1.0,
                 )
         for axis, title, ylabel in zip(
             axes,
-            ("Solution error", "Jacobian-vector product error"),
+            ("Pressure and drag errors", "Jacobian–vector product error"),
             ("Relative error (%)", "Relative $L_1$ error (%)"),
         ):
             axis.set_title(title, fontsize=font_size)
@@ -233,6 +247,12 @@ def _plot_test_error(rows: list[dict[str, Any]], output: Path) -> None:
             axis.set_ylabel(ylabel, fontsize=font_size)
             axis.set_xscale("log", base=2)
             axis.set_yscale("log")
+            # Reserve space inside each log axis so the legend cannot
+            # cover the highest error bar or its line segment.
+            bottom, top = axis.get_ylim()
+            headroom = 0.33 if axis is axes[0] else 0.19
+            axis.set_ylim(bottom, top * (top / bottom) ** headroom)
+            axis.yaxis.set_minor_locator(LogLocator(base=10, subs=(1.2, 1.4, 1.6, 1.8, 2, 3, 4, 5, 6, 7, 8, 9)))
             axis.yaxis.set_major_formatter(FuncFormatter(lambda y, _: f"{y:g}"))
             axis.yaxis.set_minor_formatter(FuncFormatter(lambda y, _: f"{y:g}"))
             axis.set_xticks([3072 * scale for scale in SCALES],
@@ -253,9 +273,17 @@ def test_error(
     training_root: Path = DEFAULT_TRAINING_ROOT,
     test_path: Path = DEFAULT_TEST,
     output_dir: Path = DEFAULT_OUTPUT,
+    *, baseline_training_root: Path | None = None,
+    linearization_point: str = CHORD_POINT,
+    dt_training_root: Path | None = None,
 ) -> dict[str, Path]:
     """Export member-error mean, ddof=1 variance/SD, and a two-panel figure."""
-    rows = _test_error_rows(Path(evaluation_path), Path(training_root), Path(test_path))
+    if Path(training_root) == DEFAULT_TRAINING_ROOT:
+        baseline_training_root = baseline_training_root or DEFAULT_BASELINE_TRAINING_ROOT
+        dt_training_root = dt_training_root or DEFAULT_DT_TRAINING_ROOT
+    rows = _test_error_rows(Path(evaluation_path), Path(training_root), Path(test_path),
+                            baseline_training_root=baseline_training_root, linearization_point=linearization_point,
+                            dt_training_root=dt_training_root)
     output = Path(output_dir)
     output.mkdir(parents=True, exist_ok=True)
     paths = {"test_error_plot": output / "NACA_test_error_mean_std.png",
@@ -265,8 +293,9 @@ def test_error(
     return paths
 
 
-def _accuracy_rows(evaluation_path: Path) -> list[dict[str, Any]]:
+def _accuracy_rows(evaluation_path: Path, *, linearization_point: str = CHORD_POINT) -> list[dict[str, Any]]:
     document = _read_json(evaluation_path)
+    validate_evaluation_algorithm(document, linearization_point)
     if document.get("schema_version") != 1:
         raise ValueError("Unsupported ensemble evaluation schema")
     shared_test = document["test_sha256"]
@@ -345,8 +374,8 @@ def _lookup(rows: list[dict[str, Any]]) -> dict[tuple[int, str], dict[str, Any]]
 
 def _line_panel(axis: Any, rows: dict[tuple[int, str], dict[str, Any]],
                 metric: str, title: str) -> None:
-    """Show all three arms over the four matched SU2-label budgets."""
-    for arm in METHODS:
+    """Compare FNO and DT on the four matched SU2-label budgets."""
+    for arm in DISPLAY_ARMS:
         style = STYLE[arm]
         values = [rows[(scale, arm)][metric] for scale in SCALES]
         axis.plot(SCALES, values, label=style["label"], color=style["color"],
@@ -378,12 +407,13 @@ def _plot_accuracy_single(rows: dict[tuple[int, str], dict[str, Any]],
 
 def _plot_risk(rows: dict[tuple[int, str], dict[str, Any]], output: Path) -> None:
     """Plot SU2 values and surrogate predictions at the same selected design."""
-    risk_multiplier = float(rows[(SCALES[0], METHODS[0])].get("risk_multiplier", 3.0))
+    risk_multiplier = float(rows[(SCALES[0], DISPLAY_ARMS[0])].get("risk_multiplier", 3.0))
     figure, axes = plt.subplots(1, 2, figsize=(11.4, 4.5), constrained_layout=True)
     centers = np.arange(len(SCALES), dtype=float)
-    bar_width = 0.24
+    bar_width = 0.34
     su2_count = surrogate_count = 0
-    for arm, offset in (("diol", -bar_width), ("diol_dt", 0), ("output", bar_width)):
+    for index, arm in enumerate(DISPLAY_ARMS):
+        offset = (index - 0.5) * bar_width
         style = STYLE[arm]
         selected = [rows[(scale, arm)] for scale in SCALES]
         positions = centers + offset
@@ -419,15 +449,18 @@ def _plot_risk(rows: dict[tuple[int, str], dict[str, Any]], output: Path) -> Non
                 capsize=4, markersize=6, label=style["label"],
             )
 
-    axes[0].set_title("SU2 drag of true-feasible selections")
     axes[0].set_ylabel(r"$10^3 C_D$")
-    axes[0].text(0.02, 0.98, "Hatch = strictly SU2 infeasible; missing = no feasible candidate",
-                 transform=axes[0].transAxes,
-                 va="top", ha="left", fontsize=9)
+    if su2_count:
+        from matplotlib.patches import Patch
+        legends = [Patch(facecolor=STYLE[arm]["color"], label=STYLE[arm]["label"])
+                   for arm in DISPLAY_ARMS if any(rows[(scale, arm)]["su2_drag"] is not None for scale in SCALES)]
+        axes[0].legend(handles=legends, frameon=False, loc="upper right", ncol=2)
+        axes[0].margins(y=0.22)
+    axes[0].set_title("Verified SU2 drag")
     if not su2_count:
         axes[0].text(0.5, 0.5, "No completed SU2 verification",
                      transform=axes[0].transAxes, ha="center", va="center")
-    axes[1].set_title(f"Surrogate mean and mean + {risk_multiplier:g} sample std")
+    axes[1].set_title(rf"Predicted drag (mean to mean $+ {risk_multiplier:g}\sigma$)")
     axes[1].set_ylabel(r"$10^3 C_D$")
     if not surrogate_count:
         axes[1].text(0.5, 0.5, "No true-feasible candidate",
@@ -439,6 +472,8 @@ def _plot_risk(rows: dict[tuple[int, str], dict[str, Any]], output: Path) -> Non
     if surrogate_count:
         axes[1].legend(frameon=False, loc="upper left")
     axes[1].margins(y=0.15)
+    figure.supxlabel("Hatching indicates feasibility only within tolerance. A missing bar indicates no feasible design.",
+                     fontsize=9)
     figure.savefig(output, dpi=200)
     plt.close(figure)
 
@@ -780,9 +815,12 @@ def load_report(selection_root: Path) -> dict[str, Any]:
 
 def _optimization_cases(
     evaluation_path: Path, optimization_root: Path, selection_root: Path,
-    config_path: Path, test_path: Path,
+    config_path: Path, test_path: Path, *, linearization_point: str = CHORD_POINT,
 ) -> tuple[list[dict[str, Any]], dict[str, Any], dict[str, str], dict[str, Any]]:
     """Authenticate all true-SU2 selections and bind their x8 surface evidence."""
+    from .verify_all_candidates import _candidate_fingerprint
+    from .optimize_risk import local_fingerprint, local_model_selection
+
     report = load_report(selection_root)
     plan_path = selection_root / "plan.json"
     plan = _read_json(plan_path)
@@ -803,6 +841,15 @@ def _optimization_cases(
             or plan["physical_margin_tolerance"] != 1e-4):
         raise ValueError("Selection plan differs from the frozen no-base small-box searches")
     evaluation = _read_json(evaluation_path)
+    validate_evaluation_algorithm(evaluation, linearization_point)
+    if "model_selection" in plan:
+        # A new evaluation may be paired with an archived search. Compare
+        # their local model paths without altering the signed search records.
+        selection = local_model_selection(plan["model_selection"])
+        if any("model_selection" not in document
+               or local_model_selection(document["model_selection"]) != selection
+               for document in (frozen, report, evaluation)):
+            raise ValueError("Mixed-model selection differs between evaluation, search and verification")
     config_hash, test_hash = _sha256(config_path), _sha256(test_path)
     if (evaluation["test_sha256"] != test_hash
             or manifest["splits"]["test"]["sha256"] != test_hash):
@@ -819,7 +866,15 @@ def _optimization_cases(
                 raise ValueError(f"Selected group differs from frozen search: x{scale} {arm}")
             search = _read_json(search_path)
             fingerprint = search["fingerprint"]
+            validate_algorithm(fingerprint, arm, linearization_point)
             evaluated = evaluation["groups"][str(scale)][arm]
+            if "model_selection" in plan:
+                identity = selection["arms"][arm]
+                validate_algorithm(identity, arm, linearization_point)
+                if any(document.get(key) != value
+                       for document in (local_fingerprint(fingerprint), local_fingerprint(evaluated))
+                       for key, value in identity.items()):
+                    raise ValueError(f"Mixed-model branch identity differs: x{scale} {arm}")
             if (fingerprint["config_sha256"] != config_hash
                     or fingerprint["heldout_sha256"]["test"] != test_hash
                     or fingerprint["run_manifest_sha256"] != plan["manifest_sha256"]
@@ -833,11 +888,7 @@ def _optimization_cases(
             for index, (candidate, record) in enumerate(zip(
                 group["candidates"], search["records"], strict=True
             )):
-                expected = {
-                    "scale": scale, "arm": arm, "start_index": index,
-                    "plan_sha256": plan_hash, "source_search_sha256": search_hash,
-                    "physical_design_variables": record["physical_design_variables"],
-                }
+                expected = _candidate_fingerprint(plan, plan_hash, scale, arm, record, search_hash)
                 if (candidate["fingerprint"] != expected or record["start_index"] != index
                         or candidate["start_index"] != index
                         or any(candidate[key] != record[key] for key in (
@@ -862,7 +913,7 @@ def _optimization_cases(
                 if item["file"].endswith(f"/start_{selected['start_index']:02d}/result.json")
             ))
             case = _optimization_saved_case(
-                STYLE[arm]["label"], selected["physical_design_variables"], selected["su2"],
+                SOURCE_LABEL[arm], selected["physical_design_variables"], selected["su2"],
                 selection_root, selected["raw_path"], record_path, selected["start_index"],
             )
             case["assets_sha256"] = plan["assets_sha256"]
@@ -885,8 +936,16 @@ def _optimization_reference_case(
     reference_root, config_path = Path(reference_root).resolve(), Path(config_path)
     plan_path = reference_root / "reference_plan.json"
     report_path = reference_root / "reference_report.json"
-    best_path = reference_root / "box_0.0025" / "best_design.json"
-    plan, report, best = map(_read_json, (plan_path, report_path, best_path))
+    small_box_root = reference_root / "box_0.0025"
+    progress_path = small_box_root / "progress.json"
+    best_path = small_box_root / "best_design.json"
+    for path in (progress_path, best_path):
+        if not path.is_file():
+            raise ValueError(
+                f"SU2 small-box reference is incomplete: missing {path}; "
+                "finish all eight small-box starts and their verification before plotting"
+            )
+    plan, progress, best = map(_read_json, (plan_path, progress_path, best_path))
     plan_hash = _sha256(plan_path)
     config_source = reference_root / "source_config.input.json"
     if not config_source.is_file():
@@ -910,25 +969,35 @@ def _optimization_reference_case(
     config = _read_json(config_path)
     if physical_config(_read_json(config_source)) != physical_config(config):
         raise ValueError("SU2 reference and current experiment use different physical settings")
-    box = report["boxes"]["box_0.0025"]
     if (plan["kind"] != "direct_su2_reference_not_fno_risk_optimization"
             or plan["objective"] != "minimize deterministic SU2 CD"
             or [-.0025, .0025] not in plan["physical_bounds"]
             or plan["constraints"] != config["optimization"]["constraints"]
             or plan["feasibility_tolerance"] != 1e-4
-            or report["plan_sha256"] != plan_hash or best["plan_sha256"] != plan_hash
-            or box["bounds"] != [-.0025, .0025]
+            or progress["plan_sha256"] != plan_hash or best["plan_sha256"] != plan_hash
+            or progress.get("completed_starts") != 8
             or best["physical_bounds"] != [-.0025, .0025]
-            or box["best_design_sha256"] != _sha256(best_path)
-            or box["best"] != best or best["no_feasible_design"] is not False
-            or len(box["results"]) != 8):
+            or best["no_feasible_design"] is not False
+            or len(progress.get("results", [])) != 8):
         raise ValueError("SU2 reference is not the authenticated feasible small-box result")
+    bindings = sorted(progress["results"], key=lambda row: row["start_index"])
+    # The full report is written only after BOTH boxes finish.  Small-box
+    # completion has its own result hashes and must not depend on the large box.
+    if report_path.is_file():
+        report = _read_json(report_path)
+        box = report["boxes"]["box_0.0025"]
+        if (report["plan_sha256"] != plan_hash
+                or box["bounds"] != [-.0025, .0025]
+                or box["best_design_sha256"] != _sha256(best_path)
+                or box["best"] != best
+                or sorted(box["results"], key=lambda row: row["start_index"]) != bindings):
+            raise ValueError("SU2 reference report differs from its completed small-box records")
     starts = np.asarray(plan["shared_physical_starts"], dtype=float)
     if starts.shape != (8, 38) or not np.all(np.isfinite(starts)):
         raise ValueError("SU2 reference must contain eight finite 38-D starting points")
     rows = []
-    for index, binding in enumerate(sorted(box["results"], key=lambda row: row["start_index"])):
-        directory = reference_root / "box_0.0025" / f"start_{index:02d}"
+    for index, binding in enumerate(bindings):
+        directory = small_box_root / f"start_{index:02d}"
         result_path, optimizer_path = directory / "result.json", directory / "optimizer.json"
         result, optimized = map(_read_json, (result_path, optimizer_path))
         design = np.asarray(result["physical_design_variables"], dtype=float)
@@ -975,7 +1044,7 @@ def _optimization_reference_case(
     case["assets_sha256"] = plan["source"]["assets_sha256"]
     case["optimizer"] = selected["optimizer"]
     return case, {"reference_plan_sha256": plan_hash,
-                  "reference_report_sha256": _sha256(report_path),
+                  "reference_small_box_progress_sha256": _sha256(progress_path),
                   "reference_best_design_sha256": _sha256(best_path),
                   "reference_config_sha256": _sha256(config_source)}
 
@@ -1070,14 +1139,16 @@ def optimization(
     output_dir: Path = DEFAULT_OUTPUT,
     test_path: Path | None = None,
     reference_root: Path = DEFAULT_REFERENCE_ROOT,
+    *, linearization_point: str = CHORD_POINT,
 ) -> dict[str, Path]:
-    """Compare the direct-SU2 small-box best and x8 DIOL-DT in 2x2 panels."""
+    """Compare the direct-SU2 small-box best and the selected x8 DIOL-DT design."""
     evaluation_path, optimization_root, selection_root, config_path, output_dir = map(
         Path, (evaluation_path, optimization_root, selection_root, config_path, output_dir)
     )
     test_path = Path(test_path) if test_path is not None else config_path.with_name("test.npz")
     cases, plan, source_hashes, report = _optimization_cases(
-        evaluation_path, optimization_root, selection_root, config_path, test_path
+        evaluation_path, optimization_root, selection_root, config_path, test_path,
+        linearization_point=linearization_point
     )
     direct_case, reference_hashes = _optimization_reference_case(reference_root, config_path)
     metrics_rows = _optimization_metrics_rows(report)
@@ -1109,16 +1180,16 @@ def optimization(
         "records": [case["source_record_sha256"] for case in cases],
     }, sort_keys=True).encode("utf-8")).hexdigest()[:16]
     cache_root = optimization_root.parent / "optimization_visualization" / cache_key
-    # DIOL-DT keeps its existing authenticated cache; the direct reference has its own provenance.
+    # The direct reference has its own provenance.
     reference_provenance = {**provenance, **reference_hashes}
     reference_key = hashlib.sha256(json.dumps({
         **reference_provenance, "records": [direct_case["source_record_sha256"]],
     }, sort_keys=True).encode("utf-8")).hexdigest()[:16]
     reference_cache = optimization_root.parent / "optimization_visualization" / reference_key
-    displayed_methods = ("su2", "diol_dt")
+    displayed_methods = ("su2", DIOL_ARM)
     display_style = {"su2": {"label": "SU2", "color": "C1"},
-                     "diol_dt": {"label": "DIOL-FNO", "color": "C0"}}
-    cases = [direct_case, *[case for case in cases if case["label"] == STYLE["diol_dt"]["label"]]]
+                     DIOL_ARM: {"label": "DIOL-FNO", "color": "C0"}}
+    cases = [direct_case, *[case for case in cases if case["label"] == SOURCE_LABEL[DIOL_ARM]]]
     for case in cases:
         volume, differences = _optimization_volume_case(
             runner, case, reference_cache if case["label"] == "SU2" else cache_root,
@@ -1159,12 +1230,12 @@ def optimization(
                         label="NACA0012")
         axes[0, 0].plot(baseline_x, baseline[1], linestyle="--", color="0.6", linewidth=1.7)
         for case in cases:
-            style = display_style["su2" if case["label"] == "SU2" else "diol_dt"]
+            style = display_style["su2" if case["label"] == "SU2" else DIOL_ARM]
             color, label = style["color"], style["label"]
             geometry = case["geometry"]
             x = geometry[2]
-            axes[0, 0].plot(x, geometry[0], linestyle="--", color=color, linewidth=1.7, label=label)
-            axes[0, 0].plot(x, geometry[1], linestyle="--", color=color, linewidth=1.7)
+            axes[0, 0].plot(x, geometry[0], color=color, linewidth=1.7, label=label)
+            axes[0, 0].plot(x, geometry[1], color=color, linewidth=1.7)
             axes[0, 1].plot(x, case["cp"][0], color=color, linewidth=1.5, label=label)
             axes[0, 1].plot(x, case["cp"][1], color=color, linewidth=1.5, linestyle="--")
         axes[0, 0].set(title="(a) Optimized airfoils", xlabel=None, ylabel=None,
@@ -1175,15 +1246,16 @@ def optimization(
         axes[0, 1].set_box_aspect(0.5)
         axes[0, 1].invert_yaxis()
         if cases:
-            axes[0, 1].legend(title="Solid: upper;   dashed: lower", frameon=True,
-                              loc="lower right", fontsize=15, title_fontsize=15, ncol=2)
+            axes[0, 1].legend(title="Upper (solid), lower (dashed)", frameon=True,
+                              loc="lower center", bbox_to_anchor=(0.44, 0),
+                              fontsize=15, title_fontsize=15, ncol=2)
         pressure_axes = list(axes[1, :])
         pressure_artist = None
         by_label = {case["label"]: case for case in cases}
         for index, (arm, axis) in enumerate(zip(displayed_methods, pressure_axes)):
             label = display_style[arm]["label"]
             title = f"({chr(99 + index)}) Pressure: {label}"
-            case = by_label.get("SU2" if arm == "su2" else STYLE[arm]["label"])
+            case = by_label.get("SU2" if arm == "su2" else SOURCE_LABEL[arm])
             if case is None:
                 axis.set_title(title)
                 axis.text(.5, .5, "No feasible candidate", ha="center", va="center", transform=axis.transAxes)
@@ -1258,9 +1330,11 @@ def optimization(
 
 def _optimization_training_pool(root: Path, manifest: dict[str, Any], method: str) -> dict[str, Any]:
     """Load scalar labels and designs, excluding bases and held-out samples."""
+
+    raw_source, _, source_manifest = training_records(root, manifest)
     independent = method == "output"
     split = manifest["splits"]["fno_train" if independent else "train"]
-    archive = root / ("fno_train.npz" if independent else "train.npz")
+    archive = raw_path(root, "fno_train.npz" if independent else "train.npz")
     archive_hash = _sha256(archive)
     if archive_hash != split["sha256"]:
         raise ValueError(f"Training archive differs from manifest: {archive}")
@@ -1276,7 +1350,7 @@ def _optimization_training_pool(root: Path, manifest: dict[str, Any], method: st
                 ("residual", "residual_log10"))}
             endpoints = np.full(count, "point")
             row_indices = np.arange(count)
-            raw_roots = [root / "raw" / "fno_train"] * count
+            raw_roots = [raw_path(raw_source, "raw/fno_train")] * count
         else:
             if str(saved["training_layout"].item()) != "three_neighbors_without_base":
                 raise ValueError("Training-data optimization requires three neighbors without base")
@@ -1288,8 +1362,8 @@ def _optimization_training_pool(root: Path, manifest: dict[str, Any], method: st
             row_indices = np.repeat(np.arange(count), 3)
             candidates = np.repeat(candidates, 3)
             raw_roots = []
-            for shard in manifest["shards"]:
-                shard_root = _artifact_child(root, shard["file"]).parent / "raw" / "train"
+            for shard in source_manifest["shards"]:
+                shard_root = _artifact_child(raw_source, shard["file"]).parent / "raw" / "train"
                 raw_roots.extend([shard_root] * (3 * int(shard["triples"])))
             if len(raw_roots) != count * 3:
                 raise ValueError("Training shard row counts differ from the merged archive")
@@ -1441,16 +1515,18 @@ def optimization_data(
 def render_plots(evaluation_path: Path = DEFAULT_EVALUATION,
                  optimization_root: Path = DEFAULT_OPTIMIZATION_ROOT,
                  output_dir: Path = DEFAULT_OUTPUT,
-                 selection_root: Path | None = None) -> dict[str, Path]:
+                 selection_root: Path | None = None, *, data_root: Path = RUN_ROOT,
+                 linearization_point: str = CHORD_POINT) -> dict[str, Path]:
     """Validate inputs, then write five PNGs and two ordered CSV tables."""
-    accuracy_rows = _accuracy_rows(evaluation_path)
+    accuracy_rows = _accuracy_rows(evaluation_path, linearization_point=linearization_point)
     cohort = Path(optimization_root).parent
     selection_root = Path(selection_root) if selection_root is not None else cohort / "selection_all_candidates_su2"
     if not (selection_root / "selection_report.json").is_file():
         raise ValueError("Current experiment requires selection_all_candidates_su2/selection_report.json")
     _, _, _, report = _optimization_cases(
         Path(evaluation_path), Path(optimization_root), selection_root,
-        cohort / "config.input.json", cohort / "test.npz",
+        Path(data_root) / "config.input.json", Path(data_root) / "test.npz",
+        linearization_point=linearization_point,
     )
     risk_rows = []
     for row in _optimization_metrics_rows(report):
@@ -1503,41 +1579,71 @@ def main() -> None:
                       action="store_true",
                       help="Plot mean and sample SD of five individual-network test errors in two panels; write variance to CSV")
     mode.add_argument("--optimization", action="store_true",
-                      help="Compare the direct-SU2 small-box best with x8 DIOL-DT, Cp and pressure in 2x2 panels")
+                      help="Compare the direct-SU2 small-box best with x8 DIOL-FNO (DT), Cp and pressure in 2x2 panels")
     mode.add_argument("--optimization-data", "--optimization_data", action="store_true",
                       help="Find minimum true feasible CD in all FNO and DIOL-DT training labels without new SU2 solves")
     parser.add_argument("--data-root", type=Path, default=RUN_ROOT,
-                        help="Cohort containing train.npz and fno_train.npz for --optimization-data")
+                        help="Experiment directory containing the data manifest and shared test set")
     parser.add_argument("--design-bound", type=float, default=None,
                         help="Optional absolute bound on all 38 parameters for --optimization-data; default uses all training designs")
-    parser.add_argument("--test-npz", type=Path, default=DEFAULT_TEST,
+    parser.add_argument("--test-npz", type=Path,
                         help="Held-out test archive used by --visualization_sample and for --test_error hash verification")
-    parser.add_argument("--su2-config", type=Path, default=DEFAULT_SU2_CONFIG,
+    parser.add_argument("--su2-config", type=Path,
                         help="Original data-generation config with SU2 assets for --visualization_sample or --optimization")
-    parser.add_argument("--evaluation", type=Path, default=DEFAULT_EVALUATION)
-    parser.add_argument("--training-root", type=Path, default=DEFAULT_TRAINING_ROOT)
-    parser.add_argument("--optimization-root", type=Path, default=DEFAULT_OPTIMIZATION_ROOT)
-    parser.add_argument("--selection-root", type=Path, default=DEFAULT_SELECTION_ROOT,
+    parser.add_argument("--evaluation", type=Path)
+    parser.add_argument("--training-root", type=Path)
+    parser.add_argument("--baseline-training-root", type=Path)
+    parser.add_argument("--dt-training-root", type=Path,
+                        help="Root of the unchanged Gaussian-reference DIOL-DT models")
+    parser.add_argument("--linearization-point", choices=LINEARIZATION_POINTS,
+                        help="Require a specific no-DT rule. Defaults to the saved evaluation's rule.")
+    parser.add_argument("--optimization-root", type=Path)
+    parser.add_argument("--selection-root", type=Path,
                         help="Verified all-endpoint selection report used by --optimization")
-    parser.add_argument("--reference-root", type=Path, default=DEFAULT_REFERENCE_ROOT,
+    parser.add_argument("--reference-root", type=Path,
                         help="Direct-SU2 eight-start reference containing the box_0.0025 best design")
-    parser.add_argument("--output-dir", type=Path, default=DEFAULT_OUTPUT)
+    parser.add_argument("--output-dir", type=Path)
     args = parser.parse_args()
+    result_root = args.data_root
+    for name, default in {
+        "evaluation": result_root / "ensemble_metrics.json",
+        "optimization_root": result_root / "optimization_risk_8starts_3sigma",
+        "selection_root": result_root / "selection_all_candidates_su2",
+        "reference_root": args.data_root / "reference_su2_8starts",
+        "output_dir": result_root / "figures", "test_npz": args.data_root / "test.npz",
+        "su2_config": args.data_root / "config.input.json",
+    }.items():
+        if getattr(args, name) is None:
+            setattr(args, name, default)
     try:
+        # Standalone plots can reproduce archived reports. A pipeline always
+        # passes its own rule explicitly, and every member is still validated.
+        if args.linearization_point is None:
+            args.linearization_point = CHORD_POINT
+            if not (args.visualization_sample or args.optimization_data) and args.evaluation.is_file():
+                args.linearization_point = _read_json(args.evaluation).get("linearization_point", CHORD_POINT)
+        args.training_root, args.baseline_training_root, args.dt_training_root = resolve_model_roots(
+            args.data_root, training_root=args.training_root, baseline_training_root=args.baseline_training_root,
+            dt_training_root=args.dt_training_root, linearization_point=args.linearization_point)
         if args.visualization_sample:
             outputs = visualization_sample(args.test_npz, args.su2_config, args.output_dir)
         elif args.test_error:
             outputs = test_error(args.evaluation, args.training_root, args.test_npz,
-                                 args.output_dir)
+                                 args.output_dir,
+                                 baseline_training_root=args.baseline_training_root,
+                                 linearization_point=args.linearization_point,
+                                 dt_training_root=args.dt_training_root)
         elif args.optimization:
             outputs = optimization(args.evaluation, args.optimization_root,
                                    args.selection_root, args.su2_config, args.output_dir,
-                                   args.test_npz, args.reference_root)
+                                   args.test_npz, args.reference_root,
+                                   linearization_point=args.linearization_point)
         elif args.optimization_data:
             outputs = optimization_data(args.data_root, args.output_dir, args.design_bound)
         else:
             outputs = render_plots(args.evaluation, args.optimization_root, args.output_dir,
-                                   args.selection_root)
+                                   args.selection_root, data_root=args.data_root,
+                                   linearization_point=args.linearization_point)
     except (FileNotFoundError, KeyError, ValueError, RuntimeError) as error:
         parser.exit(2, f"Cannot plot NACA run: {error}\n")
     for name, path in outputs.items():

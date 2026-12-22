@@ -1,7 +1,7 @@
 """Deterministic, resumable NRD labels and independent dataset verification.
 
 An NPZ followed by its JSON checksum record is a committed shard. Interrupted
-uncommitted shards reuse identical RNG keys. Training contains only three OU neighbors.
+uncommitted shards reuse identical RNG keys. Training contains M OU neighbors.
 """
 from __future__ import annotations
 
@@ -14,6 +14,7 @@ import os
 from pathlib import Path
 import platform
 import sys
+import shutil
 import time
 import uuid
 import numpy as np
@@ -24,11 +25,13 @@ if __package__ in (None, ""):
     __package__ = "script.NRD"
 
 from .data_utility import (
-    DEFAULT_CONFIG, GaussianFEMPrior, _exclusive_lock, atomic_write_json, atomic_write_npz,
-    canonical_hash, file_sha256, inclusion_truth, load_config,
-    make_solver, observation_matrix, ou_triple, ou_neighbors,
-    sensor_coordinates, standard_normal, validate_config,
+    DEFAULT_CONFIG, _exclusive_lock, atomic_write_json, atomic_write_npz, canonical_hash,
+    case_name, dataset_arms, file_sha256, GaussianFEMPrior, inclusion_truth, is_main, load_config,
+    make_solver, normalized_test, observation_matrix, ou_neighbors, raw_path, resolve_data_dir,
+    saved_path, sensor_coordinates, split_group_size, split_names, standard_normal,
+    test_references, training_construction, training_group_size, validate_config,
 )
+
 
 # Keep the frozen inverse-observation protocol fields stable for existing results.
 _INVERSE_PROTOCOL_STREAMS = {"centers": 10, "train": [10, 11, 12],
@@ -153,30 +156,50 @@ def generate_inverse_observations(config, output_dir, *, solver_factory=make_sol
         return {**manifest(record), "new_shards": 1, "new_forward_solves": 1}
 
 
-_TRIPLE_SPLITS = ("train", "validation", "test")
-_TRIPLE_STREAMS = {"train": [10, 11, 12, 13], "validation": [20, 21, 22], "test": [30, 31]}
+_TRIPLE_STREAMS = {"train": [10, 11, 12, 13], "validation": [20, 21, 22, 23], "validation_output": [50,51,52,53], "test": [30, 31]}
 _TRIPLE_QUALITY_POLICY = "require_all_three_converged_residual_and_finite"
 _TRIPLE_WORKER = None
 
 
 def triple_streams(config):
-    return copy.deepcopy(_TRIPLE_STREAMS)
+    streams = copy.deepcopy(_TRIPLE_STREAMS)
+    members = training_group_size(config)
+    # Preserve all historical draws and couple the first neighbors across M.
+    # Extra innovations use disjoint even/odd streams above the reserved IDs.
+    for offset, split in enumerate(("train", "validation")):
+        streams[split] = streams[split][:members + 1]
+        streams[split].extend(1000 + offset + 2 * index for index in range(max(0, members - 3)))
+    return {split: streams[split] for split in split_names(config)}
+
+
+def _triple_quality_policy(config):
+    return (_TRIPLE_QUALITY_POLICY if training_group_size(config) == 3
+            else "require_all_members_converged_residual_and_finite")
+
+
+def _committed_label_count(config, counts):
+    return sum(split_group_size(config, split) * count for split, count in counts.items())
 
 
 def triple_member_order(config, split):
+    if split == "validation_output":
+        return ["independent_point_1", "independent_point_2", "independent_point_3"]
     if split == "test":
         return ["center", "minus", "plus"]
-    if split == "train":
-        return ["OU_neighbor_1", "OU_neighbor_2", "OU_neighbor_3"]
-    return ["center", "OU_neighbor_1", "OU_neighbor_2"]
+    if split in ("train", "validation"):
+        return [f"OU_neighbor_{index + 1}" for index in range(training_group_size(config))]
+    raise ValueError(f"Unknown split: {split}")
 
 
 def triple_sampling_kind(config, split):
+    if split == "validation_output":
+        return "independent_first_neighbors_grouped_for_storage"
     if split == "test":
-        return "centered_symmetric"
-    if split == "train":
-        return "stationary_OU_three_neighbors_without_base"
-    return "stationary_OU_two_neighbors"
+        return "normalized_FE_L2_centered_symmetric"
+    if split in ("train", "validation"):
+        return ("stationary_OU_three_neighbors_without_base" if training_group_size(config) == 3
+                else "stationary_OU_neighbors_without_base")
+    raise ValueError(f"Unknown split: {split}")
 
 
 def _triple_integer(value, name, minimum=0):
@@ -185,39 +208,116 @@ def _triple_integer(value, name, minimum=0):
     return value
 
 
+def configure_sampling(config, *, M=None, t=None, diol_only=False, training_labels=None):
+    """Apply explicit sampling overrides while preserving comparison label budgets.
+
+    Names and paths never determine sampling parameters. No overrides, or the
+    explicit default M/t on the default config, leave its scientific fields intact.
+    """
+    result = copy.deepcopy(config)
+    if not isinstance(diol_only, bool):
+        raise ValueError("diol_only must be boolean")
+    if diol_only != (training_labels is not None):
+        raise ValueError("--diol-only and --training-labels must be supplied together")
+    if M is None and t is None and not diol_only:
+        return result
+    old_members = training_group_size(config)
+    members = old_members if M is None else _triple_integer(M, "M", 2)
+    if t is not None and (isinstance(t, bool) or not isinstance(t, (int, float))
+                          or not np.isfinite(t) or t <= 0):
+        raise ValueError("t must be finite and positive")
+    data = result["data"]
+    settings = data["triple_dataset"]
+    if result.get("training_reuse") and (members != old_members
+            or (t is not None and t != settings["train_time"])
+            or (training_labels is not None and training_labels != members*settings["train_triples"])):
+        raise ValueError("Cannot change M/t of a frozen training_reuse configuration")
+    if members != old_members:
+        base_labels = old_members * _triple_integer(data["base_diol_triples"], "base_diol_triples", 1)
+        validation_labels = old_members * _triple_integer(settings["validation_triples"], "validation_triples")
+        for name, labels in (("base training", base_labels), ("DIOL validation", validation_labels)):
+            if labels % members:
+                raise ValueError(f"M={members} must divide the existing {name} label budget ({labels})")
+        source_groups = _triple_integer(settings["train_triples"], "train_triples")
+        data.update(neighbors_per_center=members, base_diol_triples=base_labels // members,
+                    base_output_centers=base_labels,
+                    validation_triples=validation_labels // members,
+                    centers_with_neighbors=source_groups,
+                    center_pool_size=max(data["center_pool_size"], source_groups),
+                    training_forward_labels=source_groups * members)
+        settings.update(validation_triples=validation_labels // members,
+                        training_construction=training_construction(members),
+                        quality_policy=_triple_quality_policy(result))
+        training_plan = result.get("training_plan", {})
+        if "batch_points" in training_plan:
+            batch_labels = _triple_integer(training_plan["batch_points"], "training_plan.batch_points", 1)
+            if batch_labels % members:
+                raise ValueError(f"M={members} must divide training_plan.batch_points ({batch_labels})")
+            training_plan["batch_triples"] = batch_labels // members
+    if t is not None:
+        data["ou_time"] = float(t)
+        settings.update(train_time=float(t), validation_time=float(t), validation_output_time=float(t))
+    if diol_only:
+        labels = _triple_integer(training_labels, "training_labels", 1)
+        if labels % members:
+            raise ValueError("training_labels must be divisible by M")
+        groups = labels // members
+        if groups < data["base_diol_triples"]:
+            raise ValueError("training_labels must cover the configured base_diol_triples budget")
+        data.update(center_pool_size=groups, centers_with_neighbors=groups, training_forward_labels=labels)
+        settings.update(arms=["diol"], train_triples=groups, validation_output_triples=0)
+    return result
+
+
 def plan_triples(config):
     """Validate and describe the dataset without creating files or a solver."""
     validate_config(config)
+    split_names(config)  # Reject superseded held-out protocols.
     data = config["data"]["triple_dataset"]
     shard_size = _triple_integer(data["shard_size"], "shard_size", 1)
     _triple_integer(data["max_attempts_per_slot"], "max_attempts_per_slot", 1)
-    if data["quality_policy"] != _TRIPLE_QUALITY_POLICY:
-        raise ValueError(f"quality_policy must be {_TRIPLE_QUALITY_POLICY}")
+    quality_policy = _triple_quality_policy(config)
+    if data["quality_policy"] != quality_policy:
+        raise ValueError(f"quality_policy must be {quality_policy}")
     optional_conventions = {
-        "test_construction": "center_minus_plus_with_half_beta_prior_innovation",
+        "test_construction": "center_minus_plus_normalized_prior_direction",
         "failure_policy": "record_rejected_whole_triple_and_fill_slot_with_deterministic_candidate",
     }
     for name, required in optional_conventions.items():
         if name in data and data[name] != required:
             raise ValueError(f"{name} must be {required}")
     splits = {}
-    for split in _TRIPLE_SPLITS:
+    for split in split_names(config):
         count = _triple_integer(data[f"{split}_triples"], f"{split}_triples")
-        t = data[f"{split}_time"]
+        t = data.get(f"{split}_time")
+        if split == "test":
+            t = data["test_distance"]
         if isinstance(t, bool) or not np.isfinite(t) or t <= 0:
             raise ValueError(f"{split}_time must be finite and positive")
         splits[split] = {"triples": count, "time": float(t),
                          "shards": (count + shard_size - 1) // shard_size,
-                         "minimum_forward_solves": 3 * count}
+                         "minimum_forward_solves": split_group_size(config, split) * count}
         splits[split].update(member_order=triple_member_order(config, split),
                              sampling_kind=triple_sampling_kind(config, split),
-                             base_has_label=split != "train")
+                             base_has_label=(split == "test"))
+        if split == "test":
+            splits[split].pop("time")
+            splits[split].update(distance=float(t), parameter_norm="consistent_P1_FE_L2", evaluated_outputs=count, jvp_count=count)
+    if config["data"]["ou_time"] != data["train_time"]:
+        raise ValueError("data.ou_time must equal training time")
+    if data["validation_time"] != data["train_time"]:
+        raise ValueError("DIOL validation time must equal training time")
+    if "validation_output" in splits and data["validation_output_time"] != data["train_time"]:
+        raise ValueError("FNO validation time must equal training time")
+    if config.get("training_reuse"):
+        splits["train"].update(minimum_forward_solves=0,
+                               reused_labels=training_group_size(config)*data["train_triples"])
     return {"mode": "plan", "splits": splits, "shard_size": shard_size,
             "total_triples": sum(s["triples"] for s in splits.values()),
             "minimum_forward_solves": sum(s["minimum_forward_solves"] for s in splits.values()),
             "nodes_per_axis": config["pde"]["cells_per_axis"] + 1,
             "streams": triple_streams(config), "output_dir": config["output_dir"],
-            "quality_policy": _TRIPLE_QUALITY_POLICY,
+            "quality_policy": quality_policy,
             "max_attempts_per_slot": data["max_attempts_per_slot"]}
 
 
@@ -226,12 +326,14 @@ def _triple_read_json(path):
 
 
 def _triple_paths(root, split, start, stop):
-    stem = Path(root) / split / f"{start:08d}-{stop:08d}"
+    # Shards can live in the shared FNO directory. Commits keep their logical
+    # split names so existing authenticated manifests remain byte-identical.
+    stem = raw_path(root, split) / f"{start:08d}-{stop:08d}"
     return stem.with_suffix(".npz"), stem.with_suffix(".json"), stem.with_suffix(".attempts.jsonl")
 
 
 def _triple_tasks(plan):
-    for split in _TRIPLE_SPLITS:
+    for split in plan["splits"]:
         count = plan["splits"][split]["triples"]
         for start in range(0, count, plan["shard_size"]):
             yield split, start, min(start + plan["shard_size"], count)
@@ -327,17 +429,18 @@ def _triple_initialize_worker(config, root, protocol_hash):
 
 def _triple_sample_candidate(prior, config, split, candidate_id, *, with_base=False):
     data = config["data"]["triple_dataset"]
-    t = float(data[f"{split}_time"])
-    if split == "train":
+    t = float(data.get(f"{split}_time", data["train_time"]))
+    if split == "validation_output":
+        sampled = [ou_neighbors(prior, config["seed"], triple_streams(config)[split], 3*candidate_id+j, t) for j in range(3)]
+        fields = np.stack([item[0][0] for item in sampled])
+        noise = np.stack([item[1][0] for item in sampled])
+        return (fields, noise, fields[0]) if with_base else (fields, noise)
+    if split in ("train", "validation"):
         fields, innovations, base = ou_neighbors(prior, config["seed"], triple_streams(config)[split], candidate_id, t)
         return (fields, innovations, base) if with_base else (fields, innovations)
-    if split != "test":
-        fields, innovations = ou_triple(prior, config["seed"], _TRIPLE_STREAMS[split], candidate_id, t)
-        return (fields, innovations, fields[0]) if with_base else (fields, innovations)
     center = prior.sample(config["seed"], _TRIPLE_STREAMS[split][0], candidate_id)
     direction = prior.sample(config["seed"], _TRIPLE_STREAMS[split][1], candidate_id)
-    beta = np.sqrt(-np.expm1(-2 * t))
-    fields = np.stack((center, center - beta * direction / 2, center + beta * direction / 2))
+    fields = normalized_test(center, direction, prior.mass, data["test_distance"])
     return (fields, direction[None], center) if with_base else (fields, direction[None])
 
 
@@ -345,6 +448,8 @@ def _triple_generate_shard(task):
     split, start, stop = task
     context = _TRIPLE_WORKER
     config, root, protocol_hash = context["config"], context["root"], context["protocol_hash"]
+    if split == "train" and config.get("training_reuse"):
+        return _import_training_shard(config, root, protocol_hash, task)
     solver, prior = context["solver"], context["prior"]
     data_path, commit_path, ledger_path = _triple_paths(root, *task)
     if commit_path.exists():
@@ -376,7 +481,7 @@ def _triple_generate_shard(task):
                 key = {"id": slot, "retry": retry, "candidate_id": candidate_id}
                 candidate, noise, base = _triple_sample_candidate(prior, config, split, candidate_id, with_base=True)
                 candidate_states, candidate_quality = [], []
-                for point in range(3):
+                for point in range(split_group_size(config, split)):
                     evaluation_id = f"{run_id}:{slot}:{retry}:{point}"
                     log("point_started", **key, point=point, evaluation_id=evaluation_id)
                     before = solver.counters.copy()
@@ -421,25 +526,41 @@ def _triple_generate_shard(task):
               "candidate_ids": np.asarray(candidate_ids, dtype=np.int64)}
     if split == "train":
         arrays["base_log_diffusivity"] = np.asarray(bases, dtype=np.float64)
+    if split == "test":
+        arrays.update(test_references(arrays["log_diffusivity"], arrays["state"], context["prior"].mass))
     atomic_write_npz(data_path, **arrays)
-    t = float(config["data"]["triple_dataset"][f"{split}_time"])
+    t = float(config["data"]["triple_dataset"].get(f"{split}_time", 0.))
     record = {"protocol_hash": protocol_hash, "split": split, "start": start, "stop": stop,
-              "file": data_path.relative_to(root).as_posix(), "sha256": file_sha256(data_path),
+              "file": f"{split}/{data_path.name}", "sha256": file_sha256(data_path),
               "sampling_kind": triple_sampling_kind(config, split),
               "time": t, "beta": float(np.sqrt(-np.expm1(-2*t))), "rho": float(np.exp(-t)),
               "rho_applied": split != "test",
               "member_order": triple_member_order(config, split),
               "arrays": {key: {"shape": list(value.shape), "dtype": str(value.dtype)} for key, value in arrays.items()},
-              "attempts_file": ledger_path.relative_to(root).as_posix(),
+              "attempts_file": f"{split}/{ledger_path.name}",
               "attempts_sha256": file_sha256(ledger_path),
               "attempts": _triple_ledger_summary(ledger_path, protocol_hash, *task),
               "quality": qualities, "wall_seconds_this_shard_attempt": time.perf_counter() - started}
+    if split == "test":
+        for key in ("time", "beta", "rho"):
+            record.pop(key)
+        record.update(distance=config["data"]["triple_dataset"]["test_distance"], parameter_norm="consistent_P1_FE_L2", reference_method="centered_finite_difference")
     atomic_write_json(commit_path, record)
     # The manifest authenticates the entire commit (including per-point quality)
     # without embedding that large quality table in every manifest rewrite.
-    record.update(commit_file=commit_path.relative_to(root).as_posix(),
+    record.update(commit_file=f"{split}/{commit_path.name}",
                   commit_sha256=file_sha256(commit_path))
     return record
+
+
+def _reuse_root(origin):
+    """Find a relocated producer by its original protocol digest, not just its name."""
+    source = Path(origin["source_root"])
+    archived = source.parent / "_sources" / source.name
+    protocol = archived / "triples_protocol.json"
+    if protocol.is_file() and file_sha256(protocol) == origin["source_files"]["triples_protocol.json"]:
+        return archived
+    return saved_path(source)
 
 
 def _triple_verified_record(root, task, protocol_hash):
@@ -451,15 +572,203 @@ def _triple_verified_record(root, task, protocol_hash):
     record = _triple_read_json(commit_path)
     split, start, stop = task
     expected = {"protocol_hash": protocol_hash, "split": split, "start": start, "stop": stop,
-                "file": data_path.relative_to(root).as_posix(),
-                "attempts_file": ledger_path.relative_to(root).as_posix()}
+                "file": f"{split}/{data_path.name}",
+                "attempts_file": f"{split}/{ledger_path.name}"}
     if any(record.get(key) != value for key, value in expected.items()):
         raise ValueError(f"Foreign triple shard commit: {commit_path}")
     for path, key in ((data_path, "sha256"), (ledger_path, "attempts_sha256")):
         if not path.is_file() or file_sha256(path) != record.get(key):
             raise ValueError(f"Triple shard checksum mismatch: {path}")
-    record.update(commit_file=commit_path.relative_to(root).as_posix(),
+    if "imported_from" in record:
+        origin = record["imported_from"]
+        source_root = _reuse_root(origin)
+        for relative, digest in origin["source_files"].items():
+            source_path = raw_path(source_root, relative)
+            if not source_path.is_file() or file_sha256(source_path) != digest:
+                raise ValueError(f"Reused training source changed: {source_path}")
+        if record["sha256"] != origin["source_files"][record["file"]]:
+            raise ValueError("Imported training bytes differ from their recorded source")
+    record.update(commit_file=f"{split}/{commit_path.name}",
                   commit_sha256=file_sha256(commit_path))
+    return record
+
+
+def _authenticate_reused_training_arrays(root, record, config, residual_threshold):
+    """Check a committed source group without solving or accepting orphan files."""
+    start, stop = record["start"], record["stop"]
+    count, members = stop - start, training_group_size(config)
+    n = config["pde"]["cells_per_axis"] + 1
+    expected_layout = {
+        "log_diffusivity": ((count, members, n, n), "float64"),
+        "state": ((count, members, n, n), "float64"),
+        "innovations": ((count, members, n, n), "float64"),
+        "base_log_diffusivity": ((count, n, n), "float64"),
+        "ids": ((count,), "int64"), "candidate_ids": ((count,), "int64"),
+    }
+    with np.load(root / record["file"], allow_pickle=False) as archive:
+        if set(archive.files) != set(expected_layout) or set(record["arrays"]) != set(expected_layout):
+            raise ValueError("Training reuse source has an incompatible array inventory")
+        arrays = {}
+        for key, (shape, dtype) in expected_layout.items():
+            value = archive[key]
+            if (record["arrays"][key] != {"shape": list(shape), "dtype": dtype}
+                    or value.shape != shape or str(value.dtype) != dtype or not np.isfinite(value).all()):
+                raise ValueError(f"Training reuse source has invalid {key} arrays")
+            arrays[key] = value
+    if not np.array_equal(arrays["ids"], np.arange(start, stop)):
+        raise ValueError("Training reuse source has incorrect accepted slot IDs")
+    if np.any(arrays["candidate_ids"] < 0):
+        raise ValueError("Training reuse source has invalid candidate IDs")
+    states = arrays["state"]
+    if np.any(states[:, :, (0, -1), :]) or np.any(states[:, :, :, (0, -1)]):
+        raise ValueError("Training reuse source has nonzero state boundary values")
+    settings = config["data"]["triple_dataset"]
+    time = settings["train_time"]
+    rho, beta = float(np.exp(-time)), float(np.sqrt(-np.expm1(-2*time)))
+    expected_metadata = {"time": time, "rho": rho, "beta": beta, "rho_applied": True,
+                         "sampling_kind": triple_sampling_kind(config, "train"),
+                         "member_order": triple_member_order(config, "train")}
+    if any(record.get(key) != value for key, value in expected_metadata.items()):
+        raise ValueError("Training reuse source has inconsistent OU metadata")
+    reconstructed = rho*arrays["base_log_diffusivity"][:, None] + beta*arrays["innovations"]
+    tolerance = 64*np.finfo(np.float64).eps*max(1., float(np.max(np.abs(reconstructed))))
+    if not np.allclose(arrays["log_diffusivity"], reconstructed, rtol=0., atol=tolerance):
+        raise ValueError("Training reuse source fails OU reconstruction")
+    quality = record.get("quality", [])
+    if len(quality) != count or any(len(group) != members for group in quality):
+        raise ValueError("Training reuse source has incomplete quality records")
+    for group in quality:
+        for item in group:
+            residual = item.get("absolute_residual", np.inf)
+            if (item.get("converged") is not True or not np.isfinite(residual)
+                    or not 0 <= residual <= residual_threshold):
+                raise ValueError("Training reuse source contains an unqualified state")
+    if "imported_from" not in record:
+        accepted = {}
+        with (root / record["attempts_file"]).open(encoding="utf-8") as ledger:
+            for line in ledger:
+                try:
+                    event = json.loads(line)
+                except json.JSONDecodeError:
+                    continue  # The authenticated summary records interrupted writes.
+                if event.get("event") == "candidate_accepted":
+                    slot, retry, candidate = event["id"], event["retry"], event["candidate_id"]
+                    if (not start <= slot < stop or not 0 <= retry < settings["max_attempts_per_slot"]
+                            or candidate != slot + retry*settings["train_triples"]):
+                        raise ValueError("Training reuse source has inconsistent accepted-candidate provenance")
+                    accepted[slot] = candidate
+        if (set(accepted) != set(range(start, stop)) or not np.array_equal(
+                arrays["candidate_ids"], [accepted[slot] for slot in range(start, stop)])):
+            raise ValueError("Training reuse source candidate IDs disagree with its ledger")
+
+
+def prepare_training_reuse(config, source):
+    """Reuse a byte-identical committed prefix from a frozen complete/partial source.
+
+    The prefix must end at a source shard boundary. Uncommitted files, including
+    complete-looking archives absent from the source manifest, are never accepted.
+    """
+    config = copy.deepcopy(config)
+    root = Path(source).resolve()
+    files = {name: file_sha256(root / name) for name in ("triples_config.input.json", "triples_protocol.json", "triples_manifest.json")}
+    old, protocol_hash, protocol = _authenticated_triple_protocol(root)
+    manifest = _triple_read_json(root / "triples_manifest.json")
+    fingerprint = {"manifest_sha256": files["triples_manifest.json"],
+                   "protocol_sha256": files["triples_protocol.json"], "protocol_hash": protocol_hash}
+    for key in ("seed", "pde", "prior"):
+        if config[key] != old[key]:
+            raise ValueError(f"Training reuse requires identical {key}")
+    if training_group_size(config) != training_group_size(old):
+        raise ValueError("Training reuse requires identical neighbors_per_center")
+    new_data, old_data = config["data"]["triple_dataset"], old["data"]["triple_dataset"]
+    for key in ("training_construction", "train_time", "shard_size", "quality_policy", "max_attempts_per_slot"):
+        if new_data[key] != old_data[key]:
+            raise ValueError(f"Training reuse requires identical {key}")
+    if triple_streams(config)["train"] != protocol["plan"]["streams"]["train"]:
+        raise ValueError("Training reuse requires identical training RNG streams")
+    if new_data["train_triples"] > old_data["train_triples"]:
+        raise ValueError("Training reuse target exceeds the source training group count")
+    source_tasks = set(_triple_tasks(protocol["plan"]))
+    entries = manifest.get("shards", [])
+    records_by_task, counts = {}, {split: 0 for split in split_names(old)}
+    for entry in entries:
+        task = (entry["split"], entry["start"], entry["stop"])
+        if (task not in source_tasks or task in records_by_task
+                or any(isinstance(value, bool) or not isinstance(value, int) for value in task[1:])):
+            raise ValueError("Training reuse source has an invalid or duplicate committed shard")
+        records_by_task[task] = entry
+        counts[task[0]] += task[2] - task[1]
+    if (manifest.get("status") not in ("complete", "partial")
+            or manifest.get("protocol_hash") != protocol_hash or manifest.get("plan") != protocol["plan"]
+            or manifest.get("accepted_triples") != counts
+            or manifest.get("committed_forward_labels") != _committed_label_count(old, counts)
+            or manifest.get("committed_shards") != len(entries) or manifest.get("total_shards") != len(source_tasks)
+            or (manifest["status"] == "complete") != (len(entries) == len(source_tasks))):
+        raise ValueError("Training reuse source has an inconsistent complete/partial manifest")
+    # Matching bounds avoid slicing or rewriting any frozen source label bytes.
+    size, total = new_data["shard_size"], new_data["train_triples"]
+    target_tasks = [("train", start, min(start+size, total)) for start in range(0, total, size)]
+    if any(task not in records_by_task for task in target_tasks):
+        raise ValueError("Training reuse needs a complete committed prefix ending at a source shard boundary")
+    solver = make_solver(old)
+    load_norm = np.linalg.norm(solver._load(solver.forcing)[solver.interior])
+    threshold = max(solver.absolute_tolerance, solver.relative_tolerance*load_norm)
+    records = []
+    for task in target_tasks:
+        record = _triple_verified_record(root, task, protocol_hash)
+        if record is None or records_by_task[task] != {key: value for key, value in record.items() if key != "quality"}:
+            raise ValueError("Training reuse source manifest differs from its committed prefix")
+        if _triple_ledger_summary(_triple_paths(root, *task)[2], protocol_hash, *task) != record.get("attempts"):
+            raise ValueError("Training reuse source attempt ledger differs from its commit")
+        _authenticate_reused_training_arrays(root, record, old, threshold)
+        records.append(records_by_task[task])
+    if any(file_sha256(root / name) != digest for name, digest in files.items()):
+        raise ValueError("Training reuse source metadata changed during authentication")
+    # Original producer/config/manifest fingerprints are preserved, not rewritten.
+    config["training_reuse"] = {"source_root": str(root), "source_fingerprint": fingerprint,
+        "source_files": files, "train_shards": records,
+        "reused_labels": training_group_size(config)*new_data["train_triples"],
+        "local_forward_solves": 0, "mode": "byte_identical_copy_with_original_producer_provenance"}
+    if manifest["status"] == "partial" or new_data["train_triples"] != old_data["train_triples"]:
+        config["training_reuse"]["source_sampling"] = {
+            "source_status": manifest["status"], "train_triples": old_data["train_triples"],
+            "streams": protocol["plan"]["streams"]["train"],
+            "selection": "committed_training_prefix_at_original_shard_boundaries",
+        }
+    return config
+
+
+def _import_training_shard(config, root, protocol_hash, task):
+    reuse = config["training_reuse"]
+    source_root = _reuse_root(reuse)
+    for relative, digest in reuse["source_files"].items():
+        if file_sha256(source_root / relative) != digest:
+            raise ValueError("Training source fingerprint changed after planning")
+    source = next(row for row in reuse["train_shards"] if (row["split"], row["start"], row["stop"]) == task)
+    original = _triple_verified_record(source_root, task, reuse["source_fingerprint"]["protocol_hash"])
+    if source != {key: value for key, value in original.items() if key != "quality"}:
+        raise ValueError("Training source commit differs from the frozen reuse plan")
+    data_path, commit_path, ledger_path = _triple_paths(root, *task)
+    data_path.parent.mkdir(parents=True, exist_ok=True)
+    source_files = dict(reuse["source_files"])
+    source_files.update({source[k]: source[v] for k,v in (("file","sha256"),("commit_file","commit_sha256"),("attempts_file","attempts_sha256"))})
+    provenance = {"source_root": str(source_root), "source_fingerprint": reuse["source_fingerprint"],
+                  "source_files": source_files, "original_attempt_costs": source["attempts"]}
+    if "source_sampling" in reuse:
+        provenance["source_sampling"] = reuse["source_sampling"]
+    temporary = data_path.with_suffix(".import.tmp")
+    shutil.copyfile(source_root / source["file"], temporary)
+    os.replace(temporary, data_path)
+    event = {"event": "training_labels_imported", "protocol_hash": protocol_hash,
+             "split": task[0], "start": task[1], "stop": task[2], "imported_from": provenance}
+    ledger_path.write_text(json.dumps(event, sort_keys=True) + "\n", encoding="utf-8")
+    record = {key: value for key, value in original.items() if key not in ("commit_file", "commit_sha256", "imported_from")}
+    record.update(protocol_hash=protocol_hash, imported_from=provenance,
+                  attempts_sha256=file_sha256(ledger_path),
+                  attempts=_triple_ledger_summary(ledger_path, protocol_hash, *task),
+                  wall_seconds_this_shard_attempt=0.)
+    atomic_write_json(commit_path, record)
+    record.update(commit_file=commit_path.relative_to(root).as_posix(), commit_sha256=file_sha256(commit_path))
     return record
 
 
@@ -467,33 +776,37 @@ def _triple_protocol(config):
     plan = plan_triples(config)
     solver = make_solver(config)
     source_dir = Path(__file__).parent
-    protocol = {"schema_version": 2, "kind": "quality_filtered_NRD_triples",
+    protocol = {"schema_version": 3, "kind": "quality_filtered_NRD_triples",
                 "config": config, "plan": plan, "solver": solver.metadata(),
                 "versions": {"python": platform.python_version(), "numpy": np.__version__, "scipy": scipy.__version__},
                 "code_sha256": {name: file_sha256(source_dir / name) for name in
                                 ("generate_data.py", "data_utility.py", "fem_solver.py")},
                 "candidate_key": "candidate_id = slot_id + retry * split_total; retry=0..max_attempts_per_slot-1",
                 "test_order": ["center", "minus", "plus"],
-                "test_formula": "[a, a-beta*z/2, a+beta*z/2]; no OU drift of the center",
-                "beta": "sqrt(-expm1(-2*t))", "array_order": "C, axes [sample,point,x,y]",
+                "test_formula": "center +/- distance/2 * mass_normalized_prior_direction",
+                "array_order": "C, axes [sample,point,x,y]",
                 "quality_gate": "all three finite states with exact zero boundary, converged=True, 0<=absolute_residual<=max(atol,rtol*norm(load[interior]))"}
     protocol.update(training_construction=config["data"]["triple_dataset"]["training_construction"],
-        split_member_order={split: triple_member_order(config, split) for split in _TRIPLE_SPLITS},
+        split_member_order={split: triple_member_order(config, split) for split in split_names(config)},
         train_formula="[exp(-t)*base+beta*z1, exp(-t)*base+beta*z2, exp(-t)*base+beta*z3]",
-        validation_formula="[a, exp(-t)*a+beta*z1, exp(-t)*a+beta*z2]",
+        validation_formula="three OU neighbors without base; FNO separate independent first neighbors",
         training_base="base_log_diffusivity metadata only; no state label or PDE solve",
         fno_selection="first endpoint of first 3N accepted independent groups; shared with DIOL first N groups")
+    if training_group_size(config) != 3:
+        protocol.update(
+            quality_gate="all group members finite with exact zero boundary, converged=True, 0<=absolute_residual<=max(atol,rtol*norm(load[interior]))",
+            train_formula="[exp(-t)*base+beta*z_j for j=1,...,M]",
+            validation_formula="M OU neighbors without base; FNO separate independent first neighbors",
+            fno_selection="first endpoint of first MN accepted independent groups; shared with DIOL first N groups",
+        )
+    if dataset_arms(config) == ("diol",):
+        protocol.update(validation_formula="M OU neighbors without base; no output-only validation",
+                        fno_selection="not_generated_DIOL_only")
     return protocol
 
 
-def authenticate_completed_triples(data_dir, *, config=None):
-    """Read-only authentication of a complete dataset after code reorganization.
-
-    Historical producer versions and source hashes remain immutable provenance;
-    they do not need to describe the current reader. Scientific conventions,
-    configuration, solver metadata, every shard/commit/ledger and cost accounting
-    must still authenticate. This is never used to resume incomplete generation.
-    """
+def _authenticated_triple_protocol(data_dir, *, config=None):
+    """Authenticate scientific metadata without accepting any label shards."""
     root = Path(data_dir).resolve()
     saved = _triple_read_json(root / "triples_protocol.json")
     historical = saved["protocol"]
@@ -508,8 +821,10 @@ def authenticate_completed_triples(data_dir, *, config=None):
             or any(historical[key] != expected[key] for key in scientific_keys)):
         raise ValueError("Triple configuration or scientific protocol mismatch")
     producer = historical.get("code_sha256", {})
+    # Older manifests also fingerprinted the separate sampling module.
     inventories = ({"triple_dataset.py", "data_utility.py", "fem_solver.py"},
-                   {"generate_data.py", "data_utility.py", "fem_solver.py"})
+                   {"generate_data.py", "data_utility.py", "fem_solver.py"},
+                   {"generate_data.py", "data_utility.py", "fem_solver.py", "heldout.py"})
     if (set(producer) not in inventories or any(
             not isinstance(value, str) or len(value) != 64
             or any(character not in "0123456789abcdef" for character in value)
@@ -521,23 +836,35 @@ def authenticate_completed_triples(data_dir, *, config=None):
         raise ValueError("Invalid historical producer versions")
     if _triple_read_json(root / "triples_config.input.json") != config:
         raise ValueError("Saved triple input configuration disagrees with protocol")
+    return config, protocol_hash, expected
+
+
+def authenticate_completed_triples(data_dir, *, config=None):
+    """Read-only authentication of complete labels after code reorganization.
+
+    Historical producer versions and source hashes remain immutable provenance;
+    scientific metadata, every shard/commit/ledger and cost accounting must agree.
+    This path never resumes incomplete generation.
+    """
+    root = Path(data_dir).resolve()
+    config, protocol_hash, expected = _authenticated_triple_protocol(root, config=config)
     manifest = _triple_read_json(root / "triples_manifest.json")
     plan = expected["plan"]
     tasks = list(_triple_tasks(plan))
-    counts = {split: plan["splits"][split]["triples"] for split in _TRIPLE_SPLITS}
+    counts = {split: plan["splits"][split]["triples"] for split in split_names(config)}
     if (manifest.get("status") != "complete" or manifest.get("protocol_hash") != protocol_hash
             or manifest.get("plan") != plan or manifest.get("accepted_triples") != counts
-            or manifest.get("committed_forward_labels") != 3 * sum(counts.values())
+            or manifest.get("committed_forward_labels") != _committed_label_count(config, counts)
             or manifest.get("committed_shards") != len(tasks)
             or manifest.get("total_shards") != len(tasks)):
         raise ValueError("Read-only reuse requires a complete, authenticated triple manifest")
     entries = manifest.get("shards", [])
     if len(entries) != len(tasks):
         raise ValueError("Complete triple manifest has missing or duplicate shards")
-    for split in _TRIPLE_SPLITS:
+    for split in split_names(config):
         expected_names = {path.name for task in tasks if task[0] == split
                           for path in _triple_paths(root, *task)}
-        actual_names = {path.name for path in (root / split).glob("*") if path.is_file()}
+        actual_names = {path.name for path in raw_path(root, split).glob("*") if path.is_file()}
         if actual_names != expected_names:
             raise ValueError(f"Unexpected or missing files in triple split {split}")
     sums = {key: 0 for key in (
@@ -561,10 +888,10 @@ def authenticate_completed_triples(data_dir, *, config=None):
 
 
 def run_triples(config, output_dir, *, workers=1, max_new_shards=None):
-    """Generate qualified triples, reusing authenticated committed shards.
+    """Generate qualified groups, reusing authenticated committed shards.
 
     Only explicit callers invoke generation; :func:`plan_triples` is read-only.
-    A numerical candidate failure rejects the entire triple. Unexpected errors
+    A numerical candidate failure rejects the entire group. Unexpected errors
     stop this run while preserving committed shards and all flushed attempts.
     """
     plan = plan_triples(config)
@@ -573,6 +900,12 @@ def run_triples(config, output_dir, *, workers=1, max_new_shards=None):
         _triple_integer(max_new_shards, "max_new_shards")
     config = copy.deepcopy(config)
     root = Path(output_dir).resolve()
+    expected_name = case_name(training_group_size(config), config["data"]["ou_time"])
+    if is_main(root) and root.name != expected_name:
+        raise ValueError(f"Use the matching sampling directory {expected_name} or a custom output directory")
+    if (root.name == expected_name and not (root / "triples_protocol.json").exists()
+            and root.with_name(root.name + "_diol").exists()):
+        raise ValueError(f"An existing {root.name}_diol dataset must be migrated before creating {root}")
     protocol = _triple_protocol(config)
     protocol_hash = canonical_hash(protocol)
     tasks = list(_triple_tasks(plan))
@@ -590,7 +923,8 @@ def run_triples(config, output_dir, *, workers=1, max_new_shards=None):
                 raise ValueError("Triple configuration, code, versions, or solver protocol mismatch")
         else:
             if config_path.exists() or manifest_path.exists() or any(
-                    (root / split).exists() and any((root / split).iterdir()) for split in _TRIPLE_SPLITS):
+                    folder.exists() and any(folder.iterdir())
+                    for folder in (raw_path(root, split) for split in split_names(config))):
                 raise ValueError("Existing triple files have no matching triples_protocol.json; refusing to overwrite")
             inverse_path = root / "protocol.json"
             if inverse_path.exists():
@@ -609,21 +943,22 @@ def run_triples(config, output_dir, *, workers=1, max_new_shards=None):
             old_manifest = _triple_read_json(manifest_path)
             if old_manifest.get("protocol_hash") != protocol_hash:
                 raise ValueError("Foreign triple manifest")
-            expected_commit_names = {_triple_paths(root, *task)[1].relative_to(root).as_posix() for task in tasks}
+            expected_commit_names = {f"{task[0]}/{_triple_paths(root, *task)[1].name}" for task in tasks}
             for entry in old_manifest["shards"]:
                 name = entry.get("commit_file")
                 if name not in expected_commit_names:
                     raise ValueError("Manifest names an unexpected shard commit")
-                commit_path = root / name
+                commit_path = raw_path(root, name)
                 if not commit_path.is_file() or file_sha256(commit_path) != entry.get("commit_sha256"):
                     raise ValueError(f"Triple commit checksum mismatch: {commit_path}")
         if not config_path.exists():
             atomic_write_json(config_path, config)
         expected_commits = {_triple_paths(root, *task)[1] for task in tasks}
-        for split in _TRIPLE_SPLITS:
+        for split in split_names(config):
             # Pre-create shared split parents before any Windows worker races.
-            (root / split).mkdir(parents=True, exist_ok=True)
-            for path in (root / split).glob("*.json"):
+            folder = raw_path(root, split)
+            folder.mkdir(parents=True, exist_ok=True)
+            for path in folder.glob("*.json"):
                 if path not in expected_commits:
                     raise ValueError(f"Unexpected shard commit: {path}")
         records, ledgers = {}, {}
@@ -634,7 +969,7 @@ def run_triples(config, output_dir, *, workers=1, max_new_shards=None):
             ledgers[task] = _triple_ledger_summary(_triple_paths(root, *task)[2], protocol_hash, *task)
 
         def publish(error=None):
-            accepted = {split: sum(stop - start for stage, start, stop in records if stage == split) for split in _TRIPLE_SPLITS}
+            accepted = {split: sum(stop - start for stage, start, stop in records if stage == split) for split in split_names(config)}
             counters = {}
             for value in ledgers.values():
                 for key, count in value["solver_counters"].items():
@@ -642,7 +977,8 @@ def run_triples(config, output_dir, *, workers=1, max_new_shards=None):
             audit_keys = ("forward_attempts", "finished_forward_attempts", "passed_point_checks", "failed_point_checks",
                           "accepted_candidate_attempts", "rejected_candidate_attempts", "interrupted_evaluations", "incomplete_log_lines")
             manifest = {"protocol_hash": protocol_hash, "status": "aborted" if error else ("complete" if len(records) == len(tasks) else "partial"),
-                        "plan": plan, "accepted_triples": accepted, "committed_forward_labels": 3 * sum(accepted.values()),
+                        "plan": plan, "accepted_triples": accepted,
+                        "committed_forward_labels": _committed_label_count(config, accepted),
                         "committed_shards": len(records), "total_shards": len(tasks),
                         "attempt_costs": {**{key: sum(value[key] for value in ledgers.values()) for key in audit_keys},
                                           "solver_counters": counters},
@@ -704,23 +1040,54 @@ def run_triples(config, output_dir, *, workers=1, max_new_shards=None):
         return {**result, "new_shards": new_shards, "workers": workers, "output_dir": str(root)}
 
 
+def _existing_generation_config(root, requested):
+    """Reuse the original training metadata only for matching complete datasets.
+
+    The training loss evolved independently of PDE labels. A historical
+    producer may also have copied authenticated training shards. The normal
+    complete-data path still checks all manifests, ledgers and source hashes.
+    """
+    manifest = root / "triples_manifest.json"
+    if not manifest.is_file() or _triple_read_json(manifest).get("status") != "complete":
+        return requested
+    frozen = _triple_read_json(root / "triples_config.input.json")
+    metadata = {"status", "training_plan", "output_dir", "training_reuse"}
+    if ({k: v for k, v in requested.items() if k not in metadata}
+            == {k: v for k, v in frozen.items() if k not in metadata}):
+        return frozen
+    return requested
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, help="Physical protocol (default: nrd_triples.json)")
-    parser.add_argument("--output-dir", type=Path, help="Destination dataset or, with --subsets, subset root")
+    parser.add_argument("--output-dir", type=Path, help="Override the M/t dataset directory or, with --subsets, the subset root")
     mode = parser.add_mutually_exclusive_group()
-    mode.add_argument("--triples", action="store_true", help="Generate quality-controlled training/validation/centered-test triples")
+    mode.add_argument("--triples", action="store_true", help="Generate quality-controlled training/validation groups and centered-test triples")
     mode.add_argument("--subsets", action="store_true", help="Materialize nested equal-label training subsets from saved triples; zero PDE solves")
     mode.add_argument("--verify", action="store_true", help="Independently verify saved triples and write an audit report; zero PDE solves")
-    parser.add_argument("--data-dir", type=Path, help="Source triple dataset for --subsets or --verify (default: data/NRD/data/m3_t2p5e-3)")
-    parser.add_argument("--output", type=Path, help="Report path for --verify (default: data/NRD/checks/m3_t2p5e-3/triples_verification.json)")
+    parser.add_argument("--data-dir", type=Path, help="Source triple dataset for --subsets or --verify (default: data/NRD/data/m3_t2p5e-3_val512_test512_d1e-3)")
+    parser.add_argument("--output", type=Path, help="Report path for --verify (default: data/NRD/checks/m3_t2p5e-3_val512_test512_d1e-3/triples_verification.json)")
     parser.add_argument("--scales", nargs="+", type=float, help="Scales for --subsets (default: 0.25 0.5 1 2)")
     parser.add_argument("--workers", type=int, help="Parallel shard workers for --triples (default: 4)")
+    parser.add_argument("--M", type=int, help="OU group size for --triples, or select and check an existing --subsets dataset")
+    parser.add_argument("--t", type=float, help="OU time for --triples, or select and check an existing --subsets dataset")
+    parser.add_argument("--diol-only", action="store_true", help="Generate only DIOL groups and centered tests; requires --training-labels")
+    parser.add_argument("--training-labels", type=int, help="Total accepted training labels for --diol-only; train groups equal labels/M")
     action = parser.add_mutually_exclusive_group()
     action.add_argument("--generate", action="store_true", help="Explicitly write labels or materialize saved-data subsets")
     action.add_argument("--dry-run", action="store_true", help="Print the plan without creating files (default for generation and subsets; opt-in for verification)")
     parser.add_argument("--max-new-shards", type=int)
+    parser.add_argument("--reuse-training-from", type=Path, help="Copy a committed training prefix from a complete or paused dataset; generate only new held-out labels")
     args = parser.parse_args(argv)
+    if (args.M is not None or args.t is not None) and not (args.triples or args.subsets):
+        parser.error("--M/--t require --triples or --subsets")
+    if (args.diol_only or args.training_labels is not None) and not args.triples:
+        parser.error("--diol-only/--training-labels require --triples")
+    if args.diol_only != (args.training_labels is not None):
+        parser.error("--diol-only and --training-labels must be supplied together")
+    if args.reuse_training_from is not None and (args.verify or args.subsets):
+        parser.error("--reuse-training-from applies only to triple generation/planning")
     if args.verify:
         if (args.generate or args.config is not None or args.scales is not None or args.workers is not None
                 or args.max_new_shards is not None or args.output_dir is not None):
@@ -744,7 +1111,7 @@ def main(argv=None):
         if args.config is not None or args.workers is not None or args.max_new_shards is not None:
             parser.error("--subsets uses saved source configuration; --config/--workers/--max-new-shards do not apply")
         from .data_utility import build_subsets, plan_subsets
-        data_dir = args.data_dir or Path(__file__).resolve().parents[2] / "data/NRD/data/m3_t2p5e-3"
+        data_dir = resolve_data_dir(args.data_dir, M=args.M, t=args.t)
         scales = args.scales if args.scales is not None else (0.25, 0.5, 1, 2)
         operation = build_subsets if args.generate else plan_subsets
         result = operation(data_dir, args.output_dir, scales=scales)
@@ -754,9 +1121,17 @@ def main(argv=None):
         parser.error("--data-dir and --scales require --subsets; --data-dir also accepts --verify")
     if args.workers is not None and not args.triples:
         parser.error("--workers requires --triples")
-    config = load_config(args.config or DEFAULT_CONFIG)
-    output_dir = args.output_dir or Path(config["output_dir"])
+    config = configure_sampling(load_config(args.config or DEFAULT_CONFIG), M=args.M, t=args.t,
+                                diol_only=args.diol_only, training_labels=args.training_labels)
+    if args.reuse_training_from is not None:
+        config = prepare_training_reuse(config, args.reuse_training_from)
+    output_dir = args.output_dir
+    if output_dir is None:
+        output_dir = (Path(config["output_dir"]) if args.config is not None else
+                      resolve_data_dir(M=training_group_size(config), t=config["data"]["ou_time"]))
     if args.generate:
+        if args.config is None and args.reuse_training_from is None:
+            config = _existing_generation_config(output_dir, config)
         result = run_triples(config, output_dir,
                              workers=args.workers if args.workers is not None else 4,
                              max_new_shards=args.max_new_shards)

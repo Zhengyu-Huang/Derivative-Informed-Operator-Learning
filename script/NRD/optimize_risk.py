@@ -31,13 +31,17 @@ if __package__ in (None, ""):
     __package__ = "script.NRD"
 
 from .data_utility import (
-    SUPPORTED_SCALES, GaussianFEMPrior, _exclusive_lock, atomic_write_json,
-    atomic_write_npz, authenticate_dataset, canonical_hash, file_sha256,
-    inclusion_truth, l2_norm_squared, load_config, load_npz, make_solver,
-    normalize_scale, normalize_scales, observation_matrix, scale_label,
-    scaled_triple_count, sensor_coordinates, standard_normal, validate_config,
+    DEFAULT_DATA, SUPPORTED_SCALES, _exclusive_lock, atomic_write_json, atomic_write_npz,
+    authenticate_dataset, canonical_hash, file_sha256, GaussianFEMPrior, inclusion_truth,
+    l2_norm_squared, load_config, load_npz, make_solver, normalize_scale, normalize_scales,
+    observation_matrix, relocate_records, saved_path, scale_label, scaled_triple_count,
+    sensor_coordinates, standard_normal, validate_config,
 )
 from .generate_data import generate_inverse_observations
+from .train_utility import (
+    REFERENCE_POINT, comparison_training_config, model_root, resolve_model_roots,
+    selection_metadata, validate_algorithm,
+)
 
 
 # Newton-CG implementation
@@ -721,7 +725,7 @@ def read_completed_result(root, config, settings, data, initial_points, solver, 
 # Eight-start PDE reference
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
-DEFAULT_DATA_DIR = PROJECT_ROOT / "data/NRD/data/m3_t2p5e-3"
+DEFAULT_DATA_DIR = DEFAULT_DATA
 OUTPUT_NAME = "optimize_risk_newton_cg_8starts"
 N_STARTS = 8
 START_STREAM = 42
@@ -1026,8 +1030,7 @@ def run_optimization(config, data_dir=DEFAULT_DATA_DIR, output_dir=None, *,
 
 # Surrogate ensemble search and frozen-candidate verification
 
-DEFAULT_DATA = DEFAULT_DATA_DIR
-DEFAULT_OUTPUT = DEFAULT_DATA / "optimization_map_x0.25_x0.5_x1_x2_8starts"
+DEFAULT_OUTPUT = DEFAULT_DATA / "optimization_map_8starts"
 SEEDS = tuple(range(20260920, 20260925))
 SCALES = (0.25, 0.5, 1, 2)
 ARMS = ("output", "diol")
@@ -1061,7 +1064,7 @@ def _group_identity(group):
 def _default_output(data_dir, scales):
     """Give each selected cohort an explicit result directory."""
     scales = tuple(sorted(normalize_scales(scales)))
-    suffix = "_" + "_".join(f"x{scale_label(scale)}" for scale in scales)
+    suffix = "" if scales == SCALES else "_" + "_".join(f"x{scale_label(scale)}" for scale in scales)
     return Path(data_dir).resolve() / f"optimization_map{suffix}_8starts"
 
 
@@ -1101,6 +1104,17 @@ def _check_frozen_cohort(protocol, frozen):
                      "Formal frozen members must have 500 training epochs")
             if protocol["formal_experiment"]:
                 _check_formal_budget(training, scale, arm)
+            identity = validate_algorithm(training, arm)
+            selection = protocol.get("model_selection")
+            if selection is not None:
+                _require(selection.get("linearization_point") == REFERENCE_POINT, "Unexpected DIOL evaluation point")
+                expected_identity = selection["arms"][arm]
+                _require(all(expected_identity[key] == value for key, value in identity.items())
+                         and member.get("model_selection") == expected_identity,
+                         "Frozen member algorithm differs from the selected model cohort")
+                expected_path = Path(expected_identity["training_root"]) / group / f"seed{member['seed']}" / "best.pt"
+                _require(Path(member["file"]).resolve() == expected_path.resolve(),
+                         "Frozen member path differs from the selected model root")
 
 
 def _json(path):
@@ -1289,22 +1303,28 @@ def _reference(data_dir, reference_dir):
     return config, data, solver, prior, initial, H, pde_map, identity
 
 
-def _training_inventory(training_dir, groups, data_dir, smoke):
+def _training_inventory(training_dir, groups, data_dir, smoke, *, baseline_training_dir=None):
     # The original source fingerprint remains the scientific dataset identity
     # after materialization, so historical completed checkpoints remain valid.
     _, _, fingerprint = authenticate_dataset(data_dir)
+    training_dir, baseline_training_dir = resolve_model_roots(
+        data_dir, training_dir, baseline_training_dir)
+    selection = selection_metadata(training_dir, baseline_training_dir)
     inventory = {}
+    comparison_config = None
     for group in groups:
         scale, arm = _group_identity(group)
         members = []
+        group_configuration = None
         for seed in SEEDS:
-            root = training_dir / f"x{scale_label(scale)}" / arm / f"seed{seed}"
+            root = model_root(arm, training_dir, baseline_training_dir) / f"x{scale_label(scale)}" / arm / f"seed{seed}"
             metrics, envelope = _json(root / "metrics.json"), _json(root / "protocol.json")
             protocol = envelope["protocol"]
             digest = canonical_hash(protocol)
             _require(envelope.get("protocol_hash") == digest == metrics.get("protocol_hash"), f"Training protocol mismatch: {root}")
             _require(normalize_scale(protocol.get("scale")) == scale and protocol.get("arm") == arm
                      and protocol.get("seed") == seed, f"Wrong member identity: {root}")
+            validate_algorithm(protocol, arm)
             epochs = protocol.get("epochs")
             _require(metrics.get("status") == "complete" and metrics.get("epochs") == epochs
                      and metrics.get("completed_epochs") == epochs and isinstance(epochs, int) and epochs > 0,
@@ -1312,10 +1332,26 @@ def _training_inventory(training_dir, groups, data_dir, smoke):
             _require(smoke or epochs == 500, f"Formal search requires 500 training epochs: {root}")
             if not smoke:
                 _check_formal_budget(protocol, scale, arm)
+            member_configuration = {"training_config": {key: value for key, value in
+                protocol.get("training_config", {}).items() if key != "scales"},
+                **{key: protocol.get(key) for key in
+                   ("normalization", "epochs", "training_samples", "training_forward_labels", "steps_per_epoch")}}
+            if group_configuration is None:
+                group_configuration = member_configuration
+            else:
+                _require(member_configuration == group_configuration,
+                         "Ensemble members use different training configurations or normalization")
+            current_config = comparison_training_config(protocol.get("training_config", {}))
+            if comparison_config is None:
+                comparison_config = current_config
+            else:
+                _require(current_config == comparison_config,
+                         "Comparison members use different architecture or training hyperparameters")
             _require(protocol.get("dataset_fingerprint") == fingerprint, f"Member trained on different data: {root}")
             _require(metrics.get("best_checkpoint") == "best.pt", f"Unexpected checkpoint name: {root}")
             checkpoint = _authenticate(root / "best.pt", metrics.get("best_checkpoint_sha256"))
             members.append({"seed": seed, "file": str(checkpoint), "sha256": metrics["best_checkpoint_sha256"],
+                            "model_selection": selection["arms"][arm],
                             "protocol_hash": digest, "protocol": protocol,
                             "metrics_file": str(root / "metrics.json"), "metrics_sha256": file_sha256(root / "metrics.json")})
         inventory[group] = members
@@ -1509,14 +1545,21 @@ def _read_freeze(root):
             _authenticate(_relative_path(root, filename), fingerprint)
     for members in protocol["members"].values():
         for member in members:
-            _authenticate(member["file"], member["sha256"])
-            _authenticate(member["metrics_file"], member["metrics_sha256"])
+            _authenticate(saved_path(member["file"]), member["sha256"])
+            _authenticate(saved_path(member["metrics_file"]), member["metrics_sha256"])
     return protocol, frozen, freeze_envelope["freeze_hash"]
 
 
 def read_frozen_candidates(output_dir=DEFAULT_OUTPUT):
-    """Authenticate all frozen search artifacts without running models or PDEs."""
+    """Authenticate the files and return the original, hash-bound protocol."""
     return _read_freeze(Path(output_dir).resolve())
+
+
+def local_search_protocol(protocol):
+    """Resolve the paths of an authenticated search for comparisons on this machine."""
+    training = (protocol.get("model_selection") or {}).get("training_root")
+    legacy = bool(training and saved_path(training) != Path(training))
+    return relocate_records(protocol, legacy=legacy)
 
 
 def read_true_validation(output_dir=DEFAULT_OUTPUT):
@@ -1551,14 +1594,16 @@ def read_true_validation(output_dir=DEFAULT_OUTPUT):
     return report
 
 
-def search(data_dir=DEFAULT_DATA, output_dir=None, *, training_dir=None, reference_dir=None,
+def search(data_dir=DEFAULT_DATA, output_dir=None, *, training_dir=None, baseline_training_dir=None,
+           reference_dir=None,
            scales=SCALES, arms=ARMS, device="cpu", maxiter=300, gtol=1e-6, allow_incomplete_training=False,
            max_new_starts=None, progress=True):
     smoke = bool(allow_incomplete_training)
     selected_cohort, expected = _cohort(scales, arms, formal=not smoke)
     data_dir = Path(data_dir).resolve()
     root = Path(output_dir).resolve() if output_dir is not None else _default_output(data_dir, selected_cohort["scales"])
-    training_dir = Path(training_dir).resolve() if training_dir else data_dir / "training"
+    training_dir, baseline_training_dir = resolve_model_roots(
+        data_dir, training_dir, baseline_training_dir)
     reference_dir = Path(reference_dir).resolve() if reference_dir else data_dir / "optimize_risk_newton_cg_8starts"
     _require(root != data_dir and root not in data_dir.parents and root != reference_dir,
              "Search output must be separate from inverse/reference inputs")
@@ -1570,11 +1615,13 @@ def search(data_dir=DEFAULT_DATA, output_dir=None, *, training_dir=None, referen
     _require(not smoke or (output_dir is not None and root != DEFAULT_OUTPUT.resolve()),
              "Smoke searches require a separate explicit output directory")
     config, data, solver, prior, initial, H, _, identity = _reference(data_dir, reference_dir)
-    members, fingerprint = _training_inventory(training_dir, expected, data_dir, smoke)
+    members, fingerprint = _training_inventory(training_dir, expected, data_dir, smoke,
+        baseline_training_dir=baseline_training_dir)
     settings = _surrogate_settings(maxiter, gtol)
     protocol = {"schema_version": 1, "kind": "NRD_surrogate_MAP_ensembles", "config": config,
                 "formal_experiment": not smoke, "selected_cohort": selected_cohort, "risk": 0,
                 "expected_groups": expected, "members": members,
+                "model_selection": selection_metadata(training_dir, baseline_training_dir),
                 "dataset_fingerprint": fingerprint, "reference": identity, "optimization_settings": settings,
                 "device": str(torch.device(device)), "source_sha256": _source_hashes(),
                 "versions": {"python": platform.python_version(), "numpy": np.__version__, "torch": torch.__version__}}
@@ -1585,9 +1632,12 @@ def search(data_dir=DEFAULT_DATA, output_dir=None, *, training_dir=None, referen
     with _exclusive_lock(root):
         if (root / "all_candidates_frozen.json").exists():
             saved, _, _ = _read_freeze(root)
+            saved = local_search_protocol(saved)
             _require_standard_map(saved)
             for key in ("config", "formal_experiment", "expected_groups", "members", "dataset_fingerprint", "reference", "optimization_settings"):
                 _require(saved.get(key) == protocol[key], f"Completed search {key} differs from the requested cohort")
+            _require(saved.get("model_selection") == protocol.get("model_selection"),
+                     "Completed search model selection differs from the requested cohort")
             # A complete historical run is read-only: today's device/source
             # versions must not be substituted into its frozen provenance.
             return {"status": "frozen", "new_starts": 0, "output_dir": str(root), "pde_forward_solves": 0,
@@ -1641,13 +1691,13 @@ def verify(output_dir=None, *, progress=True):
     root = Path(output_dir).resolve() if output_dir is not None else _default_output(DEFAULT_DATA, SCALES)
     protocol, frozen, freeze_hash = _read_freeze(root)
     _require_standard_map(protocol)
-    reference = protocol["reference"]
+    reference = relocate_records(protocol["reference"])
     config, data, solver, prior, _, H, pde_map, identity = _reference(Path(reference["data_dir"]), Path(reference["reference_dir"]))
     _require(identity == reference, "Reference observations, initial points, or PDE MAP changed after search")
     validation = root / "true_validation"
     if (validation / "report.json").exists():
         return read_true_validation(root)
-    validation_protocol = {"freeze_hash": freeze_hash, "reference": identity, "source_sha256": _source_hashes(),
+    validation_protocol = {"freeze_hash": freeze_hash, "reference": protocol["reference"], "source_sha256": _source_hashes(),
                            "selection_is_immutable": True, "formal_experiment": protocol["formal_experiment"], "risk": 0}
     validation_digest = canonical_hash(validation_protocol)
     records = {}
@@ -1727,7 +1777,7 @@ def _write_once_json(path, value):
         atomic_write_json(path, value)
 
 
-DEFAULT_MEMBER_PREDICTIONS = DEFAULT_DATA / "member_predictions_at_ensemble_map_x0.25_x0.5_x1_x2"
+DEFAULT_MEMBER_PREDICTIONS = DEFAULT_DATA / "member_predictions_at_ensemble_map"
 
 
 def _member_prediction_inputs(result_dirs):
@@ -1740,6 +1790,8 @@ def _member_prediction_inputs(result_dirs):
     for name in roots:
         root = Path(name)
         protocol, frozen, freeze_hash = read_frozen_candidates(root)
+        source_digest = canonical_hash(protocol)
+        protocol = local_search_protocol(protocol)
         validation = read_true_validation(root)
         _require(_protocol_risk(protocol) == 0, "Member predictions require a frozen risk-0 ensemble MAP")
         reference = protocol["reference"]
@@ -1775,7 +1827,7 @@ def _member_prediction_inputs(result_dirs):
                      "Member prediction and saved PDE inputs differ")
             members = protocol["members"][group]
             _require([member["seed"] for member in members] == list(SEEDS), "Member predictions require the five fixed seeds")
-            groups[group] = {"source_root": str(root), "source_protocol_hash": canonical_hash(protocol),
+            groups[group] = {"source_root": str(root), "source_protocol_hash": source_digest,
                 "source_protocol_sha256": file_sha256(root / "protocol.json"),
                 "source_freeze_sha256": file_sha256(root / "all_candidates_frozen.json"), "freeze_hash": freeze_hash,
                 "source_validation_protocol_sha256": file_sha256(root / "true_validation/protocol.json"),
@@ -1898,6 +1950,12 @@ def _member_prediction_report(protocol, digest, groups):
     return {**report, "report_hash": canonical_hash(report)}
 
 
+def _local_prediction_specification(protocol):
+    specification = protocol["specification"]
+    legacy = any(saved_path(path) != Path(path) for path in specification["source_roots"])
+    return relocate_records(specification, legacy=legacy)
+
+
 def read_member_predictions(output_dir):
     """Authenticate saved member predictions and statistics without model/PDE calls."""
     root = Path(output_dir).resolve()
@@ -1906,8 +1964,9 @@ def read_member_predictions(output_dir):
     _require(digest == canonical_hash(protocol)
              and protocol.get("kind") == "NRD_member_predictions_at_frozen_ensemble_MAP"
              and protocol.get("schema_version") == 1, "Invalid member prediction protocol")
-    specification, contexts = _member_prediction_inputs(protocol["specification"]["source_roots"])
-    _require(specification == protocol["specification"], "Frozen member prediction inputs changed")
+    saved = _local_prediction_specification(protocol)
+    specification, contexts = _member_prediction_inputs(saved["source_roots"])
+    _require(specification == saved, "Frozen member prediction inputs changed")
     groups = {group: _read_member_prediction_group(root, group, context, digest)
               for group, context in contexts.items()}
     report = _json(root / "report.json")
@@ -1932,7 +1991,7 @@ def export_member_predictions(result_dirs, output_dir, *, device="cpu", progress
              "Prediction output must be separate from frozen result and checkpoint directories")
     if (root / "report.json").exists():
         protocol, report = read_member_predictions(root)
-        _require(protocol["specification"] == specification, "Completed prediction export uses different inputs")
+        _require(_local_prediction_specification(protocol) == specification, "Completed prediction export uses different inputs")
         return report
     _require(device.type != "cuda" or torch.cuda.is_available(), "CUDA is unavailable")
     protocol = {"schema_version": 1, "kind": "NRD_member_predictions_at_frozen_ensemble_MAP",
@@ -2003,6 +2062,7 @@ def build_parser():
     search_parser.add_argument("--output-root", "--output-dir", dest="output_dir", type=Path,
                                help="Default: selected cohort's optimization_map directory under DATA_DIR")
     search_parser.add_argument("--training-root", "--training-dir", dest="training_dir", type=Path)
+    search_parser.add_argument("--baseline-training-root", "--baseline-training-dir", dest="baseline_training_dir", type=Path)
     search_parser.add_argument("--reference-dir", type=Path)
     search_parser.add_argument("--scales", type=lambda value: normalize_scale(float(value)), nargs="+", default=list(SCALES),
                                help="Default cohort: 0.25 0.5 1 2")
@@ -2052,12 +2112,15 @@ def main(argv=None):
         if dry_run:
             cohort, groups = _cohort(args["scales"], args["arms"], formal=not args["allow_incomplete_training"])
             settings = _surrogate_settings(args["maxiter"], args["gtol"])
+            training_dir, baseline_training_dir = resolve_model_roots(
+                args["data_dir"], args["training_dir"], args["baseline_training_dir"])
             result = {"command": command, "planning_only": True, "inputs_authenticated": False,
                       "selected_cohort": cohort, "groups": groups, "starts_per_group": 8,
                       "total_starts": 8 * len(groups), "ensemble_size": 5,
                       "optimization_settings": settings,
                       "output_dir": str(Path(args["output_dir"] or _default_output(args["data_dir"], cohort["scales"])).resolve()),
-                      "training_dir": str(Path(args["training_dir"] or Path(args["data_dir"]) / "training").resolve()),
+                      "training_dir": str(training_dir),
+                      "model_selection": selection_metadata(training_dir, baseline_training_dir),
                       "pde_forward_solves": 0, "models_loaded": False}
         else:
             result = search(**args)

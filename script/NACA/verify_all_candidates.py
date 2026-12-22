@@ -15,7 +15,7 @@ from pathlib import Path
 import numpy as np
 
 from . import optimize_risk as core
-from .data_utility import (SU2EndpointRunner, _last_match, _read_numeric_csv,
+from .data_utility import (SU2EndpointRunner, saved_path, _last_match, _read_numeric_csv,
                            canonicalize_surface, pressure_force_coefficients,
                            pressure_moment_coefficient)
 
@@ -179,6 +179,9 @@ def _group_result(output, scale, arm, records, search_hash):
         raise ValueError("True selection requires all eight ordered endpoints")
     selected = select_candidate(records)
     return {"scale": scale, "arm": arm, "sample_size": 3072 * scale,
+            **{key: records[0]["fingerprint"][key] for key in
+               ("linearization_point", "algorithm_version", "training_root")
+               if key in records[0].get("fingerprint", {})},
             "source_search_sha256": search_hash, "candidates": records,
             "candidate_files": [{"file": f"x{scale}/{arm}/start_{row['start_index']:02d}/result.json",
                                   "sha256": core._sha256(output / f"x{scale}" / arm / f"start_{row['start_index']:02d}" / "result.json")}
@@ -190,8 +193,15 @@ def _group_result(output, scale, arm, records, search_hash):
             "selected_candidate": selected}
 
 
-def _prepare(data_root, search_root):
-    inputs = core.prepare_inputs(data_root)
+def _candidate_fingerprint(plan, plan_hash, scale, arm, record, search_hash):
+    return {"scale": scale, "arm": arm, "start_index": record["start_index"],
+            "plan_sha256": plan_hash, "source_search_sha256": search_hash,
+            "physical_design_variables": record["physical_design_variables"],
+            **(plan["model_selection"]["arms"][arm] if "model_selection" in plan else {})}
+
+
+def _prepare(data_root, search_root, **model_selection):
+    inputs = core.prepare_inputs(data_root, **model_selection)
     frozen = core._load_frozen(search_root, inputs)
     limits = inputs.config["optimization"]["constraints"]
     if (limits["CL_min"] != .327 or limits["CMz_min"] != 0
@@ -212,11 +222,13 @@ def _prepare(data_root, search_root):
             "physical_bound": .0025, "physical_margin_tolerance": TOLERANCE,
             "groups": len(core.SCALES) * len(core.ARMS), "candidates_per_group": 8,
             "searches": frozen["searches"],
-            "selection": "minimum (true SU2 drag,start_index) among all quality-passing physically feasible endpoints"}
+            "selection": "minimum (true SU2 drag,start_index) among all quality-passing physically feasible endpoints",
+            **({"model_selection": inputs.model_selection}
+               if getattr(inputs, "model_selection", None) is not None else {})}
     return inputs, runner, plan
 
 
-def _completed_report(data_root, search_root, output, runner, current_plan):
+def _completed_report(data_root, search_root, output, runner, current_plan, **model_selection):
     """Audit an already complete experiment without rewriting its provenance.
 
     Implementation hashes identify the code that produced the saved evidence.
@@ -235,9 +247,17 @@ def _completed_report(data_root, search_root, output, runner, current_plan):
                    or any(char not in "0123456789abcdef" for char in value)
                    for value in implementation.values())):
         raise ValueError("Completed verification lacks its recorded implementation hashes")
-    scientific = lambda plan: {key: value for key, value in plan.items()
-                               if key != "implementation_sha256"}
-    if scientific(recorded_plan) != scientific(current_plan):
+    # Compare current locations, then use the untouched recorded plan to
+    # authenticate the original candidate fingerprints and report bytes.
+    def scientific(plan):
+        return {key: value for key, value in plan.items() if key != "implementation_sha256"}
+
+    recorded = scientific(recorded_plan)
+    if "search_root" in recorded:
+        recorded["search_root"] = str(saved_path(recorded["search_root"]))
+    if "model_selection" in recorded:
+        recorded["model_selection"] = core.local_model_selection(recorded["model_selection"])
+    if recorded != scientific(current_plan):
         raise ValueError("Completed verification inputs differ from the frozen plan")
     plan_hash = core._sha256(output / "plan.json")
     groups = {}
@@ -252,9 +272,7 @@ def _completed_report(data_root, search_root, output, runner, current_plan):
             records = core._read_json(search_path)["records"]
             candidates = report["groups"][str(scale)][arm]["candidates"]
             for record, candidate in zip(records, candidates, strict=True):
-                fingerprint = {"scale": scale, "arm": arm, "start_index": record["start_index"],
-                               "plan_sha256": plan_hash, "source_search_sha256": search_hash,
-                               "physical_design_variables": record["physical_design_variables"]}
+                fingerprint = _candidate_fingerprint(recorded_plan, plan_hash, scale, arm, record, search_hash)
                 _validate_result(output, runner, candidate, fingerprint, record)
             groups[str(scale)][arm] = _group_result(output, scale, arm, candidates, search_hash)
             candidate_count += len(candidates)
@@ -262,23 +280,30 @@ def _completed_report(data_root, search_root, output, runner, current_plan):
                        "physical_margin_tolerance": TOLERANCE, "group_count": current_plan["groups"],
                        "candidate_count": candidate_count, "selection": current_plan["selection"],
                        "test_set_used_for_selection": False,
-                       "surrogate_or_optimizer_success_required": False, "groups": groups}
+                       "surrogate_or_optimizer_success_required": False, "groups": groups,
+                       **({"model_selection": recorded_plan["model_selection"]} if "model_selection" in recorded_plan else {})}
     if report != expected_report:
         raise ValueError("Completed verification report differs from its audited candidates and selection plan")
-    if _prepare(data_root, search_root)[2] != current_plan:
+    if _prepare(data_root, search_root, **model_selection)[2] != current_plan:
         raise ValueError("Frozen inputs changed during completed verification audit")
     return report
 
 
-def verify_all(data_root: Path, search_root: Path, output_root: Path | None = None):
+def verify_all(data_root: Path, search_root: Path, output_root: Path | None = None, *,
+               training_root: Path | None = None, baseline_training_root: Path | None = None,
+               dt_training_root: Path | None = None,
+               linearization_point: str = core.CHORD_POINT, verify_only: bool = False):
     data_root, search_root = Path(data_root).resolve(), Path(search_root).resolve()
-    output = (Path(output_root) if output_root is not None else data_root / OUTPUT_NAME).resolve()
+    output = (Path(output_root) if output_root is not None else search_root.parent / OUTPUT_NAME).resolve()
     if (output == data_root or not output.is_relative_to(data_root)
             or output == search_root or output.is_relative_to(search_root) or search_root.is_relative_to(output)):
         raise ValueError("Use a separate all-candidate output directory inside the data cohort")
-    inputs, runner, plan = _prepare(data_root, search_root)  # Global freeze barrier, before SU2.
-    if (output / "selection_report.json").is_file():
-        return _completed_report(data_root, search_root, output, runner, plan)
+    model_selection = dict(training_root=training_root, baseline_training_root=baseline_training_root,
+                           linearization_point=linearization_point,
+                           **({"dt_training_root": dt_training_root} if dt_training_root is not None else {}))
+    inputs, runner, plan = _prepare(data_root, search_root, **model_selection)  # Before SU2.
+    if verify_only or (output / "selection_report.json").is_file():
+        return _completed_report(data_root, search_root, output, runner, plan, **model_selection)
     counters = {"solver_calls_this_invocation": 0, "resumed_results": 0, "reused_uncommitted_successes": 0}
     records, groups = [], {}
 
@@ -307,20 +332,20 @@ def verify_all(data_root: Path, search_root: Path, output_root: Path | None = No
                         current = {"scale": scale, "arm": arm, "start_index": record["start_index"]}
                         status("running", current)
                         print(f"SU2 x{scale} {arm} {record['start_index']+1}/8; completed {len(records)}/{8*plan['groups']}", flush=True)
-                        fingerprint = {**current, "plan_sha256": plan_hash, "source_search_sha256": group_hash,
-                                       "physical_design_variables": record["physical_design_variables"]}
+                        fingerprint = _candidate_fingerprint(plan, plan_hash, scale, arm, record, group_hash)
                         result = _run_candidate(output, runner, fingerprint, record, counters)
                         candidates.append(result)
                         records.append(result)
                     groups[str(scale)][arm] = _group_result(output, scale, arm, candidates, group_hash)
             # Reauthenticate source models, frozen searches, code and solver assets.
-            if _prepare(data_root, search_root)[2] != plan:
+            if _prepare(data_root, search_root, **model_selection)[2] != plan:
                 raise ValueError("Frozen inputs changed during all-candidate verification")
             report = {"schema_version": 1, "status": "complete", "plan_sha256": plan_hash,
                       "physical_margin_tolerance": TOLERANCE, "group_count": plan["groups"],
                       "candidate_count": len(records), "selection": plan["selection"],
                       "test_set_used_for_selection": False, "surrogate_or_optimizer_success_required": False,
-                      "groups": groups}
+                      "groups": groups,
+                      **({"model_selection": plan["model_selection"]} if "model_selection" in plan else {})}
             core._write_once(output / "selection_report.json", report)
             status("complete")
             return report
@@ -331,11 +356,22 @@ def verify_all(data_root: Path, search_root: Path, output_root: Path | None = No
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--data-root", type=Path, required=True)
-    parser.add_argument("--search-root", type=Path, required=True)
+    parser.add_argument("--data-root", type=Path, default=core.DEFAULT_DATA_ROOT)
+    parser.add_argument("--search-root", type=Path, help="Default: DATA_ROOT/optimization_risk_8starts_3sigma")
+    parser.add_argument("--verify-only", action="store_true",
+                        help="Audit a completed selection without writing files or launching SU2")
     parser.add_argument("--output-root", type=Path)
+    parser.add_argument("--training-root", type=Path)
+    parser.add_argument("--baseline-training-root", type=Path)
+    parser.add_argument("--dt-training-root", type=Path)
+    parser.add_argument("--linearization-point", choices=core.LINEARIZATION_POINTS, default=core.CHORD_POINT)
     args = parser.parse_args(argv)
-    report = verify_all(args.data_root, args.search_root, args.output_root)
+    search_root = args.search_root or args.data_root / core.DEFAULT_OUTPUT_ROOT.name
+    report = verify_all(args.data_root, search_root, args.output_root,
+                        training_root=args.training_root, baseline_training_root=args.baseline_training_root,
+                        **({"dt_training_root": args.dt_training_root} if args.dt_training_root is not None else {}),
+                        **({"verify_only": True} if args.verify_only else {}),
+                        linearization_point=args.linearization_point)
     print(json.dumps({"groups": report["group_count"], "candidates": report["candidate_count"]}))
 
 

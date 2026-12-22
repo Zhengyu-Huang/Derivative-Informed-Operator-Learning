@@ -7,7 +7,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from script.NACA.data_utility import SU2EndpointRunner, _local_pair_samples, _three_neighbor_samples, _shape_basis, load_config
+from script.NACA.data_utility import SU2EndpointRunner, _three_neighbor_samples, _shape_basis, load_config
 from script.NACA import generate_data
 from script.NACA.generate_data import centered_samples, prepare_heldout
 
@@ -15,41 +15,16 @@ from script.NACA.generate_data import centered_samples, prepare_heldout
 REPOSITORY_ROOT = Path(__file__).resolve().parents[3]
 
 
-def test_local_ou_neighbors_are_reproducible_and_in_box():
-    parameters = dict(count=8, dimension=38, bound=0.005,
-                      rho=np.exp(-0.00125),
-                      beta=np.sqrt(-np.expm1(-0.0025)),
-                      seed=20261020, secondary_seed=21261023)
-    first = _local_pair_samples(**parameters)
-    second = _local_pair_samples(**parameters)
-    for suffix in ("center", "minus", "plus"):
-        amplitude = first[f"amplitude_{suffix}"]
-        assert amplitude.shape == (8, 38)
-        assert np.max(np.abs(amplitude)) < 0.005
-        np.testing.assert_array_equal(amplitude, second[f"amplitude_{suffix}"])
-    # The two branches use different innovations, not antithetic signs.
-    assert not np.array_equal(first["innovation_minus"], first["innovation_plus"])
-    np.testing.assert_allclose(first["latent_minus"],
-                               parameters["rho"] * first["latent_center"]
-                               + parameters["beta"] * first["innovation_minus"])
-    np.testing.assert_allclose(first["latent_plus"],
-                               parameters["rho"] * first["latent_center"]
-                               + parameters["beta"] * first["innovation_plus"])
-
-
 def test_fresh_recipe_and_hicks_henne_basis():
-    config = load_config(REPOSITORY_ROOT / "data" / "NACA" / "config.input.json")
+    config = load_config(REPOSITORY_ROOT / "script/NACA/configs/naca_normalized_test.json")
     assert config["data"]["local_pair_triples"] == {"train": 8192, "validation": 512}
-    assert config["data"]["centered_triples"] == {"test": 64}
+    assert config["data"]["centered_triples"] == {"test": 512}
     assert config["large_generation"]["candidate_pool_size"] == 16384
     assert 3 * config["data"]["local_pair_triples"]["train"] == 24576
     assert config["training_neighbors_without_base"]["fno_points"] == 24576
     assert config["training_neighbors_without_base"]["time"] == .0025
-    assert config["local_pair_triple_transport"]["time"] == .00125
     assert config["training"]["methods"] == ["diol", "diol_dt", "output"]
-    assert (config["local_pair_triple_transport"]["validation_scramble_seed"]
-            + config["local_pair_triple_transport"]["split_seed_offsets"]["validation"]
-            == 20261021)
+    assert config["heldout_protocol"]["test_distance"] == .001
     basis = _shape_basis(config)
     assert basis.shape == (38, 3, 256)
     assert np.all(basis[:19, 0] == 0)  # First 19 parameters act on the lower surface.
@@ -76,7 +51,7 @@ def test_three_neighbors_use_same_latent_base_and_three_distinct_innovations():
 
 
 def test_rendered_su2_case_uses_recipe_physics_not_template_defaults(tmp_path: Path):
-    config = load_config(REPOSITORY_ROOT / "data" / "NACA" / "config.input.json")
+    config = load_config(REPOSITORY_ROOT / "script/NACA/configs/naca_normalized_test.json")
     template = tmp_path / "case.cfg"
     template.write_text(
         "SOLVER= NAVIER_STOKES\nMACH_NUMBER= 0.5\nAOA= 0\n"
@@ -102,7 +77,7 @@ def test_rendered_su2_case_uses_recipe_physics_not_template_defaults(tmp_path: P
 
 def test_centered_test_plan_is_deterministic_and_symmetric():
     args = dict(count=128, dimension=38, bound=0.005,
-                beta=np.sqrt(-np.expm1(-0.01)), seed=20261022)
+                test_distance=.001, seed=20261022)
     first = centered_samples(**args)
     second = centered_samples(**args)
     for key in first:
@@ -114,70 +89,16 @@ def test_centered_test_plan_is_deterministic_and_symmetric():
     assert first["inside_bounds"].sum() >= 64
 
 
-def test_fresh_heldouts_have_required_fields_and_resume_by_hash(tmp_path: Path):
-    config = load_config(REPOSITORY_ROOT / "data" / "NACA" / "config.input.json")
-    config["data"]["local_pair_triples"]["validation"] = 2
-    config["data"]["centered_triples"]["test"] = 2
-    config_path = tmp_path / "config.input.json"
-    config_path.write_text(json.dumps(config), encoding="utf-8")
-    basis = _shape_basis(config)
-    baseline = np.zeros((3, 256))
-    baseline[0] = 0.06
-    baseline[1] = -0.06
-    baseline[2] = np.linspace(0, 1, 256)
-
-    class FakeRunner:
-        dimension = 38
-        residual_limit = -8.0
-
-        def __init__(self):
-            self.calls = 0
-
-        def run(self, amplitude: np.ndarray, _path: Path):
-            self.calls += 1
-            geometry = baseline + np.einsum("d,dcp->cp", amplitude, basis)
-            pressure = np.ones((2, 256)) * (0.5 + amplitude.sum())
-            return SimpleNamespace(
-                geometry=geometry, pressure=pressure,
-                lift=0.33, drag=0.02, moment_z=0.01,
-                maximum_thickness=float((geometry[0] - geometry[1]).max()),
-                residual_log10=-9.0, iterations=50, wall_seconds=1.0,
-            )
-
-    runner = FakeRunner()
-    source_hashes = {"mesh": "a", "template": "b", "SU2_CFD": "c", "SU2_DEF": "d"}
-    kwargs = dict(config=config, output=tmp_path, runner=runner, basis=basis,
-                  bound=0.005, config_path=config_path, source_hashes=source_hashes)
-    first = prepare_heldout(**kwargs, baseline_holder={})
-    assert runner.calls == 12
-    assert first["validation"]["seed"] == 20261021
-    assert first["test"]["seed"] == 20261022
-    with np.load(tmp_path / "validation.npz") as validation:
-        assert validation["geometry_center"].shape == (2, 3, 256)
-    with np.load(tmp_path / "test.npz") as test:
-        assert test["geometry_center"].shape == (2, 3, 256)
-        np.testing.assert_allclose(
-            test["direction_center"],
-            (test["geometry_plus"] - test["geometry_minus"]) / float(test["beta"]),
-        )
-        np.testing.assert_allclose(
-            test["pressure_derivative_center"],
-            (test["pressure_plus"] - test["pressure_minus"]) / float(test["beta"]),
-        )
-    second = prepare_heldout(**kwargs, baseline_holder={})
-    assert runner.calls == 12
-    assert second == first
-
-
 @pytest.mark.parametrize("rejected_prefix", (0, 4, 5))
 def test_small_full_generation_respects_fixed_candidate_pool(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     rejected_prefix: int,
 ):
-    config = load_config(REPOSITORY_ROOT / "data" / "NACA" / "config.input.json")
+    config = load_config(REPOSITORY_ROOT / "script/NACA/configs/naca_normalized_test.json")
     config["training_neighbors_without_base"].update(fno_points=12, fno_candidate_pool=16)
     config["data"]["local_pair_triples"] = {"train": 4, "validation": 2}
     config["data"]["centered_triples"] = {"test": 2}
+    config["heldout_protocol"]["fno_validation_points"] = 6
     config["large_generation"]["shard_triples"] = 2
     config["large_generation"]["candidate_pool_size"] = 8
     config["large_generation"]["minimum_free_disk_gib"] = 0
@@ -277,7 +198,7 @@ def test_small_full_generation_respects_fixed_candidate_pool(
                                      {"enabled": True, "count": 2, "time": .0025},
                                      {"enabled": True, "count": 3, "time": .00125}))
 def test_generation_rejects_other_training_protocols_before_solver(tmp_path, monkeypatch, setting):
-    config = load_config(REPOSITORY_ROOT / "data" / "NACA" / "config.input.json")
+    config = load_config(REPOSITORY_ROOT / "script/NACA/configs/naca_normalized_test.json")
     if setting is None:
         config.pop("training_neighbors_without_base")
     else:

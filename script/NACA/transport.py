@@ -17,6 +17,37 @@ from scipy.special import ndtr
 ENDPOINTS = ("center", "minus", "plus")
 GEOMETRY_ATOL = 2e-8
 MAX_CONDITION = 1e8
+CHORD_POINT = "transported_chord"
+LEGACY_POINT = "physical_reference"  # Only for authenticating completed runs.
+ALGORITHM_VERSIONS = {"gaussian_reference": "gaussian_reference_v2",
+                      LEGACY_POINT: "physical_reference_v3",
+                      CHORD_POINT: "transported_chord_v4"}
+LINEARIZATION_POINTS = (CHORD_POINT, "gaussian_reference")
+ARM_POINTS = {"diol": CHORD_POINT, "diol_dt": "gaussian_reference", "output": None}
+
+
+def training_point(method: str, requested: str | None = None) -> str | None:
+    """Resolve a training arm to its unique reference rule."""
+    if method not in ARM_POINTS:
+        raise ValueError(f"Unsupported transport derivative method: {method}")
+    point = ARM_POINTS[method]
+    if requested is not None and requested != point:
+        raise ValueError("Training algorithm config differs: transported_chord supports only --arm diol, "
+                         "gaussian_reference only --arm diol_dt, and output has no derivative rule")
+    return point
+
+
+def ou_pair_parameters(archive) -> dict[str, float]:
+    """Pair scales from the OU time; archive half_step is not h_t/2."""
+    time = float(archive["training_time"])
+    if not math.isfinite(time) or time <= 0:
+        raise ValueError("Training OU time must be finite and positive")
+    rho, beta = math.exp(-time), math.sqrt(-math.expm1(-2*time))
+    if (not math.isclose(float(archive["rho"]), rho, rel_tol=1e-12)
+            or not math.isclose(float(archive["beta"]), beta, rel_tol=1e-12)):
+        raise ValueError("OU time, rho and beta disagree")
+    return {"training_time": time, "h_t": math.sqrt(2)*beta,
+            "q_t": math.sqrt((1+rho*rho)/2)}
 
 
 def evaluate_transport(latent, *, baseline, basis, bound):
@@ -75,26 +106,49 @@ def fit_geometry_transport(path: Path) -> tuple[dict, dict]:
     return transport, record
 
 
-def prepare_dt_edges(path: Path, transport: dict) -> dict[str, np.ndarray]:
-    """Build three latent-midpoint DT directions and matching half Cp differences."""
+def prepare_transport_edges(path: Path, transport: dict, *, method: str,
+                            linearization_point: str | None = None) -> dict[str, np.ndarray]:
+    """Prepare the rescaled reference, full direction and pressure difference.
+
+    Both arms evaluate the surrogate derivative at T((z_j + z_k)/(2 q_t)).
+    The DT arm uses the transported tangent and the chord arm uses x_k - x_j.
+    Neither direction contains an extra 1/q_t.
+    """
+    if method not in ("diol", "diol_dt"):
+        raise ValueError("Unsupported transport derivative method")
+    point = training_point(method, linearization_point)
     arrays = {}
     with np.load(path, allow_pickle=False) as archive:
+        pair = ou_pair_parameters(archive)
         latent = {s: np.asarray(archive[f"latent_{s}"], dtype=np.float64) for s in ENDPOINTS}
         pressure = {s: np.asarray(archive[f"pressure_{s}"], dtype=np.float64) for s in ENDPOINTS}
+        geometries = {s: np.asarray(archive[f"geometry_{s}"], dtype=np.float64) for s in ENDPOINTS}
         for suffix in ENDPOINTS:
             z = latent[suffix]
-            geometry = np.asarray(archive[f"geometry_{suffix}"], dtype=np.float64)
+            geometry = geometries[suffix]
             if (z.ndim != 2 or z.shape[1] != len(transport["basis"])
                     or not np.isfinite(z).all() or not np.isfinite(pressure[suffix]).all()
                     or not np.allclose(evaluate_transport(z, **transport), geometry,
                                        rtol=0, atol=GEOMETRY_ATOL)):
                 raise ValueError("Latent transport does not reconstruct the stored endpoint geometry")
         for left, right in (("center", "minus"), ("center", "plus"), ("minus", "plus")):
-            midpoint = 0.5 * (latent[left] + latent[right])
             tag = f"{left}_{right}"
-            arrays[f"dt_location_{tag}"] = evaluate_transport(midpoint, **transport)
-            arrays[f"dt_direction_{tag}"] = transport_jvp(
-                midpoint, 0.5 * (latent[left] - latent[right]),
-                basis=transport["basis"], bound=transport["bound"])
-            arrays[f"dt_target_{tag}"] = 0.5 * (pressure[left] - pressure[right])
+            location = (latent[left] + latent[right]) / (2 * pair["q_t"])
+            geometry = evaluate_transport(location, **transport)
+            if point == "gaussian_reference":
+                direction = transport_jvp(location, latent[right] - latent[left],
+                                          basis=transport["basis"], bound=transport["bound"])
+            else:
+                direction = geometries[right] - geometries[left]
+            target = pressure[right] - pressure[left]
+            reference_name = "Gaussian-reference" if point == "gaussian_reference" else "Transported-chord"
+            if any(not np.isfinite(value).all() for value in (geometry, direction, target)):
+                raise ValueError(f"Nonfinite {reference_name} edge {tag}; no groups were discarded")
+            invalid = np.flatnonzero(np.any(geometry[:, 0] <= geometry[:, 1], axis=1))
+            if len(invalid):
+                raise ValueError(f"Nonpositive {reference_name} thickness on edge {tag}, "
+                                 f"group {int(invalid[0])}; no groups were discarded")
+            arrays[f"edge_location_{tag}"] = geometry
+            arrays[f"edge_direction_{tag}"] = direction
+            arrays[f"edge_target_{tag}"] = target
     return arrays
