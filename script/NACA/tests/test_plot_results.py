@@ -46,8 +46,8 @@ def test_risk_figure_can_show_no_selected_candidates(tmp_path: Path) -> None:
 
 
 def _branch_identity(arm):
-    return {"diol": {"linearization_point": "transported_chord", "algorithm_version": "transported_chord_v4"},
-            "diol_dt": {"linearization_point": "gaussian_reference", "algorithm_version": "gaussian_reference_v2"},
+    return {"diol": {"linearization_point": "transported_chord", "algorithm_version": "transported_chord"},
+            "diol_dt": {"linearization_point": "gaussian_reference", "algorithm_version": "gaussian_reference"},
             "output": {"linearization_point": None, "algorithm_version": "output_only"}}[arm]
 
 
@@ -864,3 +864,64 @@ def test_summary_curves_and_drag_bars_show_dt_only(tmp_path, monkeypatch):
     for panel in (left, right):
         assert panel.get_legend_handles_labels()[1] == ["FNO", "DIOL-FNO"]
     np.testing.assert_allclose([bar.get_height() for bar in left.patches], [2.] * 4 + [1.] * 4)
+
+
+def test_paper_export_requires_both_displayed_methods_at_every_scale(tmp_path):
+    evaluation, training, test = _test_error_inputs(tmp_path)
+    document = json.loads(evaluation.read_text())
+    document["paper_only"] = True
+    for groups in document["groups"].values():
+        del groups["diol"]
+    _write_json(evaluation, document)
+    rows = plot_results._test_error_rows(evaluation, training, test)
+    assert len(rows) == 24
+    assert {row["training"] for row in rows} == {"output", "diol_dt"}
+    del document["groups"]["4"]["diol_dt"]
+    _write_json(evaluation, document)
+    with pytest.raises(ValueError, match="Incomplete or mixed"):
+        plot_results._test_error_rows(evaluation, training, test)
+
+
+def test_paper_export_is_not_accepted_as_a_full_optimization(tmp_path):
+    evaluation, risk, selection, config, fixture = _optimization_inputs(tmp_path)
+    for path in (evaluation, selection / "selection_report.json"):
+        document = json.loads(path.read_text())
+        document["paper_only"] = True
+        for groups in document["groups"].values():
+            del groups["diol"]
+        if path != evaluation:
+            document.update(group_count=8, candidate_count=64)
+        _write_json(path, document)
+    with pytest.raises(ValueError, match="96-endpoint"):
+        plot_results.load_report(selection)
+    _, _, _, report = plot_results._optimization_cases(
+        evaluation, risk, selection, config, fixture["test_path"])
+    rows = plot_results._optimization_metrics_rows(report)
+    assert len(rows) == 8
+    assert {row["training"] for row in rows} == {"output", "diol_dt"}
+
+
+@pytest.mark.parametrize("flags, function, output_index", [
+    (["--test-error"], "test_error", 3), (["--optimization"], "optimization", 4),
+    ([], "render_plots", 2),
+])
+def test_standalone_paper_plot_uses_shared_figure_directory_and_prefers_current_run(
+    tmp_path, monkeypatch, flags, function, output_index,
+):
+    calls = []
+    paper = tmp_path / "pipeline" / "paper" / "ensemble_metrics.json"
+    _write_json(paper, {"paper_only": True})
+    monkeypatch.setattr(plot_results, function, lambda *args, **kwargs: calls.append(args) or {})
+    monkeypatch.setattr(sys, "argv", ["plot_results", *flags, "--data-root", str(tmp_path)])
+    plot_results.main()
+    assert calls[-1][0] == paper
+    assert calls[-1][output_index] == tmp_path / "figures"
+    current = tmp_path / "ensemble_metrics.json"
+    implicit = sys.argv
+    monkeypatch.setattr(sys, "argv", implicit + ["--linearization-point", "transported_chord"])
+    plot_results.main()
+    assert calls[-1][0] == current
+    monkeypatch.setattr(sys, "argv", implicit)
+    _write_json(current, {})
+    plot_results.main()
+    assert calls[-1][0] == current

@@ -427,9 +427,8 @@ def test_dt_training_resume_checkpoint_and_test_smoke(tmp_path: Path, monkeypatc
     monkeypatch.setattr(train_utility, "_epoch", original_epoch)
     result = train_utility.train_diol_fno(args)
     assert result["methods"][method]["method"] == method
-    point, version = (("transported_chord", "transported_chord_v4") if method == "diol"
-                      else ("gaussian_reference", "gaussian_reference_v2"))
-    assert result["methods"][method]["algorithm_version"] == version
+    point = "transported_chord" if method == "diol" else "gaussian_reference"
+    assert result["methods"][method]["algorithm_version"] == point
     last = torch.load(last_path, weights_only=False)
     assert last["completed_epoch"] == 2 and len(last["history"]) == 2
     checkpoint = args.output_dir / method / "best.pt"
@@ -438,7 +437,7 @@ def test_dt_training_resume_checkpoint_and_test_smoke(tmp_path: Path, monkeypatc
     assert payload["linearization_point"] == point
     transport_record = payload["experiment_config"]["training"]["derivative_geometry"]
     assert transport_record["fit_rank"] == 39 and len(transport_record["transport_sha256"]) == 64
-    assert transport_record["algorithm_version"] == version
+    assert transport_record["algorithm_version"] == point
     assert transport_record["direction_scale"] == 1.0
     train_utility.train_diol_fno(args)
     resumed = torch.load(last_path, weights_only=False)

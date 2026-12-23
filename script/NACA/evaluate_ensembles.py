@@ -27,10 +27,10 @@ from .train_utility import (
     _surface_sample_relative_l1_values,
 )
 from .data_utility import RUN_ROOT, _sha256, baseline_training_root as default_baseline, subset_path
-from .transport import ALGORITHM_VERSIONS, ARM_POINTS, CHORD_POINT, LEGACY_POINT
+from .transport import ALGORITHM_VERSIONS, ARM_POINTS, CHORD_POINT, canonical_algorithm
 
-# A comparison always pairs the updated physical secant with the analytic DT arm.
-LINEARIZATION_POINTS = (CHORD_POINT, LEGACY_POINT)
+# Comparison commands use the no-DT rule. Each arm has one fixed algorithm.
+LINEARIZATION_POINTS = (CHORD_POINT,)
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -68,10 +68,10 @@ def model_root(arm: str, training_root: Path, baseline_training_root: Path | Non
 
 
 def arm_linearization_point(arm: str, point: str) -> str | None:
-    """Only the no-DT arm differs between current and archived comparisons."""
+    """Use the same per-arm rules for training, evaluation, and design."""
     if arm not in ARMS or point not in LINEARIZATION_POINTS:
         raise ValueError(f"Unknown arm or linearization point: {arm}, {point}")
-    return point if arm == "diol" else ARM_POINTS[arm]
+    return ARM_POINTS[arm]
 
 
 def resolve_model_roots(data_root: Path, *, training_root: Path | None = None,
@@ -108,12 +108,14 @@ def validate_algorithm(record: dict, arm: str, linearization_point: str, *, chec
     source = (record.get("experiment_config", {}).get("training", {}).get("derivative_geometry", {})
               if checkpoint else record)
     point = source.get("linearization_point")
-    version = source.get("algorithm_version")
+    version = canonical_algorithm(source).get("algorithm_version")
     if point != linearization_point or version != ALGORITHM_VERSIONS[linearization_point]:
         raise ValueError(f"{arm} algorithm version/linearization point differs from {linearization_point}")
 
 
 def validate_evaluation_algorithm(document: dict, linearization_point: str) -> None:
+    if document.get("linearization_point", linearization_point) != linearization_point:
+        raise ValueError("Evaluation linearization point differs from the current algorithm")
     for groups in document.get("groups", {}).values():
         for arm, group in groups.items():
             validate_algorithm(group, arm, linearization_point)

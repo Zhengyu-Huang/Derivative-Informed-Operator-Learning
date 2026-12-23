@@ -18,12 +18,19 @@ ENDPOINTS = ("center", "minus", "plus")
 GEOMETRY_ATOL = 2e-8
 MAX_CONDITION = 1e8
 CHORD_POINT = "transported_chord"
-LEGACY_POINT = "physical_reference"  # Only for authenticating completed runs.
-ALGORITHM_VERSIONS = {"gaussian_reference": "gaussian_reference_v2",
-                      LEGACY_POINT: "physical_reference_v3",
-                      CHORD_POINT: "transported_chord_v4"}
-LINEARIZATION_POINTS = (CHORD_POINT, "gaussian_reference")
-ARM_POINTS = {"diol": CHORD_POINT, "diol_dt": "gaussian_reference", "output": None}
+DT_POINT = "gaussian_reference"
+LINEARIZATION_POINTS = (CHORD_POINT, DT_POINT)
+ALGORITHM_VERSIONS = {point: point for point in LINEARIZATION_POINTS}
+ARM_POINTS = {"diol": CHORD_POINT, "diol_dt": DT_POINT, "output": None}
+LEGACY_DT_VERSION = "gaussian_reference_v2"
+
+
+def canonical_algorithm(record: dict) -> dict:
+    """Read the previous DT label without modifying saved checkpoint or SU2 evidence."""
+    if (record.get("linearization_point") == DT_POINT
+            and record.get("algorithm_version") == LEGACY_DT_VERSION):
+        return {**record, "algorithm_version": DT_POINT}
+    return record
 
 
 def training_point(method: str, requested: str | None = None) -> str | None:

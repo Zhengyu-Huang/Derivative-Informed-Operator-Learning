@@ -44,7 +44,7 @@ from script.NACA.data_utility import (
     canonicalize_surface, raw_path, saved_path, subset_path,
 )
 from script.NACA.train_utility import _surface_quadrature_weights
-from script.NACA.transport import CHORD_POINT, LEGACY_POINT
+from script.NACA.transport import CHORD_POINT, LEGACY_DT_VERSION, canonical_algorithm
 from script.NACA.evaluate_ensembles import (ALGORITHM_VERSIONS, LINEARIZATION_POINTS,
                                            arm_linearization_point, model_root, model_selection_metadata,
                                            resolve_model_roots, validate_algorithm, validate_training_completion)
@@ -765,6 +765,7 @@ def _validate_records(records: list[dict[str, Any]], *, complete: bool,
 
 def local_fingerprint(document: dict[str, Any]) -> dict[str, Any]:
     """Resolve the location of one archived arm without changing its signed record."""
+    document = canonical_algorithm(document)
     if "training_root" not in document:
         return document
     arm = document.get("arm")
@@ -773,25 +774,28 @@ def local_fingerprint(document: dict[str, Any]) -> dict[str, Any]:
     if local != root and arm in ARMS:
         # The two historical DIOL roots map to the same directory. Never
         # accept a swapped pair of roots as evidence for the same algorithm.
-        point = arm_linearization_point(arm, LEGACY_POINT)
         if arm == "output":
             if root.name != "training":
                 raise ValueError("Unexpected archived FNO training root")
-        elif root.name != "training_" + ALGORITHM_VERSIONS[point]:
+        elif arm != "diol_dt" or root.name != "training_" + LEGACY_DT_VERSION:
             raise ValueError(f"Unexpected archived training root for {arm}")
     return {**document, "training_root": str(local)}
 
 
-def local_model_selection(selection: dict[str, Any]) -> dict[str, Any]:
+def local_model_selection(selection: dict[str, Any], *, methods=ARMS) -> dict[str, Any]:
     """Map the old per-method roots and require their nested identities to agree."""
-    result = {**selection, "arms": dict(selection["arms"])}
+    # The paper export preserves the original signed plan, but selects only
+    # the two methods for which it retains checkpoint and optimizer evidence.
+    result = {**selection, "arms": {}} if "diol" in methods else {"arms": {}}
     arms = selection["arms"]
     for arm, key in (("diol", "training_root"), ("diol_dt", "dt_training_root"),
                      ("output", "baseline_training_root")):
+        if arm not in methods:
+            continue
         if selection[key] != arms[arm]["training_root"]:
             raise ValueError(f"Model selection inputs differ for {arm}")
         result[key] = local_fingerprint({"arm": arm, "training_root": selection[key]})["training_root"]
-        result["arms"][arm] = {**arms[arm], "training_root": result[key]}
+        result["arms"][arm] = {**canonical_algorithm(arms[arm]), "training_root": result[key]}
     return result
 
 

@@ -616,7 +616,7 @@ def _algorithm_metadata(config: dict[str, Any]) -> dict[str, str | None]:
 
 def preflight_algorithm_output(output_dir: Path, method: str, point: str | None) -> None:
     """Reject incompatible artifacts before locks, config writes, or array loads."""
-    from .transport import ALGORITHM_VERSIONS, training_point
+    from .transport import ALGORITHM_VERSIONS, canonical_algorithm, training_point
     point = training_point(method, point)
     output_dir = Path(output_dir)
     resolved = output_dir / "config.resolved.json"
@@ -631,14 +631,14 @@ def preflight_algorithm_output(output_dir: Path, method: str, point: str | None)
         if frozen.get("methods") != ["output"] or frozen.get("lambda_df") != 0:
             raise ValueError("Training algorithm config differs from output-only FNO")
         return
-    geometry = frozen.get("derivative_geometry", {})
+    geometry = canonical_algorithm(frozen.get("derivative_geometry", {}))
     if (frozen.get("linearization_point") != point or geometry.get("linearization_point") != point
             or geometry.get("algorithm_version") != ALGORITHM_VERSIONS[point]):
         raise ValueError("Training algorithm config differs; use a distinct output directory")
     metrics = method_dir / "metrics.json"
     if metrics.exists():
         with metrics.open(encoding="utf-8") as stream:
-            saved = json.load(stream)
+            saved = canonical_algorithm(json.load(stream))
         if (saved.get("linearization_point") != point or saved.get("algorithm_version") != ALGORITHM_VERSIONS[point]):
             raise ValueError("Training algorithm metrics differ; use a distinct output directory")
 

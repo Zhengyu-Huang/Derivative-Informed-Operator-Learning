@@ -118,6 +118,17 @@ TEST_ERROR_COLUMNS = (
 )
 
 
+def _report_methods(document: dict[str, Any], *, optimization: bool = False) -> tuple[str, ...]:
+    """A paper-only export contains exactly the FNO and DT groups at every scale."""
+    if document.get("paper_only") is not True:
+        return ("output", "diol", DIOL_ARM) if optimization else METHODS
+    groups = document["groups"]
+    if (set(groups) != set(map(str, SCALES))
+            or any(set(by_arm) != set(DISPLAY_ARMS) for by_arm in groups.values())):
+        raise ValueError("Incomplete or mixed paper-only result")
+    return DISPLAY_ARMS
+
+
 def _test_error_summary(values: list[float]) -> dict[str, float]:
     """Use five network-level errors, not pointwise ensemble disagreement."""
     errors = np.asarray(values, dtype=np.float64)
@@ -144,12 +155,13 @@ def _test_error_rows(
     """Authenticate all members, then summarize their individual test errors."""
     evaluation = _read_json(evaluation_path)
     validate_evaluation_algorithm(evaluation, linearization_point)
+    methods = _report_methods(evaluation)
     test_hash = _sha256(test_path)
     if evaluation.get("schema_version") != 1 or evaluation.get("test_sha256") != test_hash:
         raise ValueError("Ensemble evaluation and locked test archive differ")
     verified: dict[tuple[int, str], list[tuple[Path, dict[str, Any], str]]] = {}
     for scale in SCALES:
-        for arm in METHODS:
+        for arm in methods:
             group = evaluation["groups"][str(scale)][arm]
             hashes = group["member_checkpoint_sha256"]
             if (group["scale"] != scale or group["arm"] != arm
@@ -179,7 +191,7 @@ def _test_error_rows(
 
     rows = []
     for scale in SCALES:
-        for arm in METHODS:
+        for arm in methods:
             members = verified[(scale, arm)]
             for name, key in TEST_ERROR_METRICS:
                 values = [float(record[key]) for _, record, _ in members]
@@ -290,8 +302,9 @@ def _accuracy_rows(evaluation_path: Path, *, linearization_point: str = CHORD_PO
         raise ValueError("Unsupported ensemble evaluation schema")
     shared_test = document["test_sha256"]
     rows: list[dict[str, Any]] = []
+    methods = _report_methods(document)
     for scale in SCALES:
-        for arm in METHODS:
+        for arm in methods:
             group = document["groups"][str(scale)][arm]
             if (group["scale"] != scale or group["arm"] != arm
                     or group["labels"] != 3072 * scale
@@ -322,8 +335,9 @@ def _write_csv(path: Path, columns: tuple[str, ...], rows: list[dict[str, Any]])
 def _optimization_metrics_rows(report: dict[str, Any]) -> list[dict[str, Any]]:
     """Export predictions and SU2 values at the true-feasible selected endpoint."""
     rows = []
+    methods = _report_methods(report, optimization=True)
     for scale in SCALES:
-        for arm in ("output", "diol", "diol_dt"):
+        for arm in methods:
             group = report["groups"][str(scale)][arm]
             selected = group["selected_candidate"]
             surrogate = {} if selected is None else selected["surrogate"]
@@ -767,20 +781,23 @@ def _optimization_saved_case(
     }
 
 
-def load_report(selection_root: Path) -> dict[str, Any]:
-    """Read and authenticate all 96 SU2 endpoints and their feasible winners."""
+def load_report(selection_root: Path, *, methods: tuple[str, ...] = METHODS) -> dict[str, Any]:
+    """Authenticate every requested SU2 endpoint and its feasible winner."""
     from . import optimize_risk as core
     from .verify_all_candidates import _child, _digest, _su2_values, select_candidate
 
     root = Path(selection_root).resolve()
     report = core._read_json(root / "selection_report.json")
-    if (report.get("status") != "complete" or report.get("candidate_count") != 96
-            or report.get("group_count") != 12
+    count = len(core.SCALES) * len(methods)
+    if (_report_methods(report) != methods or report.get("status") != "complete"
+            or report.get("candidate_count") != 8 * count or report.get("group_count") != count
             or report.get("plan_sha256") != core._sha256(root / "plan.json")):
-        raise ValueError("Plotting requires a complete authenticated 96-endpoint report")
+        raise ValueError(f"Plotting requires a complete authenticated {8 * count}-endpoint report")
     for scale in core.SCALES:
-        for arm in core.ARMS:
+        for arm in methods:
             group = report["groups"][str(scale)][arm]
+            if arm == "diol" and ("linearization_point" in group or "algorithm_version" in group):
+                validate_algorithm(group, arm, CHORD_POINT)
             if group["sample_size"] != 3072 * scale or len(group["candidates"]) != 8:
                 raise ValueError("Report sample sizes or endpoint counts differ")
             if len(group["candidate_files"]) != 8:
@@ -811,7 +828,10 @@ def _optimization_cases(
     from .verify_all_candidates import _candidate_fingerprint
     from .optimize_risk import local_fingerprint, local_model_selection
 
-    report = load_report(selection_root)
+    evaluation = _read_json(evaluation_path)
+    validate_evaluation_algorithm(evaluation, linearization_point)
+    methods = _report_methods(evaluation)
+    report = load_report(selection_root, methods=methods)
     plan_path = selection_root / "plan.json"
     plan = _read_json(plan_path)
     plan_hash = _sha256(plan_path)
@@ -830,14 +850,12 @@ def _optimization_cases(
             or plan["physical_bound"] != .0025
             or plan["physical_margin_tolerance"] != 1e-4):
         raise ValueError("Selection plan differs from the frozen no-base small-box searches")
-    evaluation = _read_json(evaluation_path)
-    validate_evaluation_algorithm(evaluation, linearization_point)
     if "model_selection" in plan:
         # A new evaluation may be paired with an archived search. Compare
         # their local model paths without altering the signed search records.
-        selection = local_model_selection(plan["model_selection"])
+        selection = local_model_selection(plan["model_selection"], methods=methods)
         if any("model_selection" not in document
-               or local_model_selection(document["model_selection"]) != selection
+               or local_model_selection(document["model_selection"], methods=methods) != selection
                for document in (frozen, report, evaluation)):
             raise ValueError("Mixed-model selection differs between evaluation, search and verification")
     config_hash, test_hash = _sha256(config_path), _sha256(test_path)
@@ -845,8 +863,9 @@ def _optimization_cases(
             or manifest["splits"]["test"]["sha256"] != test_hash):
         raise ValueError("Optimization evaluation and baseline use different test archives")
     cases = []
+    ordered_arms = _report_methods(report, optimization=True)
     for scale in SCALES:
-        for arm in ("output", "diol", "diol_dt"):
+        for arm in ordered_arms:
             group = report["groups"][str(scale)][arm]
             binding = frozen["searches"][str(scale)][arm]
             search_path = optimization_root / f"x{scale}" / arm / "search.json"
@@ -1294,7 +1313,7 @@ def optimization(
         "direct_reference": {"root": str(Path(reference_root).resolve()), "physical_bound": .0025,
                              "selection": "minimum true feasible CD among eight direct SU2 starts",
                              "optimizer": direct_case["optimizer"], "training_samples": None},
-        "selected_groups": {arm: report["groups"]["8"][arm]["selection_status"] for arm in METHODS},
+        "selected_groups": {arm: report["groups"]["8"][arm]["selection_status"] for arm in _report_methods(report)},
         "config_sha256": config_hash, "assets_sha256": assets,
         "baseline": {"label": "NACA0012", "source": str(test_path),
                      "source_sha256": baseline_hash},
@@ -1586,7 +1605,7 @@ def main() -> None:
     parser.add_argument("--dt-training-root", type=Path,
                         help="Root of the unchanged Gaussian-reference DIOL-DT models")
     parser.add_argument("--linearization-point", choices=LINEARIZATION_POINTS,
-                        help="Require a specific no-DT rule. Defaults to the saved evaluation's rule.")
+                        help="Require the current no-DT comparison instead of the paper-only results")
     parser.add_argument("--optimization-root", type=Path)
     parser.add_argument("--selection-root", type=Path,
                         help="Verified all-endpoint selection report used by --optimization")
@@ -1595,23 +1614,28 @@ def main() -> None:
     parser.add_argument("--output-dir", type=Path)
     args = parser.parse_args()
     result_root = args.data_root
+    # Standalone plots can use the verified FNO/DT subset. An explicit run
+    # or an existing current evaluation always takes precedence.
+    paper = result_root / "pipeline" / "paper"
+    if (args.linearization_point is None and not (args.visualization_sample or args.optimization_data)
+            and not any((args.evaluation, args.optimization_root, args.selection_root,
+                         args.training_root, args.baseline_training_root, args.dt_training_root))
+            and not (result_root / "ensemble_metrics.json").exists()
+            and (paper / "ensemble_metrics.json").is_file()):
+        result_root = paper
+        print(f"Using FNO and DIOL-DT paper results from {paper}")
+    args.linearization_point = args.linearization_point or CHORD_POINT
     for name, default in {
         "evaluation": result_root / "ensemble_metrics.json",
         "optimization_root": result_root / "optimization_risk_8starts_3sigma",
         "selection_root": result_root / "selection_all_candidates_su2",
         "reference_root": args.data_root / "reference_su2_8starts",
-        "output_dir": result_root / "figures", "test_npz": args.data_root / "test.npz",
+        "output_dir": args.data_root / "figures", "test_npz": args.data_root / "test.npz",
         "su2_config": args.data_root / "config.input.json",
     }.items():
         if getattr(args, name) is None:
             setattr(args, name, default)
     try:
-        # Standalone plots can reproduce archived reports. A pipeline always
-        # passes its own rule explicitly, and every member is still validated.
-        if args.linearization_point is None:
-            args.linearization_point = CHORD_POINT
-            if not (args.visualization_sample or args.optimization_data) and args.evaluation.is_file():
-                args.linearization_point = _read_json(args.evaluation).get("linearization_point", CHORD_POINT)
         args.training_root, args.baseline_training_root, args.dt_training_root = resolve_model_roots(
             args.data_root, training_root=args.training_root, baseline_training_root=args.baseline_training_root,
             dt_training_root=args.dt_training_root, linearization_point=args.linearization_point)

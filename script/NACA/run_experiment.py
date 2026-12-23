@@ -13,7 +13,7 @@ import sys
 import time
 import traceback
 
-from .transport import CHORD_POINT, LEGACY_POINT
+from .transport import CHORD_POINT
 from .data_utility import (
     _read_json as read, _sha256 as digest, fno_root, is_main, raw_path,
     relocate_records, saved_path, subset_path,
@@ -168,15 +168,16 @@ def build_plan(args):
             "data_root": str(root), "results_root": str(root), **model_plan(*roots)}
 
 
-def build_retraining_plan(args, *, point=CHORD_POINT):
+def build_retraining_plan(args):
     """Reuse sealed labels and authenticated baseline arms; never generate PDE data."""
+    point = CHORD_POINT
     source = Path(args.existing_data_root).resolve(strict=True)
     train_only = bool(getattr(args, "train_only", False))
     root = safe_root(source if args.root == DEFAULT_ROOT else args.root)
     if not root.is_relative_to(source):
         raise ValueError("Use the source cohort or a result directory inside it")
     config = source / "config.input.json"
-    from .evaluate_ensembles import authenticate_checkpoint, resolve_model_roots, validate_training_completion
+    from .evaluate_ensembles import authenticate_checkpoint, resolve_model_roots
 
     training, baseline, dt_root = resolve_model_roots(
         source, training_root=root / "training",
@@ -212,11 +213,7 @@ def build_retraining_plan(args, *, point=CHORD_POINT):
     for scale in SCALES:
         for seed in SEEDS:
             directory = training / f"x{scale}/diol/seed{seed}"
-            if point == LEGACY_POINT:
-                # Reconstruct the archived plan only for read-only verification.
-                validate_training_completion(directory / "diol", "diol", point)
-            else:
-                preflight_algorithm_output(directory, "diol", point)
+            preflight_algorithm_output(directory, "diol", point)
     for path in paths:
         if not path.is_file():
             raise FileNotFoundError(f"Required reusable artifact is missing: {path}")
@@ -515,7 +512,11 @@ def completed_scientific_run(plan):
 def verify_completed(root):
     """Rebuild the expected plan and check completed stages without scheduling jobs."""
     root = safe_root(root)
-    saved = local_plan(read(root / "pipeline/frozen_inputs.json")["plan"])
+    frozen = root / "pipeline/frozen_inputs.json"
+    if not frozen.is_file() and (root / "pipeline/paper/ensemble_metrics.json").is_file():
+        raise ValueError("Only FNO and DIOL-DT paper results are available. "
+                         "No completed transported-chord run to verify.")
+    saved = local_plan(read(frozen)["plan"])
     if Path(saved["root"]) != root:
         raise ValueError("Frozen experiment root differs from the requested directory")
     args = parser().parse_args(["--root", str(root), "--device", saved["device"]])
@@ -532,10 +533,9 @@ def verify_completed(root):
         args.su2_mesh = Path(assets["mesh"])
         if "reuse_manifest.json" in assets:
             args.reuse_training_from = Path(assets["reuse_manifest.json"]).parent
-    if saved.get("reused_models") and saved["model_selection"]["linearization_point"] == LEGACY_POINT:
-        plan = build_retraining_plan(args, point=LEGACY_POINT)
-    else:
-        plan = build_plan(args)
+    if saved["model_selection"]["linearization_point"] != CHORD_POINT:
+        raise ValueError("The saved experiment does not use the current transported-chord algorithm")
+    plan = build_plan(args)
     result = completed_scientific_run(plan)
     if result is None:
         raise ValueError("No completed experiment to verify")

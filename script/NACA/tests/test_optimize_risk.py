@@ -126,8 +126,8 @@ def test_prepare_inputs_binds_one_generated_run(tmp_path: Path, reuse_training: 
     dt_root = tmp_path / "training"
     roots = {"diol": physical_root, "diol_dt": dt_root, "output": baseline / "training"}
     identities = {
-        "diol": {"linearization_point": "transported_chord", "algorithm_version": "transported_chord_v4"},
-        "diol_dt": {"linearization_point": "gaussian_reference", "algorithm_version": "gaussian_reference_v2"},
+        "diol": {"linearization_point": "transported_chord", "algorithm_version": "transported_chord"},
+        "diol_dt": {"linearization_point": "gaussian_reference", "algorithm_version": "gaussian_reference"},
         "output": {},
     }
     for scale in optimize_risk.SCALES:
@@ -189,8 +189,8 @@ def test_prepare_inputs_binds_one_generated_run(tmp_path: Path, reuse_training: 
         assert all(p.is_relative_to(model_root) for p in inputs.checkpoints[1, arm])
     assert inputs.model_selection["dt_training_root"] == str(dt_root)
     for arm, expected_point, expected_version in (
-            ("diol", "transported_chord", "transported_chord_v4"),
-            ("diol_dt", "gaussian_reference", "gaussian_reference_v2"),
+            ("diol", "transported_chord", "transported_chord"),
+            ("diol_dt", "gaussian_reference", "gaussian_reference"),
             ("output", None, "output_only")):
         fingerprint = optimize_risk._fingerprint(inputs, 1, arm)
         assert fingerprint["linearization_point"] == expected_point
@@ -455,7 +455,9 @@ def test_mapped_fingerprints_distinguish_old_training_arms(tmp_path: Path) -> No
     source = tmp_path / optimize_risk.DEFAULT_DATA_ROOT.name
     physical = source / "physical_reference_v3/training_physical_reference_v3"
     gaussian = source / "gaussian_reference_v2/training_gaussian_reference_v2"
-    for arm, original in (("diol", physical), ("diol_dt", gaussian), ("output", source / "training")):
+    with pytest.raises(ValueError, match="archived training root"):
+        optimize_risk.local_fingerprint({"arm": "diol", "training_root": str(physical)})
+    for arm, original in (("diol_dt", gaussian), ("output", source / "training")):
         identity = {"arm": arm, "training_root": str(original), "checkpoint_sha256": ["keep"]}
         local = optimize_risk.local_fingerprint(identity)
         expected = tmp_path / "fno/training" if arm == "output" else source / "training"
@@ -544,3 +546,15 @@ def test_single_endpoint_verification_cli_is_removed():
     with pytest.raises(SystemExit) as stopped:
         optimize_risk.build_parser().parse_args(["verify"])
     assert stopped.value.code == 2
+
+
+def test_prior_dt_search_and_current_evaluation_share_the_same_identity(tmp_path):
+    current = optimize_risk.model_selection_metadata(
+        tmp_path / "training", tmp_path / "fno", tmp_path / "dt", "transported_chord")
+    archived = json.loads(json.dumps(current))
+    dt = archived["arms"]["diol_dt"]
+    dt["algorithm_version"] = "gaussian_reference_v2"
+    assert optimize_risk.local_model_selection(archived) == current
+    assert optimize_risk.local_fingerprint({"arm": "diol_dt", **dt}) == {
+        "arm": "diol_dt", **current["arms"]["diol_dt"]}
+    assert dt["algorithm_version"] == "gaussian_reference_v2"

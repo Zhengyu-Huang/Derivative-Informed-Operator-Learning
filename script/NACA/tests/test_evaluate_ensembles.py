@@ -243,7 +243,7 @@ def test_comparison_requires_algorithm_metadata_for_both_diol_arms(arm):
 def test_new_reports_reject_incomplete_training(tmp_path):
     directory = tmp_path / "seed20260920/diol"
     directory.mkdir(parents=True)
-    identity = {"linearization_point": "transported_chord", "algorithm_version": "transported_chord_v4"}
+    identity = {"linearization_point": "transported_chord", "algorithm_version": "transported_chord"}
     (directory.parent / "config.resolved.json").write_text(json.dumps({"training": {
         "epochs": 500, "derivative_geometry": identity}}))
     (directory / "history.json").write_text(json.dumps([{"epoch": n} for n in range(1, 500)]))
@@ -289,13 +289,39 @@ def test_custom_experiment_keeps_three_arms_under_one_training_root(tmp_path, mo
     assert not (tmp_path / "gaussian_reference_v2/ensemble_metrics.json").exists()
     assert result["dt_training_root"] == str(roots[2])
     selection = result["model_selection"]["arms"]
-    assert selection["diol"]["algorithm_version"] == "transported_chord_v4"
-    assert selection["diol_dt"]["algorithm_version"] == "gaussian_reference_v2"
+    assert selection["diol"]["algorithm_version"] == "transported_chord"
+    assert selection["diol_dt"]["algorithm_version"] == "gaussian_reference"
     assert selection["output"]["algorithm_version"] == "output_only"
 
 
-def test_archived_physical_weights_need_explicit_legacy_selection():
+def test_retired_no_dt_weights_cannot_be_selected_or_relabelled():
     legacy = {"linearization_point": "physical_reference", "algorithm_version": "physical_reference_v3"}
-    evaluation.validate_algorithm(legacy, "diol", "physical_reference")
+    with pytest.raises(ValueError, match="Unknown arm or linearization point"):
+        evaluation.validate_algorithm(legacy, "diol", "physical_reference")
     with pytest.raises(ValueError, match="algorithm version"):
         evaluation.validate_algorithm(legacy, "diol", "transported_chord")
+
+
+def test_prior_dt_label_is_read_only_and_specific_to_the_dt_arm(tmp_path):
+    from script.NACA.train_utility import preflight_algorithm_output
+
+    point = "gaussian_reference"
+    original = {"linearization_point": point, "algorithm_version": "gaussian_reference_v2"}
+    config = {"training": {"linearization_point": point, "derivative_geometry": original}}
+    metrics = tmp_path / "diol_dt" / "metrics.json"
+    metrics.parent.mkdir()
+    metrics.write_text(json.dumps(original), encoding="utf-8")
+    resolved = tmp_path / "config.resolved.json"
+    resolved.write_text(json.dumps(config), encoding="utf-8")
+    before = [f.read_bytes() for f in (metrics, resolved)]
+
+    preflight_algorithm_output(tmp_path, "diol_dt", point)
+    evaluation.validate_algorithm({"experiment_config": config}, "diol_dt",
+                                  "transported_chord", checkpoint=True)
+    with pytest.raises(ValueError, match="algorithm version"):
+        evaluation.validate_algorithm(original, "diol", "transported_chord")
+    with pytest.raises(ValueError, match="algorithm version"):
+        evaluation.validate_algorithm({**original, "algorithm_version": "unknown"},
+                                      "diol_dt", "transported_chord")
+    assert original["algorithm_version"] == "gaussian_reference_v2"
+    assert [f.read_bytes() for f in (metrics, resolved)] == before
