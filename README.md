@@ -1,20 +1,45 @@
 # Derivative-Informed Operator Learning without Derivative Data
 
-Our approach to derivative-informed operator learning (DIOL) requires only forward simulations. We use Ornstein–Uhlenbeck transitions to generate groups of correlated inputs. A Fourier neural operator (FNO) learns to predict the simulator outputs. Within each group, centered finite differences between pairs of outputs also supervise the FNO’s Jacobian–vector products (JVPs).
+Derivative-informed operator learning (DIOL) trains a surrogate $\widetilde{\mathcal{G}}_\theta$ to match the outputs and directional derivatives of a target operator $\mathcal{G}\colon\mathbb{X}\to\mathbb{Y}$. The population objective is the **Sobolev loss**
 
-Both examples compare the resulting model (DIOL-FNO) with a standard FNO trained on outputs alone.
+$$
+\begin{aligned}
+L_{\mathrm{value}}(\theta)
+&= \mathbb{E}_{x\sim\rho}
+\lVert\mathcal{G}(x)-\widetilde{\mathcal{G}}_\theta(x)\rVert_{\mathbb{Y}}^2,\\
+L_{\mathrm{Sobolev}}(\theta;\lambda)
+&= L_{\mathrm{value}}(\theta)
++ \lambda\mathbb{E}_{(x,v)\sim\rho\otimes\gamma}
+\lVert\partial_v\mathcal{G}(x)-\partial_v\widetilde{\mathcal{G}}_\theta(x)\rVert_{\mathbb{Y}}^2.
+\end{aligned}
+$$
+
+Here the input $x\sim\rho$ and the centered Gaussian direction $v\sim\gamma$ are independent, and $\lambda>0$ weights the derivative error.
+
+We use Ornstein–Uhlenbeck transitions to generate groups of $M=3$ correlated inputs. Within each group, we approximate directional derivatives using centered finite differences of the simulator outputs.
+
+In both examples, we compare a Fourier neural operator (FNO) trained on outputs alone with the same architecture trained using DIOL (DIOL-FNO). For both models, the plots show mean relative test errors over five independent runs. Error bars indicate one standard deviation.
 
 ## Bayesian inversion for nonlinear reaction–diffusion
 
-The FNO maps a log-diffusivity field to the solution of a nonlinear reaction–diffusion equation. We invert this map to recover the field from 100 noisy observations.
+For a fixed source $f$ on the unit square $\Omega=(0,1)^2$, the solution $u$ satisfies
+
+$$
+\begin{aligned}
+-\nabla\cdot\bigl(e^{a(s)}\nabla u(s)\bigr)+u(s)^3 &= f(s) && s\in\Omega,\\
+u(s) &= 0 && s\in\partial\Omega.
+\end{aligned}
+$$
+
+**Learned map.** The FNO approximates the solution operator $\mathcal{G}\colon a\mapsto u$. We then infer the log-diffusivity field $a$ from 100 noisy point observations of $u$.
 
 ![Sample source term, log-diffusivity field, and solution with sensor locations](data/NRD/data/m3_t2p5e-3_val512_test512_d1e-3/figures/NRD_visualization_sample.png)
 
-**Test errors.** With 768 training labels, the mean relative JVP error is 9.54% for DIOL-FNO and 11.04% for FNO.
+**Test errors.** DIOL-FNO achieves lower relative $L^2$ errors than FNO for both the solution and its Jacobian–vector products (JVPs). With larger training sets, its accuracy is comparable to that reported for DIFNO. Because DIFNO also requires derivative labels, sample counts alone do not capture the cost of generating the training data.
 
 ![Relative solution and JVP errors versus the number of training labels](data/NRD/data/m3_t2p5e-3_val512_test512_d1e-3/figures/NRD_test_error_mean_std.png)
 
-**Bayesian inversion.** With 6,144 training labels, the DIOL-FNO maximum a posteriori (MAP) estimate has a relative $L^2$ error of **12.16%** against the finite-element MAP estimate.
+**Bayesian inversion.** The DIOL-FNO maximum a posteriori (MAP) estimate has a relative $L^2$ error of **12.16%** with respect to the finite-element MAP estimate.
 
 ![DIOL-FNO reconstruction alongside the finite-element MAP reference and the objective history](data/convergence_gifs/DIOL-FNO_NRD.gif)
 
@@ -22,16 +47,41 @@ The FNO maps a log-diffusivity field to the solution of a nonlinear reaction–d
 
 ## Transonic airfoil optimization
 
-The FNO maps airfoil geometry to the surface pressure coefficient at Mach 0.80. We optimize 38 shape parameters to minimize drag subject to lift, pitching-moment, and thickness constraints.
+At Mach 0.80 and an angle of attack of $1.25^\circ$, we use SU2 to solve the steady compressible Euler equations
+
+$$
+\nabla\cdot(\rho\boldsymbol{v})=0,\qquad
+\nabla\cdot(\rho\boldsymbol{v}\otimes\boldsymbol{v}+p\mathbb{I})=0,\qquad
+\nabla\cdot\bigl((E+p)\boldsymbol{v}\bigr)=0.
+$$
+
+Here $\rho$, $\boldsymbol{v}$, $p$, and $E$ denote density, velocity, pressure, and total energy per unit volume. The velocity satisfies $\boldsymbol{v}\cdot\boldsymbol{n}=0$ on the airfoil surface $\Gamma$.
+
+**Learned map.** The FNO takes the airfoil geometry $g=(g_l,g_u)$ as input and predicts the surface pressure coefficient
+
+$$
+\mathcal{G}\colon g\mapsto C_p=\frac{p-p_\infty}{\rho_\infty|\boldsymbol{v}_\infty|^2/2}.
+$$
+
+Using the predicted pressure distribution, we optimize the Hicks–Henne coefficients $\boldsymbol{\alpha}\in\mathbb{R}^{38}$ to minimize the drag coefficient $C_d$ subject to lift, pitching-moment, and thickness constraints.
 
 ![Two sample airfoils with surface pressure coefficients and SU2 pressure fields](data/NACA/data/m3_t2p5e-3_val512_test512_d1e-3/figures/NACA_visualization_sample.png)
 
-**Test errors.** DIOL-FNO achieves a lower mean relative pressure coefficient error with 3,072 labels (0.696%) than FNO with 24,576 labels (0.712%).
+**Test errors.** DIOL-FNO achieves lower relative $L^1$ errors than FNO for both $C_p$ and its JVPs at every training set size tested. Even with **one-eighth as many labels** (3,072 vs. 24,576), DIOL-FNO achieves a lower mean error in $C_p$ (0.696% vs. 0.712%) and a lower JVP error.
 
 ![Relative pressure, drag, and JVP errors for FNO and DIOL-FNO](data/NACA/data/m3_t2p5e-3_val512_test512_d1e-3/figures/NACA_test_error_mean_std.png)
 
-**Shape optimization.** With 24,576 training labels, DIOL-FNO finds a feasible design with an SU2-verified drag coefficient of **0.00155**.
+**Shape optimization.** DIOL-FNO finds a feasible design with a drag coefficient of **0.00155**, as verified by SU2.
 
 ![SU2 reference and evolving DIOL-FNO design with pressure fields and the drag objective history](data/convergence_gifs/DIOL-FNO_NACA.gif)
 
 [NACA experiment details](script/NACA/README.md)
+
+---
+
+We welcome questions, feedback, and discussion about the method and experiments.
+
+## Reference
+
+Lianghao Cao and Daniel Zhengyu Huang. *Derivative-Informed Operator Learning without Derivative Data*. Preprint.
+<!-- Add the arXiv link once the identifier is available. -->
