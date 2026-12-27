@@ -258,39 +258,27 @@ python -m script.NACA.verify_all_candidates --verify-only
 已有主实验结果时，在仓库根目录分别运行下面三条命令。只重画一张图时，运行对应的一条即可。三条命令都不需要重新训练或做优化。
 
 ```powershell
-# 图 4  两个测试翼型、表面压力系数和流场压力
+# 翼型样本和压力场
 python -m script.NACA.plot_results --visualization-sample
 
-# 图 5  FNO 与 DIOL-FNO 的测试误差
+# 测试误差
 python -m script.NACA.plot_results --test-error
 
-# 图 6  直接 SU2 优化与 DIOL-FNO 优化得到的翼型和压力场
+# 优化结果
 python -m script.NACA.plot_results --optimization
 ```
 
-图片默认保存在 `data/NACA/data/m3_t2p5e-3_val512_test512_d1e-3/figures/`（即 `$D/figures/`）。如需保留现有图片，可在相应命令末尾加 `--output-dir data/NACA/checks/paper_figures`。
+默认输出到 `$D/figures/`。可用 `--output-dir` 指定其他目录。三张 PNG 与 `Paper/figs/` 中的文件同名，绘图不会修改论文目录。
 
-| 正文插图 | 脚本生成的 PNG | `ex_article.tex` 在 `Paper/figs/` 中引用的文件 |
-|---|---|---|
-| 图 4　翼型样本 | `NACA_visualization_sample.png` | `NACA_visualization_sample.png` |
-| 图 5　测试误差 | `NACA_test_error_mean_std.png` | `NACA_test_error_mean_std_chord.png` |
-| 图 6　优化结果 | `NACA_optimization.png` | `NACA_optimization_chord.png` |
+### 5.2 数据与核对方法
 
-**当前脚本中的 DIOL-FNO 使用有 $DT$ 的 `diol_dt` 模型。** 图 5 和图 6 的论文文件名沿用了旧的 `_chord` 后缀。绘图命令不会更新 `../Paper/figs/`。更新论文时，先按下节核对正文和表格中的数值，再将三张 PNG 按表格最后一列的文件名复制到该目录。
+**翼型样本** `NACA_visualization_sample.png` 展示两个测试翼型的几何、表面 $C_p$ 和 SU2 压力场。脚本使用固定种子 `20261119` 抽样，样本行号和流场路径见 `NACA_visualization_sample.json`。
 
-### 5.2 每张图使用的数据与核对方法
+**测试误差** `NACA_test_error_mean_std.png` 展示 FNO 和 DIOL-FNO（`diol_dt`）的 $C_p$、$C_d$ 和 JVP 误差。`NACA_test_error_statistics.csv` 中的 `mean_percent` 和 `sample_std_percentage_points` 分别为五次训练的均值和样本标准差。完整实验还包含补充材料使用的 `diol` 行。
 
-**图 4　翼型样本。** 脚本用固定随机种子 `20261119` 从 `$D/test.npz` 的 512 个测试中心中抽取两个翼型。上排展示几何和表面 $C_p$，其中实线对应上表面，虚线对应下表面。下排展示两个翼型的 SU2 压力场，共用同一色标。可在 `NACA_visualization_sample.json` 中查看样本行号和流场文件路径。
+**优化结果** `NACA_optimization.png` 比较 `reference_su2_8starts/box_0.0025/` 的直接 SU2 优化和 `x8/diol_dt` 的代理优化。图中两个设计的系数见 `NACA_optimization_displayed_metrics.csv`。正文表格使用 `NACA_optimization_metrics.csv` 中 `output` 和 `diol_dt` 的 `su2_cd`、`su2_cl` 和 `su2_cmz` 列。
 
-**图 5　测试误差。** 脚本核对 `test.npz`、`ensemble_metrics.json` 及三种方法共 60 个模型的权重和测试记录。图中只显示 FNO 和 DIOL-FNO，横轴为 3072、6144、12288 和 24576 个训练标签。左图展示 $C_p$（实线）和 $C_D$（虚线）的相对误差，右图展示 $C_p$ 的 JVP 相对误差。每个点为五次独立训练的平均测试误差，误差棒为一个样本标准差。
-
-核对图 5 时，打开 `NACA_test_error_statistics.csv`，按 `training`（`output` 或 `diol_dt`）、`labels` 和 `metric`（`cp_l1`、`cd` 或 `jvp_l1`）筛选。绘图使用 `mean_percent` 和 `sample_std_percentage_points`。这一步只读取已有记录，无需调用 SU2。
-
-**图 6　优化结果。** 需要第 4 节的直接 SU2 优化、代理搜索和候选验证结果。脚本比较 `reference_su2_8starts/box_0.0025/` 的直接优化结果与 `x8/diol_dt`（24576 个训练标签）的代理优化结果。两种方法各从 8 个初值中选出通过 SU2 验证且满足约束的最低阻力设计。上排展示翼型几何和表面 $C_p$，其中几何图还标出 NACA0012 基准翼型。下排展示两个优化翼型的 SU2 压力场。
-
-核对图 6 中的两个设计时，查看 `NACA_optimization_displayed_metrics.csv`。核对正文优化表的四档训练预算时，查看 `NACA_optimization_metrics.csv` 中 `output` 和 `diol_dt` 的 `su2_cd`、`su2_cl` 和 `su2_cmz` 列。
-
-**图 4 和图 6 的流场缓存。** 两条命令都会依据 `$D/config.input.json` 检查 SU2 可执行文件、模板和网格。图 4 复用 `$D/visualization_sample/`，图 6 复用 `$D/optimization_visualization/`。缺少匹配的流场缓存时，脚本会调用 SU2 补算相应翼型的压力场。
+若 `$D/ensemble_metrics.json` 不存在，默认命令可读取 `$D/pipeline/paper/` 中的 `output` 和 `diol_dt` 结果。翼型样本和优化结果优先复用已验证的流场缓存，缺少匹配缓存时会调用 SU2。
 
 ### 5.3 可选核对正文中的训练集最低阻力
 

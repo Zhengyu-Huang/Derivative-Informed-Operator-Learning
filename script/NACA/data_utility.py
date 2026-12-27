@@ -10,8 +10,6 @@ from __future__ import annotations
 import argparse
 import copy
 import csv
-from concurrent.futures import ThreadPoolExecutor
-import hashlib
 import json
 import math
 import os
@@ -23,107 +21,50 @@ import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable
-from zipfile import ZIP_DEFLATED, ZipFile
+from typing import Any
 
 import numpy as np
-from scipy.special import ndtr, ndtri
-from scipy.stats import qmc
 
-# Experiment paths and archived result locations.
-MAIN_NAME = "m3_t2p5e-3_val512_test512_d1e-3"
-RUN_ROOT = Path(__file__).resolve().parents[2] / "data/NACA/data" / MAIN_NAME
-_PHYSICAL = "physical_reference_v3"
-_GAUSSIAN = "gaussian_reference_v2"
+from .archives import (
+    HELDOUT_VERSION, MAIN_NAME, POOL_REQUIRED, POOL_ROW_FIELDS, POOL_SINGLETON_FIELDS,
+    RUN_ROOT, SCALES, SOURCE_REQUIRED, SOURCE_ROW_FIELDS, SOURCE_SINGLETON_FIELDS, SUFFIXES,
+    TRAINING_ENDPOINT_ROLES, TRAINING_LAYOUT, _candidate_prefix, _check_heldout_overlap,
+    _check_independent_pool, _check_neighbor_source, _check_selected_quality,
+    _read_json, _reject_count, _sha256, authenticate_training_source,
+    baseline_training_root, fno_root, heldout_enabled, is_main, parameter_rows,
+    raw_path, read_prefix, relocate_records, replace_with_retry, reuse_training,
+    saved_path, subset_path, training_records, validate_disjoint, write_json,
+    write_prefix_archive,
+)
+from .sampling import (
+    EDGES, SINGLE_FIELDS, _generate_split as _generate_split,
+    _three_neighbor_samples as _three_neighbor_samples, centered_samples,
+    generate_centered_test, generate_independent_fno, independent_fno_samples,
+    plan_digest, prepare_heldout, summarize_shard,
+)
 
-
-def is_main(source):
-    """Only the published case uses the shared sibling FNO data."""
-    return Path(source).name == MAIN_NAME
-
-
-def fno_root(source):
-    return Path(source).parent / "fno"
-
-
-def baseline_training_root(source):
-    return (fno_root(source) if is_main(source) else Path(source)) / "training"
-
-
-def raw_path(source, relative):
-    source, relative = Path(source), Path(relative)
-    parts = relative.parts
-    if is_main(source) and parts:
-        if parts[0].startswith(("fno_train.", "fno_validation.")):
-            return fno_root(source).joinpath(parts[0][4:], *parts[1:])
-        if parts[0] == "raw" and len(parts) > 1 and parts[1] in ("fno_train", "fno_validation"):
-            return fno_root(source).joinpath("raw", parts[1][4:], *parts[2:])
-    return source / relative
-
-
-def subset_path(subsets_root, relative):
-    """The published subset manifest still indexes both methods by xN/arm."""
-    root, relative = Path(subsets_root), Path(relative)
-    if (root.name == "subsets" and is_main(root.parent) and len(relative.parts) >= 2
-            and relative.parts[0] in ("x1", "x2", "x4", "x8") and relative.parts[1] == "output"):
-        root = fno_root(root.parent) / "subsets"
-    return root / relative
-
-
-def saved_path(path, *, legacy=False):
-    """Translate an archived absolute path for I/O, leaving its signed bytes intact.
-
-    Only the old baseline used the bare D/training directory. In the new layout
-    this root belongs to both DIOL methods. Use legacy=True for old documents.
-    """
-    path = Path(path)
-    if not path.is_absolute() or MAIN_NAME not in path.parts:
-        return path
-    idx = path.parts.index(MAIN_NAME) + 1
-    source, tail = Path(*path.parts[:idx]), path.parts[idx:]
-    if tail[:1] in ((_PHYSICAL,), (_GAUSSIAN,)):
-        if tail[1:2] == ("training_" + tail[0],):
-            return source.joinpath("training", *tail[2:])
-        if tail[0] == _GAUSSIAN:
-            return source.joinpath("pipeline", "archive_dt", *tail[1:])
-        return source.joinpath(*tail[1:])
-    if tail[:1] == ("subsets",):
-        return subset_path(source / "subsets", Path(*tail[1:]))
-    if tail[:1] == ("training",) and ((legacy and len(tail) == 1) or tail[2:3] == ("output",)):
-        return fno_root(source).joinpath(*tail)
-    return raw_path(source, Path(*tail))
-
-
-def relocate_records(obj, *, legacy=False):
-    """Return a local view of absolute path fields and file-hash dictionary keys."""
-    if isinstance(obj, str) and MAIN_NAME in obj and Path(obj).is_absolute():
-        return str(saved_path(obj, legacy=legacy))
-    if isinstance(obj, dict):
-        return {relocate_records(k, legacy=legacy): relocate_records(v, legacy=legacy)
-                for k, v in obj.items()}
-    if isinstance(obj, (tuple, list)):
-        return type(obj)(relocate_records(v, legacy=legacy) for v in obj)
-    return obj
-
+# Keep the public entry points used by the paper scripts and existing notebooks.
+__all__ = [
+    "SU2EndpointRunner", "EndpointResult", "SURFACE_FLAGS", "canonicalize_surface",
+    "pressure_force_coefficients", "pressure_moment_coefficient", "load_config",
+    "REPOSITORY_ROOT", "DATA_ROOT", "SUBSETS_ROOT", "RUN_ROOT", "MAIN_NAME", "SCALES",
+    "TRIPLES_PER_SCALE", "EDGES", "SUFFIXES", "SINGLE_FIELDS", "HELDOUT_VERSION",
+    "POOL_REQUIRED", "POOL_ROW_FIELDS", "POOL_SINGLETON_FIELDS", "SOURCE_REQUIRED",
+    "SOURCE_ROW_FIELDS", "SOURCE_SINGLETON_FIELDS", "TRAINING_LAYOUT", "TRAINING_ENDPOINT_ROLES",
+    "authenticate_training_source", "baseline_training_root", "fno_root", "heldout_enabled",
+    "is_main", "parameter_rows", "raw_path", "read_prefix", "relocate_records",
+    "replace_with_retry", "reuse_training", "saved_path", "subset_path", "training_records",
+    "validate_disjoint", "write_json", "write_prefix_archive", "centered_samples",
+    "generate_centered_test", "generate_independent_fno", "independent_fno_samples",
+    "plan_digest", "prepare_heldout", "summarize_shard", "prepare", "subsets_main", "main",
+]
 
 SURFACE_FLAGS = {"upper": 1, "lower": 0}
-
-
-def _read_json(path: Path | str) -> dict[str, Any]:
-    with Path(path).open(encoding="utf-8") as stream:
-        return json.load(stream)
 
 
 def _resolve_path(workspace: Path, value: str | Path) -> Path:
     path = Path(value)
     return path if path.is_absolute() else workspace / path
-
-
-def _write_json(path: Path, value: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("w", encoding="utf-8") as stream:
-        json.dump(value, stream, indent=2)
-        stream.write("\n")
 
 
 def _read_numeric_csv(path: Path) -> dict[str, np.ndarray]:
@@ -144,30 +85,6 @@ def _set_option(text: str, key: str, value: str) -> str:
     if pattern.search(text):
         return pattern.sub(replacement, text, count=1)
     return text.rstrip() + f"\n{replacement}\n"
-
-
-def _sha256(path: Path | str) -> str:
-    with Path(path).open("rb") as stream:
-        return hashlib.file_digest(stream, "sha256").hexdigest()
-
-
-def replace_with_retry(source: Path, destination: Path) -> None:
-    """Allow brief Windows reader/antivirus locks without losing atomic writes."""
-    for attempt in range(10):
-        try:
-            source.replace(destination)
-            return
-        except PermissionError:
-            if attempt == 9:
-                raise
-            time.sleep(.05 * (attempt + 1))
-
-
-def write_json(path: Path, value: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    partial = path.with_suffix(path.suffix + ".partial")
-    partial.write_text(json.dumps(value, indent=2) + "\n", encoding="utf-8")
-    replace_with_retry(partial, path)
 
 
 def _deduplicated_sorted(x: np.ndarray, *values: np.ndarray) -> tuple[np.ndarray, ...]:
@@ -324,9 +241,7 @@ class SU2EndpointRunner:
             raise ValueError("Shape dimension does not match centers and surfaces")
         self.points_per_branch = int(shape["surface_points_per_branch"])
         self.threads = int(su2["threads"])
-        self.residual_limit = float(
-            su2.get("dataset_acceptance_residual_log10", su2.get("residual_log10_max", -8.0))
-        )
+        self.residual_limit = float(su2.get("dataset_acceptance_residual_log10", -8.0))
         self.aoa_deg = float(su2["angle_of_attack_deg"])
         self.dataset_overrides = {
             str(key): str(value) for key, value in su2.get("dataset_only_overrides", {}).items()
@@ -555,7 +470,7 @@ class SU2EndpointRunner:
             "cp_moment_absolute_error": moment_absolute_error,
             "wall_seconds": deform_seconds + flow_seconds,
         }
-        _write_json(summary_path, summary)
+        write_json(summary_path, summary)
         if self.cleanup_successful_endpoint_meshes:
             for generated_mesh in (
                 endpoint_dir / "mesh_baseline.su2",
@@ -625,917 +540,11 @@ def _shape_basis(config: dict[str, Any]) -> np.ndarray:
     return basis
 
 
-SUFFIXES = ("center", "minus", "plus")
-EDGES = (("center", "minus"), ("center", "plus"), ("minus", "plus"))
-
-
-def _three_neighbor_samples(*, count: int, dimension: int, bound: float,
-                            rho: float, beta: float, seed: int,
-                            secondary_seed: int, third_seed: int) -> dict[str, np.ndarray]:
-    """Three OU neighbors of a latent base; the base has no pressure label.
-
-    Archive suffixes center/minus/plus are retained for the three-endpoint
-    readers, but represent neighbor_1/neighbor_2/neighbor_3 in this layout.
-    """
-    exponent = math.ceil(math.log2(max(count, 1)))
-    epsilon = np.finfo(np.float64).eps
-    # Keep the established streams: base and first innovation share the
-    # primary 2d Sobol plan; the other innovations have independent scrambles.
-    primary = qmc.Sobol(d=2 * dimension, scramble=True, seed=seed).random_base2(exponent)[:count]
-    primary = ndtri(np.clip(primary, epsilon, 1.0 - epsilon))
-    base = primary[:, :dimension]
-    innovations = [primary[:, dimension:]]
-    for stream_seed in (secondary_seed, third_seed):
-        uniform = qmc.Sobol(d=dimension, scramble=True, seed=stream_seed).random_base2(exponent)[:count]
-        innovations.append(ndtri(np.clip(uniform, epsilon, 1.0 - epsilon)))
-    result = {"latent_base": base, "amplitude_base": bound * (2.0 * ndtr(base) - 1.0)}
-    for suffix, innovation in zip(SUFFIXES, innovations):
-        latent = rho * base + beta * innovation
-        result[f"innovation_{suffix}"] = innovation
-        result[f"latent_{suffix}"] = latent
-        result[f"amplitude_{suffix}"] = bound * (2.0 * ndtr(latent) - 1.0)
-    return result
-
-
-def _empty_records() -> dict[str, list[Any]]:
-    records: dict[str, list[Any]] = {}
-    for suffix in SUFFIXES:
-        for field in (
-            "geometry",
-            "pressure",
-            "lift",
-            "drag",
-            "moment",
-            "maximum_thickness",
-            "residual",
-            "iterations",
-            "wall_seconds",
-        ):
-            records[f"{field}_{suffix}"] = []
-    return records
-
-
-def _generate_split(
-    *,
-    split: str,
-    target_count: int,
-    samples: dict[str, np.ndarray],
-    runner: SU2EndpointRunner,
-    basis: np.ndarray,
-    bound: float,
-    rho: float,
-    beta: float,
-    output_dir: Path,
-    baseline_holder: dict[str, np.ndarray],
-    baseline_consistency_rtol: float,
-    endpoint_workers: int,
-    candidate_offset: int = 0,
-    progress_callback: Callable[[int, int, int], None] | None = None,
-) -> dict[str, np.ndarray]:
-    if not {"latent_base", "amplitude_base"}.issubset(samples):
-        raise ValueError("Generation requires three OU neighbors without base labels")
-    output_dir.mkdir(parents=True, exist_ok=True)
-    records = _empty_records()
-    accepted_indices: list[int] = []
-    baseline_estimates: list[np.ndarray] = []
-    rejection_count = 0
-    rejectable_messages = (
-        "Self-intersecting canonical airfoil",
-        "Invalid mesh cell area",
-        "Mesh deformation did not converge",
-        "Flow residual",
-    )
-    candidate_count = samples["latent_center"].shape[0]
-    for candidate_index in range(candidate_count):
-        if len(accepted_indices) == target_count:
-            break
-        global_candidate_index = candidate_offset + candidate_index
-        triple_dir = output_dir / "raw" / split / f"triple_{global_candidate_index:05d}"
-        amplitudes = {
-            suffix: samples[f"amplitude_{suffix}"][candidate_index]
-            for suffix in SUFFIXES
-        }
-        rejection_path = triple_dir / "rejection.json"
-        try:
-            if rejection_path.exists():
-                previous = _read_json(rejection_path)
-                if all(
-                    np.array_equal(
-                        np.asarray(previous.get(f"amplitude_{suffix}", [])),
-                        amplitudes[suffix],
-                    )
-                    for suffix in SUFFIXES
-                ):
-                    raise RuntimeError(str(previous["reason"]))
-            with ThreadPoolExecutor(max_workers=endpoint_workers) as executor:
-                futures = {
-                    suffix: executor.submit(
-                        runner.run, amplitudes[suffix], triple_dir / suffix
-                    )
-                    for suffix in SUFFIXES
-                }
-                results = {suffix: futures[suffix].result() for suffix in SUFFIXES}
-        except RuntimeError as error:
-            if not any(message in str(error) for message in rejectable_messages):
-                raise
-            rejection_count += 1
-            _write_json(
-                rejection_path,
-                {
-                    "candidate_index": global_candidate_index,
-                    **{
-                        f"amplitude_{suffix}": amplitudes[suffix].tolist()
-                        for suffix in SUFFIXES
-                    },
-                    "reason": str(error),
-                },
-            )
-            print(f"[{split}] rejected candidate {global_candidate_index}: {error}", flush=True)
-            if progress_callback is not None:
-                progress_callback(len(accepted_indices), global_candidate_index, rejection_count)
-            continue
-
-        accepted_indices.append(candidate_index)
-        for suffix in SUFFIXES:
-            result = results[suffix]
-            amplitude = amplitudes[suffix]
-            baseline_estimates.append(
-                result.geometry - np.einsum("d,dcn->cn", amplitude, basis)
-            )
-            for field, value in (
-                ("geometry", result.geometry),
-                ("pressure", result.pressure),
-                ("lift", result.lift),
-                ("drag", result.drag),
-                ("moment", result.moment_z),
-                ("maximum_thickness", result.maximum_thickness),
-                ("residual", result.residual_log10),
-                ("iterations", result.iterations),
-                ("wall_seconds", result.wall_seconds),
-            ):
-                records[f"{field}_{suffix}"].append(value)
-        center = results["center"]
-        minus = results["minus"]
-        plus = results["plus"]
-        print(
-            f"[{split}] triple {len(accepted_indices)}/{target_count} "
-            f"(candidate {global_candidate_index}): "
-            f"CD=(0:{center.drag:.6f}, 1:{minus.drag:.6f}, 2:{plus.drag:.6f})",
-            flush=True,
-        )
-        if progress_callback is not None:
-            progress_callback(len(accepted_indices), global_candidate_index, rejection_count)
-
-    if len(accepted_indices) != target_count:
-        raise RuntimeError(
-            f"Only accepted {len(accepted_indices)}/{target_count} triples for {split}; "
-            f"the fixed candidate pool of {candidate_count} remaining candidates was exhausted"
-        )
-    arrays = {key: np.asarray(value) for key, value in records.items()}
-    selected = np.asarray(accepted_indices)
-    arrays.update({key: value[selected] for key, value in samples.items()})
-    estimated_baseline = np.mean(np.stack(baseline_estimates), axis=0)
-    if "value" in baseline_holder:
-        difference = np.linalg.norm(estimated_baseline - baseline_holder["value"])
-        reference = max(np.linalg.norm(baseline_holder["value"]), np.finfo(float).tiny)
-        relative_difference = difference / reference
-        baseline_holder.setdefault("maximum_relative_difference", np.asarray(0.0))
-        baseline_holder["maximum_relative_difference"] = np.asarray(
-            max(float(baseline_holder["maximum_relative_difference"]), relative_difference)
-        )
-        if relative_difference > baseline_consistency_rtol:
-            raise RuntimeError("Inconsistent fitted baseline geometry across splits")
-    else:
-        baseline_holder["value"] = estimated_baseline
-    arrays.update(
-        {
-            "baseline_geometry": baseline_holder["value"],
-            "rho": np.asarray(rho),
-            "beta": np.asarray(beta),
-            "half_step": np.asarray(0.5 * beta),
-            "uniform_bound_chords": np.asarray(bound),
-            "sampling_kind": np.asarray("three_ou_neighbors_without_base"),
-            "training_layout": np.asarray("three_neighbors_without_base"),
-            "endpoint_roles": np.asarray(["neighbor_1", "neighbor_2", "neighbor_3"]),
-            "training_time": np.asarray(-math.log(rho)),
-            "candidate_indices": selected.astype(np.int64) + candidate_offset,
-            "rejection_count": np.asarray(rejection_count, dtype=np.int64),
-        }
-    )
-    output_path = output_dir / f"{split}.npz"
-    np.savez_compressed(output_path, **arrays)
-    return arrays
-
-
-# Shared samplers for validation, normalized testing and FNO labels.
-SINGLE_FIELDS = {
-    "baseline_geometry", "rho", "beta", "half_step", "uniform_bound_chords",
-    "sampling_kind", "rejection_count",
-    "training_layout", "endpoint_roles", "training_time", "test_distance", "parameter_norm", "evaluation_points",
-}
-
-
-def plan_digest(samples: dict[str, np.ndarray]) -> str:
-    digest = hashlib.sha256()
-    for key, value in sorted(samples.items()):
-        digest.update(f"{key}:{value.shape}:{value.dtype}".encode())
-        digest.update(memoryview(np.ascontiguousarray(value)).cast("B"))
-    return digest.hexdigest()
-
-
-def summarize_shard(arrays: dict[str, np.ndarray], *, count: int, bound: float,
-                    residual_limit: float) -> dict[str, Any]:
-    """Refuse to commit NaNs, partial arrays, or invalid solver results."""
-    for key, value in arrays.items():
-        if key not in SINGLE_FIELDS and value.shape[0] != count:
-            raise ValueError(f"Wrong row count in {key}: {value.shape}")
-        if np.issubdtype(value.dtype, np.number) and not np.isfinite(value).all():
-            raise ValueError(f"Nonfinite data in {key}")
-    indices = arrays["candidate_indices"]
-    if not np.all(np.diff(indices) > 0):
-        raise ValueError("Candidate indices must be strictly increasing")
-    amplitude_min = min(float(arrays[f"amplitude_{suffix}"].min()) for suffix in SUFFIXES)
-    amplitude_max = max(float(arrays[f"amplitude_{suffix}"].max()) for suffix in SUFFIXES)
-    if amplitude_min < -bound or amplitude_max > bound:
-        raise ValueError("A triple left the requested physical box")
-    maximum_residual = max(float(arrays[f"residual_{suffix}"].max()) for suffix in SUFFIXES)
-    if maximum_residual > residual_limit:
-        raise ValueError("A committed endpoint did not meet the fixed residual limit")
-    minimum_thickness = min(float((arrays[f"geometry_{suffix}"][:, 0]
-                                   - arrays[f"geometry_{suffix}"][:, 1]).min())
-                            for suffix in SUFFIXES)
-    if minimum_thickness <= 0:
-        raise ValueError("A committed airfoil self-intersects")
-    return {
-        "triples": count,
-        "successful_endpoint_labels": 3 * count,
-        "first_accepted_candidate": int(indices[0]),
-        "last_accepted_candidate": int(indices[-1]),
-        "rejected_candidates": int(arrays["rejection_count"]),
-        "minimum_amplitude": amplitude_min, "maximum_amplitude": amplitude_max,
-        "maximum_residual_log10": maximum_residual,
-        "minimum_canonical_thickness": minimum_thickness,
-        "mean_endpoint_wall_seconds": float(np.mean([
-            arrays[f"wall_seconds_{suffix}"].mean() for suffix in SUFFIXES])),
-        "edge_mean_squared_amplitude_difference": {
-            f"{left}_{right}": float(np.mean(
-                (arrays[f"amplitude_{right}"] - arrays[f"amplitude_{left}"]) ** 2
-            )) for left, right in EDGES
-        },
-    }
-
-
-def centered_samples(*, count: int, dimension: int, bound: float,
-                     test_distance: float, seed: int) -> dict[str, np.ndarray]:
-    """Plan symmetric physical endpoints for a centered JVP test."""
-    exponent = math.ceil(math.log2(max(count, 1)))
-    unit = qmc.Sobol(d=2 * dimension, scramble=True, seed=seed).random_base2(exponent)[:count]
-    epsilon = np.finfo(np.float64).eps
-    unit = np.clip(unit, epsilon, 1.0 - epsilon)
-    latent_center = ndtri(unit[:, :dimension])
-    innovation = ndtri(unit[:, dimension:])
-    amplitude_center = bound * (2.0 * ndtr(latent_center) - 1.0)
-    pdf_center = np.exp(-0.5 * latent_center**2) / math.sqrt(2.0 * math.pi)
-    amplitude_direction = 2.0 * bound * pdf_center * innovation
-    raw_direction = amplitude_direction.copy()
-    norms = np.linalg.norm(raw_direction, axis=1)
-    valid = np.isfinite(norms) & (norms > np.finfo(float).tiny)
-    amplitude_direction = raw_direction / np.where(valid, norms, 1.)[:, None]
-    amplitude_minus = amplitude_center - 0.5 * test_distance * amplitude_direction
-    amplitude_plus = amplitude_center + 0.5 * test_distance * amplitude_direction
-    inside_bounds = np.all(
-        (amplitude_minus >= -bound) & (amplitude_minus <= bound)
-        & (amplitude_plus >= -bound) & (amplitude_plus <= bound), axis=1,
-    )
-    result = {
-        "latent_center": latent_center, "innovation": innovation,
-        "amplitude_center": amplitude_center, "amplitude_direction": amplitude_direction,
-        "amplitude_minus": amplitude_minus, "amplitude_plus": amplitude_plus,
-        "inside_bounds": inside_bounds & valid,
-    }
-    distance = np.linalg.norm(amplitude_plus - amplitude_minus, axis=1)
-    result.update(raw_amplitude_direction=raw_direction, endpoint_distance=distance,
-        amplitude_direction=(amplitude_plus-amplitude_minus)/np.where(distance > 0, distance, 1.)[:, None])
-    return result
-
-
-def generate_centered_test(*, samples: dict[str, np.ndarray], target_count: int,
-                           runner: SU2EndpointRunner, basis: np.ndarray, bound: float,
-                           test_distance: float, output: Path,
-                           baseline_holder: dict[str, np.ndarray],
-                           baseline_consistency_rtol: float,
-                           endpoint_workers: int) -> dict[str, np.ndarray]:
-    """Solve the centered test in candidate order, retaining all quality evidence."""
-    records = _empty_records()
-    accepted_indices: list[int] = []
-    baseline_estimates: list[np.ndarray] = []
-    rejection_count = 0
-    rejectable_messages = (
-        "Self-intersecting canonical airfoil", "Invalid mesh cell area",
-        "Mesh deformation did not converge", "Flow residual",
-    )
-    for candidate_index in range(samples["latent_center"].shape[0]):
-        if len(accepted_indices) == target_count:
-            break
-        triple_dir = output / "raw" / "test" / f"triple_{candidate_index:05d}"
-        amplitudes = {
-            suffix: samples[f"amplitude_{suffix}"][candidate_index]
-            for suffix in SUFFIXES
-        }
-        rejection_path = triple_dir / "rejection.json"
-        if not bool(samples["inside_bounds"][candidate_index]):
-            rejection_count += 1
-            write_json(rejection_path, {
-                "candidate_index": candidate_index,
-                "reason": "Centered endpoint outside physical parameter bounds",
-                **{f"amplitude_{suffix}": amplitudes[suffix].tolist()
-                   for suffix in SUFFIXES},
-            })
-            print(f"[test] rejected candidate {candidate_index}: outside parameter bounds",
-                  flush=True)
-            continue
-        try:
-            if rejection_path.exists():
-                previous = _read_json(rejection_path)
-                if all(np.array_equal(np.asarray(previous.get(f"amplitude_{suffix}", [])),
-                                      amplitudes[suffix]) for suffix in SUFFIXES):
-                    raise RuntimeError(str(previous["reason"]))
-            with ThreadPoolExecutor(max_workers=endpoint_workers) as executor:
-                futures = {
-                    suffix: executor.submit(runner.run, amplitudes[suffix], triple_dir / suffix)
-                    for suffix in SUFFIXES
-                }
-                results = {suffix: futures[suffix].result() for suffix in SUFFIXES}
-        except RuntimeError as error:
-            if not any(message in str(error) for message in rejectable_messages):
-                raise
-            rejection_count += 1
-            write_json(rejection_path, {
-                "candidate_index": candidate_index, "reason": str(error),
-                **{f"amplitude_{suffix}": amplitudes[suffix].tolist()
-                   for suffix in SUFFIXES},
-            })
-            print(f"[test] rejected candidate {candidate_index}: {error}", flush=True)
-            continue
-        accepted_indices.append(candidate_index)
-        for suffix in SUFFIXES:
-            result = results[suffix]
-            baseline_estimates.append(
-                result.geometry - np.einsum("d,dcn->cn", amplitudes[suffix], basis)
-            )
-            for field, value in (
-                ("geometry", result.geometry), ("pressure", result.pressure),
-                ("lift", result.lift), ("drag", result.drag),
-                ("moment", result.moment_z), ("maximum_thickness", result.maximum_thickness),
-                ("residual", result.residual_log10), ("iterations", result.iterations),
-                ("wall_seconds", result.wall_seconds),
-            ):
-                records[f"{field}_{suffix}"].append(value)
-        print(f"[test] triple {len(accepted_indices)}/{target_count} "
-              f"(candidate {candidate_index})", flush=True)
-    if len(accepted_indices) != target_count:
-        raise RuntimeError(f"Only accepted {len(accepted_indices)}/{target_count} "
-                           "centered test triples; increase candidate pool")
-    arrays = {key: np.asarray(value) for key, value in records.items()}
-    selected = np.asarray(accepted_indices, dtype=np.int64)
-    arrays.update({key: value[selected] for key, value in samples.items()
-                   if key != "inside_bounds"})
-    estimated_baseline = np.mean(np.stack(baseline_estimates), axis=0)
-    if "value" in baseline_holder:
-        relative = np.linalg.norm(estimated_baseline - baseline_holder["value"]) / max(
-            np.linalg.norm(baseline_holder["value"]), np.finfo(float).tiny
-        )
-        if relative > baseline_consistency_rtol:
-            raise RuntimeError("Inconsistent fitted baseline geometry for centered test")
-        baseline_holder["maximum_relative_difference"] = np.asarray(max(
-            float(baseline_holder.get("maximum_relative_difference", 0.0)), relative
-        ))
-    else:
-        baseline_holder["value"] = estimated_baseline
-    distance = np.asarray(arrays["endpoint_distance"], dtype=np.float64)
-    if not np.allclose(distance, test_distance, rtol=1e-10, atol=1e-14):
-        raise ValueError("Normalized endpoint distance differs from requested distance")
-    for name in ("pressure", "lift", "drag"):
-        delta = np.asarray(arrays[f"{name}_plus"], dtype=np.float64) - np.asarray(arrays[f"{name}_minus"], dtype=np.float64)
-        divisor = distance.reshape((-1,) + (1,)*(delta.ndim-1))
-        arrays[f"{name}_derivative_center"] = delta / divisor
-    arrays.update(direction_center=np.einsum("id,dcp->icp", arrays["amplitude_direction"], basis),
-        baseline_geometry=baseline_holder["value"], uniform_bound_chords=np.asarray(bound),
-        candidate_indices=selected, rejection_count=np.asarray(rejection_count),
-        sampling_kind=np.asarray("normalized_centered_probit_tangent"),
-        test_distance=np.asarray(test_distance), parameter_norm=np.asarray("euclidean_design_coefficients"),
-        evaluation_points=np.asarray("centers"))
-    np.savez_compressed(output / "test.npz", **arrays)
-    return arrays
-
-
-def independent_fno_samples(*, count: int, dimension: int, bound: float,
-                            seed: int) -> np.ndarray:
-    """Freeze one independent, scrambled Sobol point pool in the physical box."""
-    exponent = math.ceil(math.log2(max(count, 1)))
-    uniform = qmc.Sobol(d=dimension, scramble=True, seed=seed).random_base2(exponent)[:count]
-    epsilon = np.finfo(np.float64).eps
-    return bound * (2.0 * np.clip(uniform, epsilon, 1.0 - epsilon) - 1.0)
-
-
-def generate_independent_fno(*, samples: np.ndarray, target: int, runner: SU2EndpointRunner,
-                             output: Path, protocol_hash: str, seed: int, bound: float,
-                             update: Callable[..., None], split: str = "fno_train") -> dict[str, Any]:
-    """Quality-filter fixed point candidates, reusing immutable endpoint caches."""
-    path = raw_path(output, f"{split}.npz")
-    metadata_path = raw_path(output, f"{split}.metadata.json")
-    if metadata_path.exists():
-        metadata = _read_json(metadata_path)
-        if (metadata["protocol_sha256"] != protocol_hash or metadata["points"] != target
-                or not path.is_file() or metadata["sha256"] != _sha256(path)):
-            raise ValueError("Completed independent FNO archive failed resume validation")
-        return metadata
-    if path.exists():
-        raise FileExistsError(f"Refusing to overwrite an independent FNO archive without metadata: {path}")
-    path.parent.mkdir(parents=True, exist_ok=True)
-    endpoint_root = raw_path(output, Path("raw") / split)
-    records = {name: [] for name in ("geometry", "pressure", "amplitude", "lift", "drag",
-                                     "residual_log10", "candidate_indices")}
-    rejectable = ("Self-intersecting canonical airfoil", "Invalid mesh cell area",
-                  "Mesh deformation did not converge", "Flow residual")
-    rejected = 0
-    for index, amplitude in enumerate(samples):
-        if len(records["candidate_indices"]) == target:
-            break
-        directory = endpoint_root / f"point_{index:05d}"
-        rejection_path = directory / "rejection.json"
-        try:
-            if rejection_path.exists():
-                previous = _read_json(rejection_path)
-                if np.array_equal(np.asarray(previous.get("amplitude", [])), amplitude):
-                    raise RuntimeError(previous["reason"])
-            result = runner.run(amplitude, directory)
-        except RuntimeError as error:
-            if not any(reason in str(error) for reason in rejectable):
-                raise
-            rejected += 1
-            write_json(rejection_path, {"candidate_index": index,
-                                       "amplitude": amplitude.tolist(), "reason": str(error)})
-            continue
-        if (result.geometry.shape != (3, 256) or result.pressure.shape != (2, 256)
-                or not np.isfinite(result.geometry).all() or not np.isfinite(result.pressure).all()
-                or not np.isfinite([result.lift, result.drag, result.residual_log10]).all()
-                or result.residual_log10 > runner.residual_limit
-                or np.min(result.geometry[0] - result.geometry[1]) <= 0):
-            raise ValueError("Independent FNO endpoint failed finite/shape/flow quality checks")
-        for key, value in (("geometry", result.geometry), ("pressure", result.pressure),
-                           ("amplitude", amplitude), ("lift", result.lift), ("drag", result.drag),
-                           ("residual_log10", result.residual_log10), ("candidate_indices", index)):
-            records[key].append(value)
-        accepted = len(records["candidate_indices"])
-        if accepted % 32 == 0 or accepted == target:
-            update("fno_generate", "running", completed_fno_points=accepted,
-                   rejected_fno_candidates=rejected, last_fno_candidate=index)
-    accepted = len(records["candidate_indices"])
-    if accepted != target:
-        raise RuntimeError(f"Independent FNO fixed candidate pool exhausted: accepted {accepted}/{target}")
-    arrays = {key: np.asarray(value) for key, value in records.items()}
-    arrays.update(sampling_kind=np.asarray("independent_scrambled_sobol"),
-                  endpoint_role=np.asarray("independent_fno"), uniform_bound_chords=np.asarray(bound),
-                  seed=np.asarray(seed, dtype=np.int64), rejection_count=np.asarray(rejected, dtype=np.int64))
-    temporary = path.with_suffix(".npz.partial")
-    with temporary.open("wb") as stream:
-        np.savez_compressed(stream, **arrays)
-    replace_with_retry(temporary, path)
-    # The sealed manifest uses the logical split name across both layouts.
-    metadata = {"file": f"{split}.npz", "sha256": _sha256(path), "protocol_sha256": protocol_hash,
-                "points": target, "successful_endpoint_labels": target,
-                "attempted_candidates": int(arrays["candidate_indices"][-1]) + 1,
-                "rejected_candidates": rejected, "candidate_pool": len(samples), "seed": seed,
-                "sampling_kind": "independent_scrambled_sobol",
-                "maximum_residual_log10": float(arrays["residual_log10"].max())}
-    write_json(metadata_path, metadata)
-    return metadata
-
-
-# Held-out split construction and training-data provenance.
-HELDOUT_VERSION = 2
-
-
-def heldout_enabled(config):
-    return config.get("heldout_protocol", {}).get("version") == HELDOUT_VERSION
-
-
-def parameter_rows(path):
-    with np.load(path, allow_pickle=False) as data:
-        if "amplitude" in data:
-            return np.asarray(data["amplitude"], dtype=np.float64)
-        return np.concatenate([data[f"amplitude_{s}"] for s in ("center", "minus", "plus")])
-
-
-def validate_disjoint(paths):
-    seen = set()
-    for path in paths:
-        rows = parameter_rows(path)
-        keys = {row.tobytes() for row in np.ascontiguousarray(rows)}
-        if len(keys) != len(rows) or seen.intersection(keys):
-            raise ValueError(f"Repeated design within or across splits: {path}")
-        seen.update(keys)
-
-
-def prepare_heldout(config: dict[str, Any], output: Path, *, runner: SU2EndpointRunner,
-                    basis: np.ndarray, bound: float, config_path: Path,
-                    source_hashes: dict[str, str],
-                    baseline_holder: dict[str, np.ndarray]) -> dict[str, Any]:
-    """Generate both held-out splits from independent, pinned candidate plans."""
-    if not heldout_enabled(config):
-        raise ValueError("Use the v2 independent-validation and normalized-test configuration")
-    spec = config["heldout_protocol"]
-    count = int(config["data"]["local_pair_triples"]["validation"])
-    points = int(spec["fno_validation_points"])
-    tests = int(config["data"]["centered_triples"]["test"])
-    distance = float(spec["test_distance"])
-    if min(count, points, tests) <= 0 or not math.isfinite(distance) or distance <= 0:
-        raise ValueError("Positive held-out counts and test distance required")
-    time = float(config["training_neighbors_without_base"]["time"])
-    rho, beta = math.exp(-time), math.sqrt(-math.expm1(-2*time))
-    seeds = spec["seeds"]
-    if len(set(seeds.values())) != len(seeds):
-        raise ValueError("Held-out random streams must be distinct")
-    val_samples = _three_neighbor_samples(count=2*count, dimension=runner.dimension,
-        bound=bound, rho=rho, beta=beta, seed=seeds["diol"],
-        secondary_seed=seeds["diol_second"], third_seed=seeds["diol_third"])
-    fno_samples = independent_fno_samples(count=2*points, dimension=runner.dimension,
-        bound=bound, seed=seeds["fno"])
-    test_samples = centered_samples(count=4*tests, dimension=runner.dimension,
-        bound=bound, test_distance=distance, seed=seeds["test"])
-    plan = {"schema_version": HELDOUT_VERSION, "config_sha256": _sha256(config_path),
-        "source_hashes": source_hashes, "validation_triples": count,
-        "fno_validation_points": points, "test_triples": tests,
-        "validation_time": time, "test_distance": distance,
-        "direction_norm": "euclidean_design_coefficients", "seeds": seeds,
-        "candidate_hashes": {"validation": plan_digest(val_samples),
-            "fno_validation": plan_digest({"amplitude": fno_samples}),
-            "test": plan_digest(test_samples)}}
-    plan_path = output / "heldout_plan.json"
-    if plan_path.exists() and _read_json(plan_path) != plan:
-        raise ValueError("Held-out protocol changed; use a new experiment directory")
-    write_json(plan_path, plan)
-    digest = _sha256(plan_path)
-    result = {}
-    local = config["local_pair_triple_transport"]
-    for split, n in (("validation", count), ("test", tests)):
-        path, meta_path = output/f"{split}.npz", output/f"{split}.metadata.json"
-        if meta_path.exists():
-            meta = _read_json(meta_path)
-            if meta["heldout_plan_sha256"] != digest or meta["triples"] != n or _sha256(path) != meta["sha256"]:
-                raise ValueError("Completed held-out archive changed")
-            with np.load(path, allow_pickle=False) as archive:
-                baseline_holder.setdefault("value", archive["baseline_geometry"])
-        else:
-            if split == "validation":
-                arrays = _generate_split(split=split, target_count=n, samples=val_samples,
-                    runner=runner, basis=basis, bound=bound, rho=rho, beta=beta,
-                    output_dir=output, baseline_holder=baseline_holder,
-                    baseline_consistency_rtol=float(local["baseline_consistency_relative_tolerance"]),
-                    endpoint_workers=int(local["parallel_endpoint_workers"]))
-            else:
-                arrays = generate_centered_test(samples=test_samples, target_count=n,
-                    runner=runner, basis=basis, bound=bound, test_distance=distance,
-                    output=output, baseline_holder=baseline_holder,
-                    baseline_consistency_rtol=float(local["baseline_consistency_relative_tolerance"]),
-                    endpoint_workers=int(local["parallel_endpoint_workers"]))
-            meta = {**summarize_shard(arrays, count=n, bound=bound,
-                residual_limit=runner.residual_limit), "file": path.name,
-                "sha256": _sha256(path), "heldout_plan_sha256": digest,
-                "role": "held_out_not_training", "sampling_kind": str(arrays["sampling_kind"])}
-            if split == "test":
-                meta.update(generated_labels=3*n, evaluated_outputs=n, jvp_count=n,
-                    test_distance=distance, evaluation_points="centers")
-            write_json(meta_path, meta)
-        result[split] = meta
-    result["fno_validation"] = generate_independent_fno(samples=fno_samples,
-        target=points, runner=runner, output=output, protocol_hash=digest,
-        seed=seeds["fno"], bound=bound, update=lambda *a, **k: None, split="fno_validation")
-    validate_disjoint([raw_path(output, f"{s}.npz") for s in result])
-    return result
-
-
-def training_records(root, manifest, *, allow_external=True):
-    """Locate raw SU2 records and authenticate their original generation documents."""
-
-    root = Path(root)
-    source = manifest.get("training_source")
-    if source is None:
-        return root, root, manifest
-
-    # Consolidated runs keep the signed originals locally. Their recorded
-    # source path is historical and need not exist on this machine.
-    documents = root / "pipeline/training_source"
-    if not documents.exists():
-        if not allow_external:
-            raise ValueError("Reuse the original training source, not a previously reused cohort")
-        root = Path(source["root"]).resolve(strict=True)
-        documents = root / "pipeline/training_source"
-        if not documents.exists():
-            documents = root
-    for filename, key in (("manifest.json", "manifest_sha256"),
-                          ("protocol.json", "protocol_sha256"),
-                          ("config.input.json", "config_sha256")):
-        if _sha256(documents / filename) != source[key]:
-            raise ValueError(f"Original training provenance changed: {filename}")
-    original = _read_json(documents / "manifest.json")
-    for name in ("train", "fno_train"):
-        expected = source[f"{name}_sha256"]
-        if any(m["splits"][name]["sha256"] != expected for m in (original, manifest)):
-            raise ValueError("Reused training archive differs from its original provenance")
-    return root, documents, original
-
-
-def authenticate_training_source(source, output, config, source_hashes):
-    """Reject incompatible or altered sources before spending held-out solves."""
-    source = Path(source).resolve(strict=True)
-    if source == output.resolve():
-        raise ValueError("Training reuse requires a distinct output directory")
-    source, documents, old = training_records(
-        source, _read_json(source/"manifest.json"), allow_external=False)
-    if "training_source" in old:
-        raise ValueError("Reuse the original training source, not a previously reused cohort")
-    old_config = _read_json(documents/"config.input.json")
-    old_protocol = _read_json(documents/"protocol.json")
-    if _sha256(documents/"protocol.json") != old["protocol_sha256"]:
-        raise ValueError("Source training protocol hash changed")
-    if _sha256(documents/"config.input.json") != old_protocol["config_sha256"]:
-        raise ValueError("Source training configuration hash changed")
-    for key in ("shape", "training_neighbors_without_base"):
-        if old_config[key] != config[key]:
-            raise ValueError(f"Reused training {key} differs")
-    if old_protocol.get("source_hashes") != source_hashes:
-        raise ValueError("Reused training solver/mesh assets differ")
-    for key in ("solver", "mach", "angle_of_attack_deg", "freestream_pressure_pa",
-                "freestream_temperature_k", "maximum_inner_iterations", "dataset_only_overrides"):
-        if old_config["su2"].get(key) != config["su2"].get(key):
-            raise ValueError(f"Reused training physical configuration differs: {key}")
-    n = int(config["data"]["local_pair_triples"]["train"])
-    if old["training_triples"] != n or old["fno_points"] != config["training_neighbors_without_base"]["fno_points"]:
-        raise ValueError("Reused training sample counts differ")
-    _check_neighbor_source(source/"train.npz")
-    _check_independent_pool(raw_path(source, "fno_train.npz"))
-    for name in ("train", "fno_train"):
-        if _sha256(raw_path(source, f"{name}.npz")) != old["splits"][name]["sha256"]:
-            raise ValueError("Source training data hash changed")
-    return source, documents, old, old_protocol
-
-
-def reuse_training(source, output, config, heldout, source_hashes):
-    """Copy authenticated training labels without changing their provenance."""
-    source, documents, old, old_protocol = authenticate_training_source(source, output, config, source_hashes)
-    n = int(config["data"]["local_pair_triples"]["train"])
-    for name in ("train", "fno_train"):
-        expected = old["splits"][name]["sha256"]
-        original = raw_path(source, f"{name}.npz")
-        if _sha256(original) != expected:
-            raise ValueError("Source training data hash changed")
-        destination = raw_path(output, f"{name}.npz")
-        if destination.exists():
-            if _sha256(destination) != expected:
-                raise ValueError("Reused training destination changed")
-        else:
-            destination.parent.mkdir(parents=True, exist_ok=True)
-            temporary = destination.with_suffix(".npz.partial")
-            shutil.copyfile(original, temporary)
-            if _sha256(temporary) != expected:
-                raise ValueError("Training copy failed hash verification")
-            replace_with_retry(temporary, destination)
-    validate_disjoint([raw_path(output, f"{s}.npz") for s in ("train", "fno_train", *heldout)])
-    protocol = {**old_protocol, "schema_version": HELDOUT_VERSION, "config_sha256": _sha256(output/"config.input.json"),
-        "fresh_training_solves": False, "source_hashes": source_hashes,
-        "training_source": {"root": str(source), "manifest_sha256": _sha256(documents/"manifest.json"),
-            "protocol_sha256": old["protocol_sha256"], "config_sha256": old_protocol["config_sha256"],
-            "train_sha256": old["splits"]["train"]["sha256"],
-            "fno_train_sha256": old["splits"]["fno_train"]["sha256"]}, "heldout": heldout}
-    path = output/"protocol.json"
-    if path.exists() and _read_json(path) != protocol:
-        raise ValueError("Training reuse provenance changed")
-    write_json(path, protocol)
-    manifest = {**old, "schema_version": HELDOUT_VERSION, "name": config["name"],
-        "training_layout": "three_neighbors_without_base", "training_triples": n,
-        "fno_points": old["fno_points"], "training_successful_endpoint_labels": 3*n+old["fno_points"],
-        "protocol_sha256": _sha256(path), "training_source": protocol["training_source"],
-        "splits": {"train": old["splits"]["train"], "fno_train": old["splits"]["fno_train"], **heldout}}
-    manifest["source_training_metadata"] = {"root": str(source), **{
-        key: manifest.pop(key) for key in ("shards", "generation_wall_seconds_including_downtime",
-            "maximum_baseline_relative_difference_across_shards") if key in manifest}}
-    manifest["fresh_training_solves"] = False
-    write_json(output/"manifest.json", manifest)
-    return manifest
-
-
 # Budget-matched subsets.
 REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
 DATA_ROOT = REPOSITORY_ROOT / "data" / "NACA" / "data"
 SUBSETS_ROOT = RUN_ROOT / "subsets"
-SCALES = (1, 2, 4, 8)
 TRIPLES_PER_SCALE = 1024
-SOURCE_SINGLETON_FIELDS = {
-    "baseline_geometry", "rho", "beta", "half_step",
-    "uniform_bound_chords", "sampling_kind", "rejection_count",
-    "training_layout", "endpoint_roles", "training_time",
-}
-SOURCE_ROW_FIELDS = {
-    f"{name}_{suffix}"
-    for suffix in ("center", "minus", "plus")
-    for name in (
-        "geometry", "pressure", "lift", "drag", "moment",
-        "maximum_thickness", "residual", "iterations", "wall_seconds",
-        "latent", "amplitude",
-    )
-} | {"innovation_center", "innovation_minus", "innovation_plus", "candidate_indices",
-     "latent_base", "amplitude_base"}
-SOURCE_REQUIRED = SOURCE_SINGLETON_FIELDS | SOURCE_ROW_FIELDS
-POOL_ROW_FIELDS = {
-    "geometry", "pressure", "lift", "drag", "amplitude", "residual_log10", "candidate_indices",
-}
-POOL_SINGLETON_FIELDS = {
-    "sampling_kind", "endpoint_role", "uniform_bound_chords", "seed", "rejection_count",
-}
-POOL_REQUIRED = POOL_ROW_FIELDS | POOL_SINGLETON_FIELDS
-TRAINING_LAYOUT = "three_neighbors_without_base"
-TRAINING_ENDPOINT_ROLES = ("neighbor_1", "neighbor_2", "neighbor_3")
-
-
-def _check_independent_pool(pool: Path) -> None:
-    """Refuse a legacy center/neighbor extraction as the independent FNO arm."""
-    if missing := POOL_REQUIRED - set(_archive_fields(pool)):
-        raise ValueError(f"Independent FNO pool lacks fields: {sorted(missing)}")
-    if (str(read_prefix(pool, "sampling_kind").item()) != "independent_scrambled_sobol"
-            or str(read_prefix(pool, "endpoint_role").item()) != "independent_fno"):
-        raise ValueError("FNO pool must contain independent scrambled Sobol points")
-    if float(read_prefix(pool, "uniform_bound_chords")) != 0.005:
-        raise ValueError("Expected the registered ±0.005 FNO training box")
-
-
-def _check_neighbor_source(source: Path) -> None:
-    """Storage suffixes are slots: center is neighbor 1, never the latent base."""
-    if missing := SOURCE_REQUIRED - set(_archive_fields(source)):
-        raise ValueError(f"M3 neighbor archive lacks fields: {sorted(missing)}")
-    if (str(read_prefix(source, "training_layout").item()) != TRAINING_LAYOUT
-            or tuple(read_prefix(source, "endpoint_roles").tolist()) != TRAINING_ENDPOINT_ROLES):
-        raise ValueError("Training must contain three OU neighbors without the base")
-    training_time = float(read_prefix(source, "training_time"))
-    rho, beta = float(read_prefix(source, "rho")), float(read_prefix(source, "beta"))
-    if (not math.isclose(training_time, 0.0025, rel_tol=1e-12, abs_tol=0)
-            or not math.isclose(rho, math.exp(-training_time), rel_tol=0, abs_tol=1e-14)
-            or not math.isclose(beta, math.sqrt(-math.expm1(-2 * training_time)), rel_tol=0, abs_tol=1e-14)):
-        raise ValueError("M3 training requires OU time 0.0025 and its matching rho/beta")
-
-
-def _archive_fields(path: Path) -> tuple[str, ...]:
-    """Return member order and reject non-NPY/duplicate archive entries."""
-
-    with ZipFile(path) as archive:
-        names = archive.namelist()
-    if len(names) != len(set(names)) or any(not name.endswith(".npy") for name in names):
-        raise ValueError(f"Expected unique NPY fields in {path}")
-    return tuple(name[:-4] for name in names)
-
-
-def _read_exact(stream: Any, length: int) -> bytes:
-    """Read a fixed byte count; a truncated compressed member is an error."""
-
-    chunks: list[bytes] = []
-    remaining = length
-    while remaining:
-        part = stream.read(remaining)
-        if not part:
-            raise ValueError(f"Truncated NPY array: needed {remaining} more bytes")
-        chunks.append(part)
-        remaining -= len(part)
-    return b"".join(chunks)
-
-
-def read_prefix(path: Path, field: str, rows: int | None = None) -> np.ndarray:
-    """Read just the first rows of one NPZ field, without inflating the rest.
-
-    ``np.load(path)[field][:rows]`` first decompresses the entire field, which
-    can exceed 800 MB in the full triple archive.  NPY rows are contiguous in
-    this dataset, so parsing its header and reading only the prefix is exact.
-    Object arrays and Fortran order are refused instead of guessed.
-    """
-
-    with ZipFile(path) as archive, archive.open(f"{field}.npy") as stream:
-        major, minor = np.lib.format.read_magic(stream)
-        if (major, minor) == (1, 0):
-            shape, fortran, dtype = np.lib.format.read_array_header_1_0(stream)
-        elif (major, minor) == (2, 0):
-            shape, fortran, dtype = np.lib.format.read_array_header_2_0(stream)
-        else:
-            raise ValueError(f"Unsupported NPY version {(major, minor)} in {path}/{field}")
-        if fortran or dtype.hasobject:
-            raise ValueError(f"Unsupported array order/dtype in {path}/{field}")
-        if rows is None:
-            selected_shape = shape
-        elif not shape or rows < 0 or rows > shape[0]:
-            raise ValueError(f"Cannot read {rows} rows from {path}/{field} with shape {shape}")
-        else:
-            selected_shape = (rows, *shape[1:])
-        size = math.prod(selected_shape) * dtype.itemsize
-        raw = _read_exact(stream, size)
-        return np.frombuffer(raw, dtype=dtype).reshape(selected_shape)
-
-
-def _candidate_prefix(path: Path, rows: int) -> np.ndarray:
-    indices = read_prefix(path, "candidate_indices", rows)
-    if indices.shape != (rows,) or indices.dtype.kind not in "iu":
-        raise ValueError(f"Bad candidate index shape or dtype in {path}")
-    if rows <= 0 or int(indices[0]) < 0 or np.any(np.diff(indices.astype(np.int64)) <= 0):
-        raise ValueError(f"Candidate indices must be nonnegative and increase in {path}")
-    return indices
-
-
-def _reject_count(indices: np.ndarray) -> int:
-    """Count failed candidates before the last accepted row of a prefix."""
-
-    return int(indices[-1]) + 1 - len(indices)
-
-
-def _check_selected_quality(triples: Path, pool: Path, *, triple_rows: int,
-                            pool_rows: int) -> None:
-    """Check the accepted training prefix against the registered quality gate."""
-
-    for suffix in ("center", "minus", "plus"):
-        geometry = read_prefix(triples, f"geometry_{suffix}", triple_rows)
-        pressure = read_prefix(triples, f"pressure_{suffix}", triple_rows)
-        amplitude = read_prefix(triples, f"amplitude_{suffix}", triple_rows)
-        residual = read_prefix(triples, f"residual_{suffix}", triple_rows)
-        if geometry.shape != (triple_rows, 3, 256) or pressure.shape != (triple_rows, 2, 256):
-            raise ValueError(f"Unexpected NACA geometry/pressure shape at {suffix}")
-        if amplitude.shape != (triple_rows, 38) or np.max(np.abs(amplitude)) > 0.005 + 1e-12:
-            raise ValueError(f"Training amplitudes leave the registered box at {suffix}")
-        if (not np.isfinite(geometry).all() or not np.isfinite(pressure).all()
-                or not np.isfinite(amplitude).all() or not np.isfinite(residual).all()):
-            raise ValueError(f"Nonfinite NACA fields at {suffix}")
-        if np.min(geometry[:, 0] - geometry[:, 1]) <= 0 or np.max(residual) > -8.0:
-            raise ValueError(f"Geometry or SU2 residual quality failed at {suffix}")
-    amplitude = read_prefix(pool, "amplitude", pool_rows)
-    residual = read_prefix(pool, "residual_log10", pool_rows)
-    geometry = read_prefix(pool, "geometry", pool_rows)
-    pressure = read_prefix(pool, "pressure", pool_rows)
-    if geometry.shape != (pool_rows, 3, 256) or pressure.shape != (pool_rows, 2, 256):
-        raise ValueError("Unexpected independent FNO geometry/pressure shape")
-    if amplitude.shape != (pool_rows, 38) or np.max(np.abs(amplitude)) > 0.005 + 1e-12:
-        raise ValueError("FNO-pool amplitudes leave the registered box")
-    if (not all(np.isfinite(value).all() for value in (amplitude, residual, geometry, pressure))
-            or np.max(residual) > -8.0 or np.min(geometry[:, 0] - geometry[:, 1]) <= 0):
-        raise ValueError("FNO-pool accepted-label quality failed")
-
-
-def _check_heldout_overlap(triples: Path, pool: Path, validation: Path,
-                           test: Path, *, triple_rows: int, pool_rows: int) -> None:
-    """Reject exact training/held-out and DIOL/FNO coefficient overlaps."""
-
-    heldout: set[bytes] = set()
-    for heldout_path in (validation, test):
-        for suffix in ("center", "minus", "plus"):
-            values = read_prefix(heldout_path, f"amplitude_{suffix}")
-            if values.ndim != 2 or values.shape[1] != 38:
-                raise ValueError(f"Expected 38 shape parameters in {heldout_path}")
-            heldout.update(row.tobytes() for row in np.ascontiguousarray(values))
-    diol_training: set[bytes] = set()
-    for suffix in ("center", "minus", "plus"):
-        values = read_prefix(triples, f"amplitude_{suffix}", triple_rows)
-        if values.shape != (triple_rows, 38):
-            raise ValueError(f"Expected 38 shape parameters in {triples}")
-        if any(row.tobytes() in heldout for row in np.ascontiguousarray(values)):
-            raise ValueError(f"DIOL {suffix} training labels overlap held-out data")
-        diol_training.update(row.tobytes() for row in np.ascontiguousarray(values))
-    values = read_prefix(pool, "amplitude", pool_rows)
-    if values.shape != (pool_rows, 38):
-        raise ValueError(f"Expected 38 shape parameters in {pool}")
-    if any(row.tobytes() in heldout for row in np.ascontiguousarray(values)):
-        raise ValueError("Independent FNO training labels overlap held-out data")
-    if any(row.tobytes() in diol_training for row in np.ascontiguousarray(values)):
-        raise ValueError("Independent FNO training labels overlap DIOL neighbor labels")
-
-
-def write_prefix_archive(source: Path, destination: Path, *, rows: int,
-                         singleton_fields: set[str] | frozenset[str] = frozenset(),
-                         rejection_count: int | None = None) -> None:
-    """Write a field-preserving NPZ prefix without loading the full source.
-
-    The DIOL archive keeps every source field and updates its prefix-specific
-    rejection count.  The output archive keeps its seven center-point fields.
-    Existing files are never opened for writing.
-    """
-
-    fields = _archive_fields(source)
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    with ZipFile(destination, "x", compression=ZIP_DEFLATED, compresslevel=6,
-                 allowZip64=True) as output:
-        for field in fields:
-            if field == "rejection_count" and rejection_count is not None:
-                original = read_prefix(source, field)
-                values = np.asarray(rejection_count, dtype=original.dtype)
-            else:
-                count = None if field in singleton_fields else rows
-                values = read_prefix(source, field, count)
-            with output.open(f"{field}.npy", "w", force_zip64=True) as stream:
-                np.lib.format.write_array(stream, values, allow_pickle=False)
 
 
 def _copy_input(source: Path, destination: Path) -> None:
@@ -1551,14 +560,12 @@ def prepare(*, source_triples: Path, fno_pool: Path, validation_npz: Path,
             triples_per_scale: int = TRIPLES_PER_SCALE) -> dict[str, Any]:
     """Publish matched label budgets from M3 neighbors and independent FNO points."""
 
-    # Resolve old logical names when reading an existing canonical experiment.
+    # Resolve the canonical FNO paths before validating the full set of inputs.
     fno_pool = saved_path(fno_pool.resolve())
     fno_validation_npz = saved_path(fno_validation_npz.resolve())
-    inputs = (source_triples, fno_pool, validation_npz, test_npz, config)
+    inputs = (source_triples, fno_pool, validation_npz, test_npz, config, fno_validation_npz)
     inputs = tuple(path.resolve(strict=True) for path in inputs)
-    source_triples, fno_pool, validation_npz, test_npz, config = inputs
-    fno_validation_npz = fno_validation_npz.resolve(strict=True)
-    inputs += (fno_validation_npz,)
+    source_triples, fno_pool, validation_npz, test_npz, config, fno_validation_npz = inputs
     if len(set(inputs)) != len(inputs):
         raise ValueError("Each source/held-out/config input must be a distinct file")
     if not scales or any(scale not in SCALES for scale in scales):
@@ -1577,7 +584,8 @@ def prepare(*, source_triples: Path, fno_pool: Path, validation_npz: Path,
         raise ValueError(f"Output directory must be {SUBSETS_ROOT} or a child of it")
     if split_storage and not fno_target.resolve().is_relative_to(DATA_ROOT.resolve()):
         raise ValueError("The shared FNO subset directory must stay inside the generated data tree")
-    for destination in (target, fno_target):
+    destinations = (target, fno_target) if split_storage else (target,)
+    for destination in destinations:
         if destination.exists():
             raise FileExistsError(f"Refusing to overwrite existing output: {destination}")
 
@@ -1589,7 +597,7 @@ def prepare(*, source_triples: Path, fno_pool: Path, validation_npz: Path,
                             triple_rows=triple_rows, pool_rows=pool_rows)
     _check_heldout_overlap(source_triples, fno_pool, validation_npz, test_npz,
                            triple_rows=triple_rows, pool_rows=pool_rows)
-    source_config = json.loads(config.read_text(encoding="utf-8"))
+    source_config = _read_json(config)
     if not heldout_enabled(source_config):
         raise ValueError("Subset publication requires the v2 held-out protocol")
     validate_disjoint([source_triples, fno_pool, validation_npz, fno_validation_npz, test_npz])

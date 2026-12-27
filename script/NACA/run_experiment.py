@@ -14,18 +14,13 @@ import time
 import traceback
 
 from .transport import CHORD_POINT
-from .data_utility import (
+from .archives import (
+    ARMS, RUN_ROOT as DEFAULT_ROOT, SCALES, SEEDS,
     _read_json as read, _sha256 as digest, fno_root, is_main, raw_path,
     relocate_records, saved_path, subset_path,
 )
 
 ROOT = Path(__file__).resolve().parents[2]
-DEFAULT_ROOT = ROOT / "data/NACA/data/m3_t2p5e-3_val512_test512_d1e-3"
-SCALES = (1, 2, 4, 8)
-ARMS = ("diol", "diol_dt", "output")
-SEEDS = tuple(range(20260920, 20260925))
-SUMMARY_FILES = ("accuracy.csv", "risk_optimization.csv", "cp_errors.png", "jvp_errors.png",
-                 "drag_error.png", "lift_error.png", "risk_optimization.png")
 
 
 def now():
@@ -96,9 +91,6 @@ def comparison_stages(source, root, device, training, baseline, dt_root, point=C
             "--output-root", search, "--device", device, *selection, "--risk-multiplier", 3)},
         {"name": "verify_all", "command": command("verify_all_candidates", "--data-root", source,
             "--search-root", search, "--output-root", verified, *selection)},
-        {"name": "summary_plots", "command": command("plot_results", "--data-root", source,
-            "--evaluation", root / "ensemble_metrics.json", "--optimization-root", search,
-            "--selection-root", verified, "--output-dir", root / "figures", *selection)},
     ]
 
 
@@ -168,6 +160,29 @@ def build_plan(args):
             "data_root": str(root), "results_root": str(root), **model_plan(*roots)}
 
 
+def _member_files(training, plan, scale, arm, point, *, include_resume):
+    """Authenticate five members against the subset used by this arm."""
+    from .evaluate_ensembles import authenticate_checkpoint
+
+    data_arm = "output" if arm == "output" else "diol"
+    validation = "fno_validation" if arm == "output" else "validation"
+    hashes = {"train": plan["scales"][str(scale)]["train_sha256"][data_arm],
+              "validation": plan["source_sha256"][validation],
+              "test": plan["source_sha256"]["test"]}
+    for seed in SEEDS:
+        run = training / f"x{scale}/{arm}/seed{seed}"
+        directory = run / arm
+        checkpoint = directory / "best.pt"
+        authenticate_checkpoint(checkpoint, arm=arm, seed=seed, expected_data_hashes=hashes,
+                                linearization_point=point)
+        yield checkpoint
+        if include_resume:
+            yield directory / "last.pt"
+        yield directory / "metrics.json"
+        yield directory / "history.json"
+        yield run / "config.resolved.json"
+
+
 def build_retraining_plan(args):
     """Reuse sealed labels and authenticated baseline arms; never generate PDE data."""
     point = CHORD_POINT
@@ -177,7 +192,7 @@ def build_retraining_plan(args):
     if not root.is_relative_to(source):
         raise ValueError("Use the source cohort or a result directory inside it")
     config = source / "config.input.json"
-    from .evaluate_ensembles import authenticate_checkpoint, resolve_model_roots
+    from .evaluate_ensembles import resolve_model_roots
 
     training, baseline, dt_root = resolve_model_roots(
         source, training_root=root / "training",
@@ -188,19 +203,8 @@ def build_retraining_plan(args):
     subset_plan = read(source / "subsets/subset_plan.json")
     reused = (("output", baseline), ("diol_dt", dt_root))
     for arm, model_root in reused:
-        data_arm = "diol" if arm == "diol_dt" else "output"
-        validation_key = "validation" if arm == "diol_dt" else "fno_validation"
         for scale in SCALES:
-            expected_hashes = {"train": subset_plan["scales"][str(scale)]["train_sha256"][data_arm],
-                               "validation": subset_plan["source_sha256"][validation_key],
-                               "test": subset_plan["source_sha256"]["test"]}
-            for seed in SEEDS:
-                directory = model_root / f"x{scale}/{arm}/seed{seed}/{arm}"
-                authenticate_checkpoint(directory / "best.pt", arm=arm, seed=seed,
-                    expected_data_hashes=expected_hashes,
-                    linearization_point=point)
-                paths += [directory / name for name in ("best.pt", "metrics.json", "history.json")]
-                paths.append(directory.parent / "config.resolved.json")
+            paths.extend(_member_files(model_root, subset_plan, scale, arm, point, include_resume=False))
     if not train_only:
         from .data_utility import SU2EndpointRunner
         solver = SU2EndpointRunner(read(config), ROOT)
@@ -322,7 +326,7 @@ def output_paths(root, stage):
     frozen_path = root / "pipeline/frozen_inputs.json"
     frozen_plan = local_plan(read(frozen_path)["plan"]) if frozen_path.is_file() else {}
     model_selection = frozen_plan.get("model_selection", {})
-    if stage in {"evaluate", "test_plots", "summary_plots", "search", "verify_all"}:
+    if stage in {"evaluate", "test_plots", "search", "verify_all"}:
         root = Path(frozen_plan.get("results_root", root))
     if stage == "generate":
         manifest = read(root / "manifest.json")
@@ -340,7 +344,7 @@ def output_paths(root, stage):
     elif stage == "subsets":
         paths = validate_subsets(root)
     elif stage in ("train", "train_diol"):
-        from .evaluate_ensembles import authenticate_checkpoint, model_root
+        from .evaluate_ensembles import model_root
 
         paths = []
         arms = ARMS if stage == "train" else ("diol",)
@@ -349,18 +353,8 @@ def output_paths(root, stage):
             for arm in arms:
                 training = model_root(arm, model_selection["training_root"],
                                       model_selection["baseline_training_root"], model_selection["dt_training_root"])
-                data_arm = "output" if arm == "output" else "diol"
-                validation = "fno_validation" if arm == "output" else "validation"
-                for seed in SEEDS:
-                    run = training / f"x{scale}/{arm}/seed{seed}"
-                    directory = run / arm
-                    authenticate_checkpoint(directory / "best.pt", arm=arm, seed=seed,
-                        linearization_point=model_selection["linearization_point"], expected_data_hashes={
-                            "train": subset_plan["scales"][str(scale)]["train_sha256"][data_arm],
-                            "validation": subset_plan["source_sha256"][validation],
-                            "test": subset_plan["source_sha256"]["test"]})
-                    paths.extend(directory / name for name in ("best.pt", "last.pt", "metrics.json", "history.json"))
-                    paths.append(run / "config.resolved.json")
+                paths.extend(_member_files(training, subset_plan, scale, arm,
+                                           model_selection["linearization_point"], include_resume=True))
     elif stage == "evaluate":
         path = root / "ensemble_metrics.json"
         document = read(path)
@@ -380,8 +374,6 @@ def output_paths(root, stage):
         paths = [path]
     elif stage == "test_plots":
         paths = [root / "figures" / name for name in ("NACA_test_error_mean_std.png", "NACA_test_error_statistics.csv")]
-    elif stage == "summary_plots":
-        paths = [root / "figures" / name for name in SUMMARY_FILES]
     elif stage == "search":
         directory = root / "optimization_risk_8starts_3sigma"
         document = read(directory / "frozen_searches.json")
@@ -627,7 +619,7 @@ def run(plan):
              "root": str(root), "expected_models": plan.get("models", 60),
              "expected_candidates": plan.get("verification_candidates", 96), "completed_stages": [],
              "expected_new_models": plan.get("trained_models", 60),
-             "reused_models": plan.get("reused_models", plan.get("reused_fno_models", 0)), "completed_new_models": 0,
+             "reused_models": plan.get("reused_models", 0), "completed_new_models": 0,
              **({"model_versions": plan["model_versions"]} if "model_versions" in plan else {}),
              "search_bound": .0025, "risk_multiplier": 3, "training_time": .0025, "neighbors": 3}
     def publish(**updates):

@@ -23,6 +23,7 @@ from script.NACA import train_fno, train_utility
 from script.NACA.evaluate_ensembles import load_model
 from src.fno1d import FNO1d, PhysicalFNO1d
 from script.NACA.transport import evaluate_transport, fit_geometry_transport, prepare_transport_edges, transport_jvp
+from script.NACA.tests.sample_inputs import _transport_archive
 
 
 def test_training_defaults_use_generated_subsets_and_runs_under_data() -> None:
@@ -280,34 +281,6 @@ def test_fno_checkpoint_loads_with_same_pressure(tmp_path: Path) -> None:
     assert payload["best_epoch"] == 1
 
 
-def _transport_archive(path: Path, *, dimension: int = 3, count: int = 12) -> dict:
-    rng = np.random.default_rng(41)
-    points = 16
-    x = (np.arange(points)+0.5)/points
-    baseline = np.stack((0.1 * np.sin(np.pi * x), -0.1 * np.sin(np.pi * x), x))
-    basis = rng.normal(size=(dimension, 3, points))
-    basis *= 0.1*np.sin(np.pi*x)
-    basis[:, 2] = 0.
-    transport = {"baseline": baseline, "basis": basis, "bound": 0.005}
-    arrays = {"uniform_bound_chords": np.asarray(0.005),
-              "rho": np.asarray(math.exp(-.0025)), "beta": np.asarray(math.sqrt(-math.expm1(-.005))),
-              "latent_base": np.full((count, dimension), np.nan),
-              "training_layout": np.asarray("three_neighbors_without_base"),
-              "endpoint_roles": np.asarray(["neighbor_1", "neighbor_2", "neighbor_3"]),
-              "training_time": np.asarray(0.0025)}
-    from scipy.special import ndtr
-    for suffix in train_utility.SUFFIXES:
-        z = rng.normal(size=(count, dimension))
-        geom = evaluate_transport(z, **transport)
-        arrays.update({f"latent_{suffix}": z,
-                       f"amplitude_{suffix}": .005 * (2 * ndtr(z) - 1),
-                       f"geometry_{suffix}": geom,
-                       f"pressure_{suffix}": geom[:, :2] ** 2 + 0.2,
-                       f"lift_{suffix}": np.zeros(count), f"drag_{suffix}": np.zeros(count)})
-    np.savez_compressed(path, **arrays)
-    return transport
-
-
 def test_discrete_transport_fit_and_analytic_jvp_match_finite_difference(tmp_path: Path) -> None:
     path = tmp_path / "train.npz"
     expected = _transport_archive(path)
@@ -388,7 +361,7 @@ def test_dt_training_resume_checkpoint_and_test_smoke(tmp_path: Path, monkeypatc
     with np.load(dataset / "train.npz") as archive:
         arrays = {key: archive[key] for key in archive.files}
     np.savez_compressed(dataset / "validation.npz", **arrays)
-    from script.NACA.generate_data import centered_samples
+    from script.NACA.data_utility import centered_samples
     samples = centered_samples(count=16, dimension=38, bound=.005, test_distance=.001, seed=71)
     test = {**arrays, **samples, "test_distance": np.asarray(.001),
             "sampling_kind": np.asarray("normalized_centered_probit_tangent")}

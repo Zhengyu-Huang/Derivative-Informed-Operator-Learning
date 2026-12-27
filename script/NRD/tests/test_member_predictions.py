@@ -1,5 +1,4 @@
 """CPU-only posthoc prediction tests with real file/array authentication."""
-from copy import deepcopy
 from pathlib import Path
 import shutil
 from types import SimpleNamespace
@@ -13,7 +12,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[3]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from script.NRD import optimize_risk as opt
+from script.NRD import map_predictions, optimize_risk as opt
 from script.NRD.data_utility import (
     atomic_write_json, atomic_write_npz, canonical_hash, file_sha256,
     load_config, load_npz, make_solver, observation_matrix,
@@ -38,7 +37,7 @@ def prediction_fixture(tmp_path, monkeypatch):
     identity = {"data_dir": str(tmp_path / "data"), "reference_dir": str(tmp_path / "reference")}
     prior = SimpleNamespace(decode=lambda xi: np.asarray(xi).reshape(4, 4))
     context = (config, data, solver, prior, {}, H, {}, identity)
-    monkeypatch.setattr(opt, "_reference", lambda *_: context)
+    monkeypatch.setattr(map_predictions, "_reference", lambda *_: context)
     group = "x1/output"
     members = []
     for seed in opt.SEEDS:
@@ -89,7 +88,7 @@ def prediction_fixture(tmp_path, monkeypatch):
             calls.append(self.index)
             return self.state[None].clone()
 
-    monkeypatch.setattr(opt, "_load_models", lambda selected, device: [Model(opt.SEEDS.index(item["seed"])) for item in selected])
+    monkeypatch.setattr(map_predictions, "_load_models", lambda selected, device: [Model(opt.SEEDS.index(item["seed"])) for item in selected])
     monkeypatch.setattr(opt, "minimize_newton_cg", lambda *_args, **_kwargs: pytest.fail("No optimization allowed"))
     monkeypatch.setattr(opt, "MAPObjective", lambda *_args, **_kwargs: pytest.fail("No PDE objective allowed"))
     return SimpleNamespace(root=root, output=output, group=group, solver=solver, H=H, states=states,
@@ -127,7 +126,7 @@ def test_completed_export_and_reader_reuse_zero_compute_and_preserve_bytes(predi
     f = prediction_fixture
     report = opt.export_member_predictions([f.root], f.output, progress=False)
     before = {str(p): (file_sha256(p), p.stat().st_mtime_ns) for p in f.output.rglob("*") if p.is_file()}
-    monkeypatch.setattr(opt, "_load_models", lambda *_: pytest.fail("No model reload on completed reuse"))
+    monkeypatch.setattr(map_predictions, "_load_models", lambda *_: pytest.fail("No model reload on completed reuse"))
     assert opt.export_member_predictions([f.root], f.output, progress=False) == report
     assert opt.read_member_predictions(f.output)[1] == report
     assert before == {str(p): (file_sha256(p), p.stat().st_mtime_ns) for p in f.output.rglob("*") if p.is_file()}
@@ -142,7 +141,7 @@ def test_moved_predictions_authenticate_original_protocol_then_locate_flat_map(p
     report = opt.export_member_predictions([legacy], f.output, progress=False)
     legacy.rename(current)
     before = (f.output / "protocol.json").read_bytes()
-    monkeypatch.setattr(opt, "_load_models", lambda *_: pytest.fail("Reusing old predictions must not run inference"))
+    monkeypatch.setattr(map_predictions, "_load_models", lambda *_: pytest.fail("Reusing old predictions must not run inference"))
     protocol, saved = opt.read_member_predictions(f.output)
     assert saved == report
     assert protocol["specification"]["source_roots"] == [str(legacy)]
@@ -158,7 +157,7 @@ def test_partial_committed_group_resumes_without_forward(prediction_fixture, mon
     f = prediction_fixture
     report = opt.export_member_predictions([f.root], f.output, progress=False)
     (f.output / "report.json").unlink()
-    monkeypatch.setattr(opt, "_load_models", lambda *_: pytest.fail("Committed group must not repeat"))
+    monkeypatch.setattr(map_predictions, "_load_models", lambda *_: pytest.fail("Committed group must not repeat"))
     assert opt.export_member_predictions([f.root], f.output, progress=False) == report
 
 
@@ -217,7 +216,7 @@ def test_rehashed_wrong_moments_are_rejected(prediction_fixture):
 
 
 def test_identical_nonbinary_members_have_exact_zero_spread():
-    mean, variance, std = opt._prediction_moments(np.full((5, 4, 4), 123.456))
+    mean, variance, std = map_predictions._prediction_moments(np.full((5, 4, 4), 123.456))
     np.testing.assert_array_equal(mean, np.full((4, 4), 123.456))
     assert not variance.any() and not std.any()
 

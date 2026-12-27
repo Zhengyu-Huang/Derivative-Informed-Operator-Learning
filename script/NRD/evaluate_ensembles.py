@@ -19,22 +19,21 @@ if __package__ in (None, ""):
     __package__ = "script.NRD"
 
 from .data_utility import (
+    PAPER_SCALES as SCALES, PAPER_SEEDS as SEEDS,
     read_json as _read_json,
-    DEFAULT_DATA, MAIN_NAME, PROTOCOL, _assert_subset_arrays, _read_subset_plan,
-    _read_subset_sources, _subset_expected_arrays, atomic_write_json, atomic_write_npz,
+    DEFAULT_DATA, MAIN_NAME, PROTOCOL, atomic_write_json, atomic_write_npz,
     authenticate_dataset, authenticate_subsets, canonical_hash, dataset_arms, file_sha256,
     fno_root, load_subset_arrays, load_test_references, normalization_statistics, normalize_scale,
     normalize_scales, normalized_protocol, relocate_records, resolve_data_dir, saved_path,
     scale_label, scaled_triple_count, subset_path, training_group_size,
 )
+from .subsets import _assert_subset_arrays, _read_subset_plan, _read_subset_sources, _subset_expected_arrays
 from .train_utility import (
-    FEML2, REFERENCE_POINT, centered_references, comparison_training_config,
+    FEML2, REFERENCE_POINT, _centered_batches, _history_matches, comparison_training_config,
     load_checkpoint, model_root, resolve_model_roots, selection_metadata, validate_algorithm,
 )
 
 
-SCALES = (0.25, 0.5, 1, 2)
-SEEDS = (20260920, 20260921, 20260922, 20260923, 20260924)
 ARMS = ("diol", "output")
 METRIC_KEYS = ("state_sample_relative_l2_mean", "jvp_sample_relative_l2_mean")
 
@@ -93,7 +92,7 @@ def member_test_error_statistics(evaluation_report):
             "Member test statistics require five distinct seeds")
     require(mode != "formal" or tuple(seeds) == SEEDS, "Formal member statistics require the five fixed seeds")
     test = report["test"]
-    endpoints, jvp_count = test.get("endpoint_count"), test.get("jvp_count", test.get("triples"))
+    endpoints, jvp_count = test.get("endpoint_count"), test.get("jvp_count")
     require(test.get("heldout_protocol") == PROTOCOL, "Unsupported held-out evaluation protocol")
     require(positive_integer(endpoints) and positive_integer(jvp_count)
             and endpoints == jvp_count and test.get("triples") == jvp_count,
@@ -285,22 +284,9 @@ def evaluate_ensemble(ensemble, fields, states, metric, batch_size=16, *, save_p
     """
     if len(ensemble.members) != 5:
         raise ValueError("Evaluation requires exactly five ensemble members")
-    if isinstance(batch_size, bool) or not isinstance(batch_size, int) or batch_size < 1:
-        raise ValueError("batch_size must be a positive integer")
     if not isinstance(save_predictions, bool):
         raise ValueError("save_predictions must be boolean")
-    fields, states = torch.as_tensor(fields), torch.as_tensor(states)
-    if (fields.ndim != 4 or fields.shape[1] != 3 or fields.shape != states.shape
-            or not len(fields) or not torch.isfinite(fields).all() or not torch.isfinite(states).all()):
-        raise ValueError("Evaluation requires matching finite nonempty [batch,3,x,y] triples")
-    if test_references is None:
-        test_references = centered_references(fields, states, metric)
-    reference = next(ensemble.parameters(), None)
-    if reference is None:
-        reference = next(ensemble.buffers(), fields)
-    device, dtype = reference.device, reference.dtype
-    if dtype not in (torch.float32, torch.float64):
-        raise ValueError("Evaluation model must use float32 or float64 real fields")
+    batches = _centered_batches(ensemble, fields, states, metric, batch_size, test_references, check_finite=True)
     errors, spreads = {key: [] for key in METRIC_KEYS}, {key: [] for key in METRIC_KEYS}
     moment_batches = {f"{kind}_{statistic}": [] for kind in ("state", "jvp")
                       for statistic in ("mean", "sample_variance", "sample_std")} if save_predictions else None
@@ -309,19 +295,14 @@ def evaluate_ensemble(ensemble, fields, states, metric, batch_size=16, *, save_p
     ensemble.eval()
     try:
         with torch.no_grad():
-            for start in range(0, len(fields), batch_size):
-                a = fields[start:start + batch_size].to(device=device, dtype=dtype)
-                u = states[start:start + batch_size].to(device=device, dtype=dtype)
-                points = a[:,0]
+            for points, state, direction, secant in batches:
                 predictions = torch.stack([member(points) for member in ensemble.members])
-                direction = torch.as_tensor(test_references["direction_center"][start:start+batch_size], device=device, dtype=dtype)
-                tangents = torch.stack([jvp(member, (a[:, 0],), (direction,))[1]
-                                        for member in ensemble.members])
-                targets = (u[:,0], torch.as_tensor(test_references["state_derivative_center"][start:start+batch_size], device=device, dtype=dtype))
-                for kind, key, values, target in zip(("state", "jvp"), METRIC_KEYS, (predictions, tangents), targets):
+                tangents = torch.stack([jvp(member, (points,), (direction,))[1] for member in ensemble.members])
+                for kind, key, values, target in zip(("state", "jvp"), METRIC_KEYS,
+                                                     (predictions, tangents), (state, secant)):
                     if values.shape != (5, *target.shape) or not torch.isfinite(values).all():
                         raise FloatingPointError(f"Invalid member predictions for {key}")
-                    denominator = metric.norm(target).clamp_min(torch.finfo(dtype).eps)
+                    denominator = metric.norm(target).clamp_min(torch.finfo(target.dtype).eps)
                     mean, std = values.mean(0), values.std(dim=0, correction=1)
                     relative = metric.norm(mean - target) / denominator
                     relative_spread = metric.norm(std) / denominator
@@ -479,12 +460,7 @@ def load_ensemble_members(training_root, scale, arm, seeds=SEEDS, *, device="cpu
         if (isinstance(best_epoch, bool) or not isinstance(best_epoch, int) or not 1 <= best_epoch <= epochs
                 or best_epoch != metrics.get("best_epoch") or not isinstance(best_value, (int, float))
                 or not math.isfinite(best_value) or best_value != metrics.get("best_validation_total")
-                or not isinstance(history, list) or len(history) != epochs
-                or any(not isinstance(row, dict) or row.get("epoch") != i + 1
-                       or not isinstance(row.get("validation_total"), (int, float))
-                       or not math.isfinite(row["validation_total"]) for i, row in enumerate(history))
-                or min(history, key=lambda row: row["validation_total"])["epoch"] != best_epoch
-                or history[best_epoch - 1]["validation_total"] != best_value):
+                or not _history_matches(history, epochs, best_epoch, best_value)):
             raise ValueError(f"Best checkpoint and completed training history disagree: {run_dir}")
         # Completed seeds may have been scheduled alongside different scales;
         # all settings that affect this member's training must still agree.
@@ -674,7 +650,7 @@ def run_evaluation(data_dir=DEFAULT_DATA, training_root=None, output_path=None, 
                              "subset_checkpoint_binding": "Current NPZ hashes are evaluator evidence; historical checkpoints are bound through original source fingerprint, verified source prefixes, counts and recomputed training normalization."},
               "versions": {"python": platform.python_version(), "numpy": np.__version__, "torch": torch.__version__},
               "code_sha256": {name: file_sha256(Path(__file__).with_name(name)) for name in
-                              ("evaluate_ensembles.py", "train_utility.py", "data_utility.py")},
+                              ("evaluate_ensembles.py", "train_utility.py", "data_utility.py", "subsets.py")},
               "results": results}
     report["test"] = {"heldout_protocol": PROTOCOL, "triples": len(fields),
         "generated_labels": 3*len(fields), "evaluated_outputs": len(fields),

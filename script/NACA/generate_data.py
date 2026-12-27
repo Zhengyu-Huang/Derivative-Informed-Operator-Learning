@@ -21,12 +21,14 @@ import zipfile
 
 import numpy as np
 
-from .data_utility import (
-    RUN_ROOT, SINGLE_FIELDS, SUFFIXES, SU2EndpointRunner, _generate_split,
-    _read_json as read_json, _sha256, _shape_basis, _three_neighbor_samples,
-    authenticate_training_source, centered_samples, generate_centered_test,
-    generate_independent_fno, independent_fno_samples, load_config, parameter_rows,
-    plan_digest, prepare_heldout, raw_path, reuse_training, summarize_shard, write_json,
+from .archives import (
+    RUN_ROOT, SUFFIXES, TRAINING_ENDPOINT_ROLES, TRAINING_LAYOUT, _read_json as read_json,
+    _sha256, authenticate_training_source, parameter_rows, raw_path, reuse_training, write_json,
+)
+from .data_utility import SU2EndpointRunner, _shape_basis, load_config
+from .sampling import (
+    SINGLE_FIELDS, _generate_split, _three_neighbor_samples, generate_independent_fno,
+    independent_fno_samples, plan_digest, prepare_heldout, summarize_shard,
 )
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -60,40 +62,41 @@ def assemble_shards(output: Path, shards: list[dict[str, Any]],
     total = sum(item["triples"] for item in shards)
     with np.load(output / shards[0]["file"], allow_pickle=False) as first:
         keys = list(first.files)
-        descriptions = {key: (first[key].shape, first[key].dtype) for key in keys}
-        singles = {key: first[key] for key in SINGLE_FIELDS if key in first}
-    singles["rejection_count"] = np.asarray(sum(item["rejected_candidates"] for item in shards), dtype=np.int64)
-    for field_index, key in enumerate(keys):
-        update("assemble", "running", field=key, field_index=field_index,
-               field_count=len(keys), completed_training_triples=total)
-        target = arrays_dir / f"{key}.npy"
-        old_shape, dtype = descriptions[key]
-        shape = old_shape if key in SINGLE_FIELDS else (total, *old_shape[1:])
-        if target.exists():
-            existing = np.load(target, mmap_mode="r", allow_pickle=False)
-            if existing.shape != shape or existing.dtype != dtype:
-                raise ValueError(f"Existing assembled array differs: {target}")
-            del existing
-            continue
-        partial = target.with_suffix(".npy.partial")
-        if key in SINGLE_FIELDS:
-            with partial.open("wb") as stream:
-                np.save(stream, singles[key], allow_pickle=False)
-        else:
-            merged = np.lib.format.open_memmap(partial, mode="w+", dtype=dtype, shape=shape)
-            offset = 0
-            for item in shards:
-                with np.load(output / item["file"], allow_pickle=False) as data:
-                    values = data[key]
+        for field_index, key in enumerate(keys):
+            update("assemble", "running", field=key, field_index=field_index,
+                   field_count=len(keys), completed_training_triples=total)
+            target = arrays_dir / f"{key}.npy"
+            values = first[key]
+            old_shape, dtype = values.shape, values.dtype
+            shape = old_shape if key in SINGLE_FIELDS else (total, *old_shape[1:])
+            if target.exists():
+                existing = np.load(target, mmap_mode="r", allow_pickle=False)
+                if existing.shape != shape or existing.dtype != dtype:
+                    raise ValueError(f"Existing assembled array differs: {target}")
+                del existing
+                continue
+            partial = target.with_suffix(".npy.partial")
+            if key in SINGLE_FIELDS:
+                if key == "rejection_count":
+                    values = np.asarray(sum(item["rejected_candidates"] for item in shards), dtype=np.int64)
+                with partial.open("wb") as stream:
+                    np.save(stream, values, allow_pickle=False)
+            else:
+                merged = np.lib.format.open_memmap(partial, mode="w+", dtype=dtype, shape=shape)
+                offset = 0
+                for i, item in enumerate(shards):
+                    if i:
+                        with np.load(output / item["file"], allow_pickle=False) as data:
+                            values = data[key]
                     if values.shape != (item["triples"], *old_shape[1:]):
                         raise ValueError(f"Inconsistent shard field {key}")
                     merged[offset:offset + len(values)] = values
                     offset += len(values)
-            if offset != total:
-                raise ValueError("Assembly did not cover all rows")
-            merged.flush()
-            del merged
-        partial.replace(target)
+                if offset != total:
+                    raise ValueError("Assembly did not cover all rows")
+                merged.flush()
+                del merged
+            partial.replace(target)
     archive = output / "train.npz"
     partial_archive = output / "train.npz.partial"
     with zipfile.ZipFile(partial_archive, "w", compression=zipfile.ZIP_DEFLATED,
@@ -109,17 +112,116 @@ def assemble_shards(output: Path, shards: list[dict[str, Any]],
     return archive
 
 
-def check_heldout_overlap(samples: dict[str, np.ndarray], output: Path) -> None:
-    """Exact geometry-parameter checks only at generation, never during search."""
+def check_heldout_overlap(samples: dict[str, np.ndarray], output: Path,
+                          fno_samples: np.ndarray | None = None) -> None:
+    """Check the entire fixed training plan before the first training solve."""
+    training = [samples[f"amplitude_{suffix}"] for suffix in SUFFIXES]
+    forbidden = {row.tobytes() for candidates in training for row in candidates}
     for split in ("validation", "test"):
-        with np.load(output / f"{split}.npz", allow_pickle=False) as held:
-            references = np.concatenate([held[f"amplitude_{suffix}"] for suffix in SUFFIXES])
-        for suffix in SUFFIXES:
-            candidates = samples[f"amplitude_{suffix}"]
-            possible = np.flatnonzero(np.isin(candidates[:, 0], references[:, 0]))
-            for index in possible:
+        references = parameter_rows(output / f"{split}.npz")
+        # Keep the numerical equality check (including opposite signs of zero).
+        for suffix, candidates in zip(SUFFIXES, training):
+            for index in np.flatnonzero(np.isin(candidates[:, 0], references[:, 0])):
                 if np.any(np.all(candidates[index] == references, axis=1)):
                     raise ValueError(f"Training candidate {index}/{suffix} overlaps {split}")
+        forbidden.update(row.tobytes() for row in references)
+    if fno_samples is None:
+        return
+    validation = raw_path(output, "fno_validation.npz")
+    if validation.exists():
+        keys = {row.tobytes() for row in parameter_rows(validation)}
+        if not keys.isdisjoint(forbidden):
+            raise ValueError("Training or held-out data overlaps FNO validation")
+        forbidden.update(keys)
+    if any(row.tobytes() in forbidden for row in fno_samples):
+        raise ValueError("Independent FNO candidate overlaps DIOL or held-out data")
+
+
+def _generate_shards(*, output, config, samples, protocol, protocol_hash, runner,
+                     basis, baseline_holder, max_new_shards, update):
+    """Resume verified shards and consume the remaining Sobol sequence in order."""
+    settings = config["large_generation"]
+    transport = config["local_pair_triple_transport"]
+    workers = int(transport["parallel_endpoint_workers"])
+    target = protocol["planned_training_triples"]
+    chunk_size = protocol["shard_triples"]
+    pool_size = protocol["candidate_pool"]
+    bound = protocol["bounds"][1]
+    rho, beta = protocol["rho"], protocol["beta"]
+    shards: list[dict[str, Any]] = []
+    completed = candidate_offset = rejected = new_shards = 0
+    shard_count = math.ceil(target / chunk_size)
+    for shard_index in range(shard_count):
+        count = min(chunk_size, target - completed)
+        if pool_size - candidate_offset < target - completed:
+            raise RuntimeError(
+                f"Fixed candidate pool exhausted: {pool_size - candidate_offset} "
+                f"candidates remain for {target - completed} required accepted triples"
+            )
+        shard_dir = output / "shards" / f"train_{shard_index:04d}"
+        shard_path = shard_dir / "train.npz"
+        metadata_path = shard_dir / "metadata.json"
+        if metadata_path.exists():
+            metadata = read_json(metadata_path)
+            if (metadata["protocol_sha256"] != protocol_hash or
+                    metadata["candidate_offset"] != candidate_offset or
+                    metadata["triples"] != count or _sha256(shard_path) != metadata["sha256"]):
+                raise ValueError(f"Completed shard failed resume validation: {shard_dir}")
+            if "value" not in baseline_holder:
+                with np.load(shard_path, allow_pickle=False) as data:
+                    baseline_holder["value"] = data["baseline_geometry"]
+            print(f"[resume] verified shard {shard_index+1}/{shard_count}", flush=True)
+        else:
+            require_free_disk(output, float(settings["minimum_free_disk_gib"]))
+            shard_started = time.perf_counter()
+            update("generate", "running", shard_index=shard_index, shard_count=shard_count,
+                   completed_training_triples=completed, committed_training_triples=completed,
+                   rejected_candidates=rejected, next_candidate_index=candidate_offset)
+            print(f"[shard {shard_index+1}/{shard_count}] {completed}/{target} committed; "
+                  f"start candidate {candidate_offset}", flush=True)
+
+            def progress(accepted: int, candidate: int, local_rejected: int) -> None:
+                if accepted % 32 == 0 or accepted == count:
+                    update("generate", "running", completed_training_triples=completed + accepted,
+                           committed_training_triples=completed,
+                           rejected_candidates=rejected + local_rejected,
+                           last_candidate_index=candidate)
+
+            # Rejections can consume any remaining candidates in this fixed plan.
+            arrays = _generate_split(
+                split="train", target_count=count,
+                samples={key: value[candidate_offset:] for key, value in samples.items()},
+                runner=runner, basis=basis, bound=bound, rho=rho, beta=beta,
+                output_dir=shard_dir, baseline_holder=baseline_holder,
+                baseline_consistency_rtol=float(transport["baseline_consistency_relative_tolerance"]),
+                endpoint_workers=workers, candidate_offset=candidate_offset,
+                progress_callback=progress,
+            )
+            metadata = {
+                **summarize_shard(arrays, count=count, bound=bound, residual_limit=runner.residual_limit),
+                "protocol_sha256": protocol_hash, "candidate_offset": candidate_offset,
+                "file": shard_path.relative_to(output).as_posix(), "sha256": _sha256(shard_path),
+                "maximum_baseline_relative_difference": float(
+                    baseline_holder.get("maximum_relative_difference", 0.0)),
+                "generation_wall_seconds_this_shard": time.perf_counter() - shard_started,
+            }
+            write_json(metadata_path, metadata)
+            del arrays
+            new_shards += 1
+        shards.append(metadata)
+        completed += count
+        rejected += metadata["rejected_candidates"]
+        candidate_offset = metadata["last_accepted_candidate"] + 1
+        baseline_holder["maximum_relative_difference"] = np.asarray(max(
+            float(baseline_holder.get("maximum_relative_difference", 0.0)),
+            metadata["maximum_baseline_relative_difference"]))
+        update("generate", "running", completed_training_triples=completed,
+               committed_training_triples=completed, rejected_candidates=rejected,
+               next_candidate_index=candidate_offset)
+        if max_new_shards is not None and new_shards >= max_new_shards and completed < target:
+            update("generate", "partial_complete")
+            return None
+    return shards, completed, rejected, candidate_offset
 
 
 def generate(args: argparse.Namespace) -> dict[str, Any] | None:
@@ -185,24 +287,24 @@ def generate(args: argparse.Namespace) -> dict[str, Any] | None:
         transport = config["local_pair_triple_transport"]
         t = float(neighbor_config["time"])
         rho, beta = math.exp(-t), math.sqrt(-math.expm1(-2*t))
-        workers = int(transport["parallel_endpoint_workers"])
-        if not 1 <= workers <= 3:
+        if not 1 <= int(transport["parallel_endpoint_workers"]) <= 3:
             raise ValueError("Endpoint workers must be in [1, 3]")
         seed = int(transport["scramble_seed"]) + int(transport["split_seed_offsets"]["train"])
         pool_size = int(settings["candidate_pool_size"])
         if pool_size < target:
             raise ValueError("Candidate pool is smaller than the target")
         baseline_holder: dict[str, np.ndarray] = {}
-        if getattr(args, "reuse_training_from", None) is not None:
-            authenticate_training_source(args.reuse_training_from, output, config, source_hashes)
+        reuse_source = getattr(args, "reuse_training_from", None)
+        if reuse_source is not None:
+            authenticate_training_source(reuse_source, output, config, source_hashes)
         update("heldout", "running")
         heldout = prepare_heldout(
             config, output, runner=runner, basis=basis, bound=bound,
             config_path=config_path, source_hashes=source_hashes,
             baseline_holder=baseline_holder,
         )
-        if getattr(args, "reuse_training_from", None) is not None:
-            manifest = reuse_training(args.reuse_training_from, output, config, heldout, source_hashes)
+        if reuse_source is not None:
+            manifest = reuse_training(reuse_source, output, config, heldout, source_hashes)
             update("generation", "complete", reused_training=True)
             return manifest
         # Freeze the complete candidate sequence independently of the number
@@ -213,34 +315,13 @@ def generate(args: argparse.Namespace) -> dict[str, Any] | None:
             seed=seed, secondary_seed=seed + int(transport["secondary_direction_seed_offset"]),
             third_seed=int(neighbor_config["third_direction_seed"]),
         )
-        check_heldout_overlap(samples, output)
-        fno_samples = None
         fno_count = int(neighbor_config["fno_points"])
         fno_cap = int(neighbor_config["fno_candidate_pool"])
         if fno_count < 1 or fno_cap < fno_count:
             raise ValueError("Independent FNO candidate pool must cover its positive target count")
         fno_samples = independent_fno_samples(count=fno_cap, dimension=runner.dimension,
                                              bound=bound, seed=int(neighbor_config["fno_seed"]))
-        fno_validation = raw_path(output, "fno_validation.npz")
-        if fno_validation.exists():
-            extra = parameter_rows(fno_validation)
-            for suffix in SUFFIXES:
-                keys = {row.tobytes() for row in samples[f"amplitude_{suffix}"]}
-                if any(row.tobytes() in keys for row in extra):
-                    raise ValueError("Training overlaps FNO validation")
-            extra_keys = {p.tobytes() for p in extra}
-            if any(row.tobytes() in extra_keys for row in fno_samples):
-                raise ValueError("FNO training overlaps its validation")
-        # Check every planned FNO point against held-outs and DIOL training
-        # candidates before any training solve; no accidental label sharing.
-        forbidden = {row.tobytes() for suffix in SUFFIXES
-                     for row in samples[f"amplitude_{suffix}"]}
-        for split in ("validation", "test"):
-            with np.load(output / f"{split}.npz", allow_pickle=False) as held:
-                forbidden.update(row.tobytes() for suffix in SUFFIXES
-                                 for row in held[f"amplitude_{suffix}"])
-        if any(row.tobytes() in forbidden for row in fno_samples):
-            raise ValueError("Independent FNO candidate overlaps DIOL or held-out data")
+        check_heldout_overlap(samples, output, fno_samples)
         protocol = {
             "config_sha256": _sha256(config_path), "candidate_plan_sha256": plan_digest(samples),
             "planned_training_triples": target, "planned_endpoint_labels": 3*target,
@@ -253,8 +334,8 @@ def generate(args: argparse.Namespace) -> dict[str, Any] | None:
             "source_hashes": source_hashes,
             "sobol_balance_note": settings["sobol_balance_note"],
         }
-        protocol.update(schema_version=2, training_layout="three_neighbors_without_base",
-                        endpoint_roles=["neighbor_1", "neighbor_2", "neighbor_3"],
+        protocol.update(schema_version=2, training_layout=TRAINING_LAYOUT,
+                        endpoint_roles=list(TRAINING_ENDPOINT_ROLES),
                         base_forward_solves=0,
                         third_seed=int(neighbor_config["third_direction_seed"]),
                         fno_seed=int(neighbor_config["fno_seed"]),
@@ -266,81 +347,14 @@ def generate(args: argparse.Namespace) -> dict[str, Any] | None:
             raise ValueError("Frozen plan, solver, mesh, or held-out data changed")
         write_json(protocol_path, protocol)
         protocol_hash = _sha256(protocol_path)
-        shards: list[dict[str, Any]] = []
-        completed = candidate_offset = rejected = new_shards = 0
-        shard_count = math.ceil(target / chunk_size)
-        for shard_index in range(shard_count):
-            count = min(chunk_size, target - completed)
-            if pool_size - candidate_offset < target - completed:
-                raise RuntimeError(
-                    f"Fixed candidate pool exhausted: {pool_size - candidate_offset} "
-                    f"candidates remain for {target - completed} required accepted triples"
-                )
-            shard_dir = output / "shards" / f"train_{shard_index:04d}"
-            shard_path = shard_dir / "train.npz"
-            metadata_path = shard_dir / "metadata.json"
-            if metadata_path.exists():
-                metadata = read_json(metadata_path)
-                if (metadata["protocol_sha256"] != protocol_hash or
-                        metadata["candidate_offset"] != candidate_offset or
-                        metadata["triples"] != count or _sha256(shard_path) != metadata["sha256"]):
-                    raise ValueError(f"Completed shard failed resume validation: {shard_dir}")
-                if "value" not in baseline_holder:
-                    with np.load(shard_path, allow_pickle=False) as data:
-                        baseline_holder["value"] = data["baseline_geometry"]
-                print(f"[resume] verified shard {shard_index+1}/{shard_count}", flush=True)
-            else:
-                require_free_disk(output, float(settings["minimum_free_disk_gib"]))
-                shard_started = time.perf_counter()
-                update("generate", "running", shard_index=shard_index, shard_count=shard_count,
-                       completed_training_triples=completed, committed_training_triples=completed,
-                       rejected_candidates=rejected, next_candidate_index=candidate_offset)
-                print(f"[shard {shard_index+1}/{shard_count}] {completed}/{target} committed; "
-                      f"start candidate {candidate_offset}", flush=True)
-                def progress(accepted: int, candidate: int, local_rejected: int) -> None:
-                    if accepted % 32 == 0 or accepted == count:
-                        update("generate", "running", completed_training_triples=completed + accepted,
-                               committed_training_triples=completed,
-                               rejected_candidates=rejected + local_rejected,
-                               last_candidate_index=candidate)
-
-                # Each shard may consume however many of the *remaining fixed*
-                # candidates it needs. An arbitrary per-shard 2x cap would
-                # incorrectly fail even when later planned candidates exist.
-                stop = pool_size
-                arrays = _generate_split(
-                    split="train", target_count=count,
-                    samples={key: value[candidate_offset:stop] for key, value in samples.items()},
-                    runner=runner, basis=basis, bound=bound, rho=rho, beta=beta,
-                    output_dir=shard_dir, baseline_holder=baseline_holder,
-                    baseline_consistency_rtol=float(transport["baseline_consistency_relative_tolerance"]),
-                    endpoint_workers=workers, candidate_offset=candidate_offset,
-                    progress_callback=progress,
-                )
-                metadata = {
-                    **summarize_shard(arrays, count=count, bound=bound, residual_limit=runner.residual_limit),
-                    "protocol_sha256": protocol_hash, "candidate_offset": candidate_offset,
-                    "file": shard_path.relative_to(output).as_posix(), "sha256": _sha256(shard_path),
-                    "maximum_baseline_relative_difference": float(
-                        baseline_holder.get("maximum_relative_difference", 0.0)),
-                    "generation_wall_seconds_this_shard": time.perf_counter() - shard_started,
-                }
-                write_json(metadata_path, metadata)
-                del arrays
-                new_shards += 1
-            shards.append(metadata)
-            completed += count
-            rejected += metadata["rejected_candidates"]
-            candidate_offset = metadata["last_accepted_candidate"] + 1
-            baseline_holder["maximum_relative_difference"] = np.asarray(max(
-                float(baseline_holder.get("maximum_relative_difference", 0.0)),
-                metadata["maximum_baseline_relative_difference"]))
-            update("generate", "running", completed_training_triples=completed,
-                   committed_training_triples=completed, rejected_candidates=rejected,
-                   next_candidate_index=candidate_offset)
-            if args.max_new_shards is not None and new_shards >= args.max_new_shards and completed < target:
-                update("generate", "partial_complete")
-                return None
+        result = _generate_shards(
+            output=output, config=config, samples=samples, protocol=protocol,
+            protocol_hash=protocol_hash, runner=runner, basis=basis,
+            baseline_holder=baseline_holder, max_new_shards=args.max_new_shards, update=update,
+        )
+        if result is None:
+            return None
+        shards, completed, rejected, candidate_offset = result
         del samples
         require_free_disk(output, float(settings["minimum_free_disk_gib"]))
         path = assemble_shards(output, shards, update)
@@ -388,8 +402,8 @@ def generate(args: argparse.Namespace) -> dict[str, Any] | None:
             "generation_wall_seconds_including_downtime": time.time() - started,
             "training_enabled": False, "optimization_enabled": False,
         }
-        manifest.update(training_layout="three_neighbors_without_base", base_forward_solves=0,
-                        endpoint_roles=["neighbor_1", "neighbor_2", "neighbor_3"],
+        manifest.update(training_layout=TRAINING_LAYOUT, base_forward_solves=0,
+                        endpoint_roles=list(TRAINING_ENDPOINT_ROLES),
                         fno_points=fno_count, fno_candidate_pool=fno_cap,
                         independent_ou_innovations_per_group=3,
                         pair_effective_ou_time=2*t,

@@ -11,89 +11,11 @@ from script.NRD import evaluate_ensembles as evaluation
 from script.NRD.data_utility import (
     MAIN_NAME, PROTOCOL, atomic_write_json, canonical_hash, file_sha256, scale_label,
 )
-from script.NRD.train_utility import FEML2, PhysicalFNO2d, centered_references, NORMALIZED_DATASET_CONTRACT
-from src.fno2d import FNO2d
-
-
-REFERENCE_LOSS = {"linearization_point": "gaussian_reference", "algorithm_version": "gaussian_reference_v2",
-                  "derivative": "mean_per_edge_relative_FE_L2_of_gaussian_reference_JVP_vs_state_difference"}
-
-
-def checkpoint_run(root, seed, arm, fingerprint, *, epochs=2, training_forward_labels=3, scale=1,
-                   group_size=3):
-    torch.manual_seed(seed)
-    core = FNO2d(modes_x=2, modes_y=2, width=2, layers=1, padding=1, projection_width=3)
-    normalization = {"input_mean": .2, "input_scale": .8, "output_mean": .1, "output_scale": 1.2}
-    model = PhysicalFNO2d(core, normalization)
-    normalization = model.normalization
-    protocol = {"schema_version": 1, "kind": "NRD_FNO_training", "scale": scale, "arm": arm,
-                "seed": seed, "epochs": epochs, "dataset_fingerprint": fingerprint,
-                "training_config": {"test": True, "loss": REFERENCE_LOSS.copy(), "base_diol_triples": int(training_forward_labels / (group_size * scale)),
-                                    "scales": [scale], "model": core.config(), "dtype": "float32",
-                                    "validation_triples": 1536 // group_size if epochs == 500 else 2,
-                                    "test_triples": 512 if epochs == 500 else 2,
-                                    "batch_triples": 1, "batch_points": group_size},
-                "normalization": normalization, "steps_per_epoch": training_forward_labels // group_size,
-                "training_samples": training_forward_labels // group_size if arm == "diol" else training_forward_labels,
-                "training_forward_labels": training_forward_labels}
-    if group_size != 3:
-        contract = dict(NORMALIZED_DATASET_CONTRACT, neighbors_per_center=group_size,
-                        training_construction="OU_neighbors_without_base")
-        protocol["training_config"].update(training_dataset_contract=contract,
-                                           validation_output_triples=512 if epochs == 500 else 2)
-    directory = root / f"x{scale_label(scale)}" / arm / f"seed{seed}"
-    directory.mkdir(parents=True)
-    checkpoint = {"schema_version": 1, "kind": "NRD_FNO2d", "model_config": core.config(),
-                  "normalization": normalization, "model_state": model.state_dict(),
-                  "protocol": protocol, "protocol_hash": canonical_hash(protocol), "epoch": 1, "validation": {"total": .5}}
-    torch.save(checkpoint, directory / "best.pt")
-    atomic_write_json(directory / "protocol.json", {"protocol": protocol, "protocol_hash": checkpoint["protocol_hash"]})
-    metrics = {"status": "complete", "completed_epochs": epochs, "epochs": epochs,
-               "best_epoch": 1, "best_validation_total": .5,
-               "best_checkpoint": "best.pt", "best_checkpoint_sha256": file_sha256(directory / "best.pt"),
-               "protocol_hash": checkpoint["protocol_hash"]}
-    atomic_write_json(directory / "metrics.json", metrics)
-    atomic_write_json(directory / "history.json", [{"epoch": epoch, "train_total": 1., "validation_total": .5 + (epoch - 1) / epochs}
-                                                 for epoch in range(1, epochs + 1)])
-    return model, directory
-
-
-def fake_metrics():
-    return {"test_metrics": {key: value for key, value in zip(evaluation.METRIC_KEYS, (.1, .2))},
-            "test_member_prediction_std": {key: value for key, value in zip(evaluation.METRIC_KEYS, (.03, .04))}}
-
-
-def mock_subset_binding(monkeypatch, *, base=1024, heldout=(512, 512), group_size=3,
-                        validation_output_triples=None):
-    def bind(root, plan, scales, fingerprint):
-        normalization = {key: float(np.float32(value)) for key, value in
-                         {"input_mean": .2, "input_scale": .8, "output_mean": .1, "output_scale": 1.2}.items()}
-        bindings = {(scale, arm): {"source_fingerprint": fingerprint, "normalization": normalization,
-                    "training_samples": int(base * scale * (1 if arm == "diol" else group_size)),
-                    "training_forward_labels": int(group_size * base * scale), "base_diol_triples": base,
-                    "validation_triples": heldout[0], "test_triples": heldout[1]}
-                    for scale in scales for arm in evaluation.ARMS}
-        if validation_output_triples is not None:
-            for binding in bindings.values():
-                binding["validation_output_triples"] = validation_output_triples
-        return bindings, {f"x{scale_label(scale)}/{arm}/test.npz": "a" * 64
-                          for scale in scales for arm in evaluation.ARMS}
-    monkeypatch.setattr(evaluation, "_authenticate_materialized_groups", bind)
-    monkeypatch.setattr(evaluation, "load_test_references", lambda *args: None)
-
-
-def formal_subset_plan(fingerprint, config, scales):
-    """The authenticated plan records group counts, not just a plan hash."""
-    group_size = config["data"].get("neighbors_per_center", 3)
-    spec = {"source_fingerprint": fingerprint, "physical_config": config,
-            "base_diol_triples": 3072 // group_size,
-            "validation_triples": 1536 // group_size, "test_triples": 512,
-            "counts": {scale_label(scale): {"diol_triples": int(3072 * scale) // group_size,
-                                            "output_centers": int(3072 * scale)}
-                       for scale in scales}}
-    if group_size != 3:
-        spec["validation_output_triples"] = 512
-    return {"specification": spec, "plan_hash": "f" * 64}
+from script.NRD.train_utility import FEML2, centered_references
+from script.NRD.tests.training_inputs import (
+    REFERENCE_LOSS, checkpoint_run, fake_metrics, mock_subset_binding,
+    rewrite_member_training_config, formal_subset_plan,
+)
 
 
 @pytest.fixture
@@ -359,17 +281,6 @@ def test_evaluation_does_not_create_missing_subsets_or_fall_back_to_cache(invent
     assert not (tmp_path / "subsets").exists() and not (tmp_path / "training_cache").exists() and not output.exists()
 
 
-def rewrite_member_training_config(directory, change):
-    checkpoint = torch.load(directory / "best.pt", map_location="cpu", weights_only=True)
-    change(checkpoint["protocol"]["training_config"])
-    checkpoint["protocol_hash"] = canonical_hash(checkpoint["protocol"])
-    torch.save(checkpoint, directory / "best.pt")
-    atomic_write_json(directory / "protocol.json", {"protocol": checkpoint["protocol"], "protocol_hash": checkpoint["protocol_hash"]})
-    metrics = json.loads((directory / "metrics.json").read_text())
-    metrics.update(protocol_hash=checkpoint["protocol_hash"], best_checkpoint_sha256=file_sha256(directory / "best.pt"))
-    atomic_write_json(directory / "metrics.json", metrics)
-
-
 def test_mixed_completed_seed_schedules_preserve_same_actual_training(inventory):
     root, fingerprint = inventory
     directory = root / "x1/diol" / f"seed{evaluation.SEEDS[-1]}"
@@ -603,7 +514,6 @@ def test_saved_pointwise_moments_match_numpy_and_keep_test_order_without_extra_c
     # short final batch as well as batches spanning different triples.
     fields = np.arange(5 * 3 * 4 * 4, dtype=np.float64).reshape(5, 3, 4, 4) / 100 + .2
     states = fields**2 + .5 * fields
-    beta = .1
     result = evaluation.evaluate_ensemble(ensemble, fields, states, FEML2(4),
                                            batch_size=batch_size, save_predictions=True)
     arrays = result["prediction_statistics_arrays"]
@@ -699,7 +609,8 @@ def member_error_report(tmp_path):
     fingerprint = {"manifest_sha256": "a" * 64, "protocol_sha256": "b" * 64, "protocol_hash": "c" * 64}
     report = {"kind": "NRD_five_member_physical_mean_evaluation", "status": "complete", "mode": "formal",
               "scales": [1], "seeds": list(evaluation.SEEDS), "checkpoint_count": 10,
-              "dataset_fingerprint": fingerprint, "test": {"heldout_protocol": PROTOCOL, "endpoint_count":512, "evaluated_outputs":512, "generated_labels":1536, "triples":512}, "results": []}
+              "dataset_fingerprint": fingerprint, "test": {"heldout_protocol": PROTOCOL, "endpoint_count": 512,
+              "evaluated_outputs": 512, "generated_labels": 1536, "triples": 512, "jvp_count": 512}, "results": []}
     for arm in evaluation.ARMS:
         row = {"scale": 1, "arm": arm, "training_forward_labels": 3072, "members": [],
                "test_metrics": dict.fromkeys(evaluation.METRIC_KEYS, 98.),
@@ -763,11 +674,13 @@ def test_member_error_statistics_use_five_model_means_and_are_read_only(member_e
     assert before == {str(path): (path.read_bytes(), path.stat().st_mtime_ns) for path in tmp_path.rglob("*") if path.is_file()}
 
 
-@pytest.mark.parametrize("change", ["hash", "missing", "duplicate_seed", "scale", "arm", "group", "protocol_hash"])
+@pytest.mark.parametrize("change", ["hash", "missing", "duplicate_seed", "scale", "arm", "group", "protocol_hash", "missing_jvp_count"])
 def test_member_error_statistics_reject_broken_authentication(member_error_report, change):
     row = member_error_report["results"][0]
     member = row["members"][0]
-    if change == "hash":
+    if change == "missing_jvp_count":
+        del member_error_report["test"]["jvp_count"]
+    elif change == "hash":
         Path(member["metrics_file"]).write_text("{}", encoding="utf-8")
     elif change == "missing":
         row["members"].pop()

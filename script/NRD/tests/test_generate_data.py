@@ -157,8 +157,8 @@ def test_verification_cli_runs_without_generate_and_preserves_nonzero_unknown_ex
     from script.NRD import data_utility
     source, target = tmp_path / "data", tmp_path / "report.json"
     calls = []
-    def verify(data_dir, output, *, progress=True):
-        calls.append((data_dir, output, progress))
+    def verify(data_dir, output):
+        calls.append((data_dir, output))
         return {"status": status, "verification_forward_solves": 0}
     monkeypatch.setattr(data_utility, "verify_triples", verify)
     arguments = ["--verify", "--data-dir", str(source), "--output", str(target)]
@@ -168,7 +168,7 @@ def test_verification_cli_runs_without_generate_and_preserves_nonzero_unknown_ex
         with pytest.raises(SystemExit) as error:
             generation.main(arguments)
         assert error.value.code == 2
-    assert calls == [(source, target, True)] and not source.exists() and not target.exists()
+    assert calls == [(source, target)] and not source.exists() and not target.exists()
 
 
 def test_verification_default_report_path_targets_new_cohort_without_writing(monkeypatch):

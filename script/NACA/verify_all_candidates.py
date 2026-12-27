@@ -19,6 +19,11 @@ from .data_utility import (SU2EndpointRunner, saved_path, _last_match, _read_num
                            canonicalize_surface, pressure_force_coefficients,
                            pressure_moment_coefficient)
 
+# Completed studies retain their original source inventory. New runs also bind
+# the data-path and input-validation code extracted from the original modules.
+_ORIGINAL_SOURCES = ("verify_all_candidates.py", "optimize_risk.py", "data_utility.py")
+_VERIFICATION_SOURCES = (*_ORIGINAL_SOURCES, "optimization_inputs.py", "archives.py")
+
 TOLERANCE = 1e-4
 OUTPUT_NAME = "selection_all_candidates_su2"
 RAW_FILES = ("candidate_input.json", "deform.cfg", "flow.cfg", "deform.log",
@@ -160,7 +165,7 @@ def _run_candidate(output, runner, fingerprint, record, counters):
         except RuntimeError as error:
             if not core._is_candidate_quality_failure(error):
                 raise
-            status, su2 = "quality_failed", core._quality_failure(error, raw)
+            status, su2 = "quality_failed", core._quality_failure(error)
     if status == "verified":
         su2 = _audit_raw(runner, raw, point)
     document = {"schema_version": 1, "fingerprint": fingerprint, "start_index": record["start_index"],
@@ -217,8 +222,8 @@ def _prepare(data_root, search_root, **model_selection):
     plan = {"schema_version": 1, "data_root": str(data_root), "search_root": str(search_root),
             "global_freeze_sha256": core._sha256(search_root / "frozen_searches.json"),
             "manifest_sha256": inputs.manifest_sha256, "assets_sha256": assets,
-            "implementation_sha256": {path.name: core._sha256(path) for path in
-                                       (Path(__file__), Path(core.__file__), Path(__file__).with_name("data_utility.py"))},
+            "implementation_sha256": {name: core._sha256(Path(__file__).with_name(name))
+                                      for name in _VERIFICATION_SOURCES},
             "physical_bound": .0025, "physical_margin_tolerance": TOLERANCE,
             "groups": len(core.SCALES) * len(core.ARMS), "candidates_per_group": 8,
             "searches": frozen["searches"],
@@ -236,13 +241,12 @@ def _completed_report(data_root, search_root, output, runner, current_plan, **mo
     input, frozen endpoint, solver asset, raw result and selection must agree.
     An incomplete run still requires the exact original implementation hashes.
     """
-    from .plot_results import load_report
+    from .plot_sources import load_report
 
     report = load_report(output)
     recorded_plan = core._read_json(output / "plan.json")
     implementation = recorded_plan.get("implementation_sha256", {})
-    expected_names = {"verify_all_candidates.py", "optimize_risk.py", "data_utility.py"}
-    if (set(implementation) != expected_names
+    if (set(implementation) not in (set(_ORIGINAL_SOURCES), set(_VERIFICATION_SOURCES))
             or any(not isinstance(value, str) or len(value) != 64
                    or any(char not in "0123456789abcdef" for char in value)
                    for value in implementation.values())):

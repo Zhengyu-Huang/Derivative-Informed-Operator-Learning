@@ -12,6 +12,11 @@ import numpy as np
 import pytest
 
 from script.NACA import plot_results
+from script.NACA.tests.sample_inputs import (
+    _write_json, _test_error_inputs, _write_small_pressure_vtk,
+    _write_small_test_archive, _optimization_geometry_and_cp, _optimization_inputs,
+    _fake_optimization_runner,
+)
 
 
 def test_default_plot_paths_use_the_three_method_experiment() -> None:
@@ -28,64 +33,6 @@ def test_default_plot_paths_use_the_three_method_experiment() -> None:
     assert plot_results.DEFAULT_REFERENCE_ROOT == root / "reference_su2_8starts"
     assert (plot_results.DEFAULT_OPTIMIZATION_ROOT
             == plot_results.RUN_ROOT / "optimization_risk_8starts_3sigma")
-
-
-def _write_json(path: Path, document: dict) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(document), encoding="utf-8")
-
-
-def test_risk_figure_can_show_no_selected_candidates(tmp_path: Path) -> None:
-    rows = {(scale, arm): {"verification_status": "no_feasible_candidate",
-                           "su2_drag": None, "surrogate_mean_drag": None,
-                           "surrogate_std_drag": None}
-            for scale in plot_results.SCALES for arm in plot_results.METHODS}
-    output = tmp_path / "empty_risk.png"
-    plot_results._plot_risk(rows, output)
-    assert output.read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
-
-
-def _branch_identity(arm):
-    return {"diol": {"linearization_point": "transported_chord", "algorithm_version": "transported_chord"},
-            "diol_dt": {"linearization_point": "gaussian_reference", "algorithm_version": "gaussian_reference"},
-            "output": {"linearization_point": None, "algorithm_version": "output_only"}}[arm]
-
-
-def _test_error_inputs(tmp_path: Path) -> tuple[Path, Path, Path]:
-    test_path = tmp_path / "test.npz"
-    # This mode verifies the archive hash; it does not load its pressure arrays.
-    np.savez_compressed(test_path, marker=np.array([1]))
-    test_hash = plot_results._sha256(test_path)
-    training_root = tmp_path / "training"
-    evaluation = {"schema_version": 1, "test_sha256": test_hash, "groups": {}}
-    for scale in plot_results.SCALES:
-        evaluation["groups"][str(scale)] = {}
-        for arm in plot_results.METHODS:
-            hashes = []
-            for index, seed in enumerate(plot_results.SEEDS):
-                directory = training_root / f"x{scale}" / arm / f"seed{seed}" / arm
-                directory.mkdir(parents=True)
-                checkpoint = directory / "best.pt"
-                checkpoint.write_bytes(f"{scale}-{arm}-{seed}".encode())
-                digest = plot_results._sha256(checkpoint)
-                hashes.append(digest)
-                _write_json(directory.parent / "config.resolved.json", {"training": {"epochs": 500, "derivative_geometry": _branch_identity(arm)}})
-                _write_json(directory / "history.json", [{"epoch": n} for n in range(1, 501)])
-                _write_json(directory / "metrics.json", {
-                    "method": arm, "seed": seed,
-                    **_branch_identity(arm),
-                    "checkpoint_sha256": digest, "data_sha256": {"test": test_hash},
-                    **{key: 0.01 * (index + 1) + {"diol": 0.0, "diol_dt": 0.02, "output": 0.04}[arm]
-                       for _, key in plot_results.TEST_ERROR_METRICS},
-                })
-            evaluation["groups"][str(scale)][arm] = {
-                "scale": scale, "arm": arm, "labels": 3072 * scale,
-                "test_sha256": test_hash, "member_checkpoint_sha256": hashes,
-                **_branch_identity(arm),
-            }
-    evaluation_path = tmp_path / "ensemble_metrics.json"
-    _write_json(evaluation_path, evaluation)
-    return evaluation_path, training_root, test_path
 
 
 def test_member_error_summary_uses_sample_variance() -> None:
@@ -150,6 +97,16 @@ def test_test_error_writes_two_panels_and_member_statistics(
     assert float(cp["sample_std_percentage_points"]) == pytest.approx(np.sqrt(2.5))
 
 
+def test_no_plot_mode_shows_help_without_creating_outputs(tmp_path, monkeypatch, capsys):
+    output = tmp_path / "figures"
+    monkeypatch.setattr(sys, "argv", ["plot_results", "--output-dir", str(output)])
+    plot_results.main()
+    help_text = capsys.readouterr().out
+    assert all(flag in help_text for flag in ("--test-error", "--visualization-sample",
+                                               "--optimization", "--optimization-data"))
+    assert not output.exists()
+
+
 def test_test_error_cli_forwards_variant(monkeypatch: pytest.MonkeyPatch) -> None:
     calls = []
     monkeypatch.setattr(sys, "argv", ["plot_results", "--test_error", "--linearization-point", "transported_chord"])
@@ -195,35 +152,6 @@ def test_test_error_rejects_changed_checkpoint_before_writing(
     with pytest.raises(ValueError, match="checkpoint/metrics/test mismatch"):
         plot_results.test_error(evaluation, training_root, test_path, output)
     assert not output.exists()
-
-
-def _write_small_pressure_vtk(path: Path, *, offset: float = 0.0) -> None:
-    path.write_text(
-        "# vtk DataFile Version 3.0\n"
-        "test pressure\nASCII\nDATASET UNSTRUCTURED_GRID\n"
-        "POINTS 4 double\n"
-        "-0.1 -0.2 0 1.1 -0.2 0 1.1 0.2 0 -0.1 0.2 0\n"
-        "CELLS 1 5\n4 0 1 2 3\nCELL_TYPES 1\n9\n"
-        "POINT_DATA 4\nSCALARS Pressure double 1\nLOOKUP_TABLE default\n"
-        f"{1 + offset} {1.1 + offset} {0.9 + offset} {1.2 + offset}\n",
-        encoding="utf-8",
-    )
-
-
-def _write_small_test_archive(path: Path) -> None:
-    count = 4
-    x = np.linspace(0.0, 1.0, 256)
-    geometry = np.zeros((count, 3, 256), dtype=np.float64)
-    geometry[:, 0, :] = 0.06 * np.sin(np.pi * x)
-    geometry[:, 1, :] = -0.06 * np.sin(np.pi * x)
-    geometry[:, 2, :] = x
-    cp = np.ones((count, 2, 256), dtype=np.float64)
-    cp[:, 0, :] += 0.1 * x
-    amplitudes = np.repeat(np.arange(count, dtype=np.float64)[:, None], 38, axis=1)
-    np.savez_compressed(
-        path, geometry_center=geometry, pressure_center=cp,
-        amplitude_center=amplitudes, candidate_indices=np.arange(10, 10 + count),
-    )
 
 
 def test_visualization_selects_two_distinct_matched_test_centers(tmp_path: Path) -> None:
@@ -298,233 +226,6 @@ def test_visualization_writes_two_by_two_panels_from_two_real_volume_fields(
     assert metadata["layout"] == "2x2"
     assert [sample["label"] for sample in metadata["samples"]] == ["Airfoil 0", "Airfoil 1"]
     assert metadata["pressure_color_limits"] == pytest.approx([0.9, 1.3])
-
-
-def _optimization_geometry_and_cp(design: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """Small, distinguishable surface labels for three synthetic designs."""
-    x = np.linspace(0.0, 1.0, 256)
-    geometry = np.stack((
-        (0.06 + 2.0 * design[0]) * np.sin(np.pi * x),
-        -(0.06 - design[0]) * np.sin(np.pi * x),
-        x,
-    ))
-    cp = np.stack((1.0 + 10.0 * design[0] + 0.1 * x,
-                   0.9 + 10.0 * design[0] - 0.1 * x))
-    return geometry, cp
-
-
-def _write_optimization_endpoint(
-    directory: Path, design: np.ndarray, coefficients: dict,
-) -> None:
-    directory.mkdir(parents=True, exist_ok=True)
-    geometry, cp = _optimization_geometry_and_cp(design)
-    np.savez_compressed(directory / "endpoint.npz", geometry=geometry, pressure=cp)
-    _write_json(directory / "summary.json", {
-        "success": True, "amplitudes": design.tolist(),
-        "drag": coefficients["drag"], "lift": coefficients["lift"],
-        "moment_z": coefficients["moment_z"],
-    })
-
-
-def _optimization_inputs(tmp_path: Path, *, no_feasible_x8: bool = False):
-    """All eight true endpoints, with the true winner different from proxy choice."""
-    from script.NACA.verify_all_candidates import _digest, _group_result, _su2_values
-
-    baseline, _ = _optimization_geometry_and_cp(np.zeros(38))
-    test_path, config_path = tmp_path / "test.npz", tmp_path / "config.input.json"
-    np.savez_compressed(test_path, baseline_geometry=baseline)
-    _write_json(config_path, {
-        "su2": {"mach": .8, "angle_of_attack_deg": 1.25,
-                "maximum_inner_iterations": 500, "dataset_acceptance_residual_log10": -8.,
-                "dataset_only_overrides": {"ITER": "500", "CONV_RESIDUAL_MINVAL": "-8"}},
-        "shape": {"dimension": 38, "kind": "HICKS_HENNE", "surface_points_per_branch": 256},
-        "optimization": {"moment_reference": [.25, 0., 0.], "constraints": {
-            "CL_min": .327, "CMz_min": 0., "maximum_thickness_over_chord_min": .12}},
-    })
-    test_hash = plot_results._sha256(test_path)
-    manifest_path = tmp_path / "manifest.json"
-    _write_json(manifest_path, {"training_layout": "three_neighbors_without_base",
-                               "base_forward_solves": 0, "splits": {"test": {"sha256": test_hash}}})
-    manifest_hash = plot_results._sha256(manifest_path)
-    asset = tmp_path / "solver_asset"
-    asset.write_bytes(b"fixed synthetic SU2 asset")
-    assets = {key: plot_results._sha256(asset) for key in ("template", "mesh", "SU2_DEF", "SU2_CFD")}
-    evaluation = {"schema_version": 1, "test_sha256": test_hash, "groups": {}}
-    frozen = {"strategy": "mean_std", "risk_multiplier": 3,
-              "run_manifest_sha256": manifest_hash, "searches": {}}
-    risk_root, selection_root = tmp_path / "searches", tmp_path / "selection"
-    searches = {}
-    for scale in plot_results.SCALES:
-        evaluation["groups"][str(scale)] = {}
-        frozen["searches"][str(scale)] = {}
-        for method_index, arm in enumerate(("output", "diol", "diol_dt")):
-            checkpoints = [f"{arm}-{scale}-{seed}" for seed in range(5)]
-            evaluation["groups"][str(scale)][arm] = {
-                "test_sha256": test_hash, "member_checkpoint_sha256": checkpoints,
-                **_branch_identity(arm)}
-            records = []
-            for index in range(8):
-                design = [0.001 + method_index * .0005 + (index - 2) * .00001] * 38
-                records.append({
-                    "start_index": index, "physical_design_variables": design,
-                    "optimizer": {"success": index != 2},
-                    "surrogate": {"mean_drag": .014 + index * .001, "std_drag": .0001,
-                                  "mean_lift": .35, "std_lift": .001,
-                                  "mean_moment_z": .024, "std_moment_z": .001}})
-            search = {"fingerprint": {**_branch_identity(arm),
-                "config_sha256": plot_results._sha256(config_path),
-                "heldout_sha256": {"test": test_hash}, "run_manifest_sha256": manifest_hash,
-                "checkpoint_sha256": checkpoints, "physical_bounds": [-.0025, .0025],
-                "risk_multiplier": 3},
-                "selected_start_index": 0, "su2_calls_during_search": 0, "records": records}
-            path = risk_root / f"x{scale}/{arm}/search.json"
-            _write_json(path, search)
-            frozen["searches"][str(scale)][arm] = {"search_sha256": plot_results._sha256(path)}
-            searches[(scale, arm)] = search
-    freeze_path = risk_root / "frozen_searches.json"
-    _write_json(freeze_path, frozen)
-    plan = {"global_freeze_sha256": plot_results._sha256(freeze_path),
-            "searches": frozen["searches"], "manifest_sha256": manifest_hash,
-            "assets_sha256": assets, "physical_bound": .0025, "physical_margin_tolerance": 1e-4,
-            "selection": "minimum (true SU2 drag,start_index) among all quality-passing physically feasible endpoints"}
-    plan_path = selection_root / "plan.json"
-    _write_json(plan_path, plan)
-    report = {"status": "complete", "candidate_count": 96, "group_count": 12,
-              "plan_sha256": plot_results._sha256(plan_path), "groups": {}}
-    for scale in plot_results.SCALES:
-        report["groups"][str(scale)] = {}
-        for method_index, arm in enumerate(("output", "diol", "diol_dt")):
-            search_hash = frozen["searches"][str(scale)][arm]["search_sha256"]
-            candidates = []
-            for record in searches[(scale, arm)]["records"]:
-                index = record["start_index"]
-                infeasible = (scale == 1 and arm == "diol") or (no_feasible_x8 and scale == 8)
-                coefficients = {"drag": .014 - method_index * .001 + abs(index - 2) * .001,
-                                "lift": .30 if infeasible else .35, "moment_z": .024,
-                                "residual_log10": -9., "iterations": 100}
-                su2 = _su2_values(coefficients, .12)
-                fingerprint = {"scale": scale, "arm": arm, "start_index": index,
-                               "plan_sha256": report["plan_sha256"], "source_search_sha256": search_hash,
-                               "physical_design_variables": record["physical_design_variables"]}
-                raw = selection_root / f"x{scale}/{arm}/start_{index:02d}/raw/attempt_000"
-                _write_optimization_endpoint(raw, np.asarray(record["physical_design_variables"]), coefficients)
-                _write_json(raw / "candidate_input.json", fingerprint)
-                candidate = {**record, "fingerprint": fingerprint, "verification_status": "verified",
-                             "su2": su2, "raw_path": raw.relative_to(selection_root).as_posix(),
-                             "evidence": {path.relative_to(selection_root).as_posix(): plot_results._sha256(path)
-                                          for path in raw.iterdir()}}
-                candidate["result_sha256"] = _digest(candidate)
-                _write_json(raw.parent.parent / "result.json", candidate)
-                candidates.append(candidate)
-            report["groups"][str(scale)][arm] = _group_result(selection_root, scale, arm, candidates, search_hash)
-    _write_json(selection_root / "selection_report.json", report)
-    evaluation_path = tmp_path / "ensemble_metrics.json"
-    _write_json(evaluation_path, evaluation)
-    reference = _optimization_reference_inputs(tmp_path, config_path, assets)
-    return (evaluation_path, risk_root, selection_root, config_path,
-            {"asset": asset, "test_path": test_path, "baseline": baseline,
-             "report": report, "reference": reference})
-
-
-def _optimization_reference_inputs(tmp_path: Path, config_path: Path, assets: dict) -> Path:
-    """An independent direct-SU2 search, whose best design is not a neural candidate."""
-    from script.NACA.verify_all_candidates import _su2_values
-
-    root = tmp_path / "reference_su2_8starts"
-    config = json.loads(config_path.read_text())
-    # Direct optimization is independent of training; match physics, not training metadata.
-    config["training_neighbors_without_base"] = {"enabled": False}
-    source_config = root / "source_config.input.json"
-    _write_json(source_config, config)
-    starts = [[0.] * 38] + [[index * .0001] * 38 for index in range(1, 8)]
-    plan = {
-        "schema_version": 1, "kind": "direct_su2_reference_not_fno_risk_optimization",
-        "source": {"config_sha256": plot_results._sha256(source_config),
-                   "assets_sha256": assets},
-        "objective": "minimize deterministic SU2 CD",
-        "constraints": config["optimization"]["constraints"],
-        "physical_bounds": [[-.0025, .0025], [-.005, .005]],
-        "shared_physical_starts": starts,
-        "selection": "minimum independently quality-checked, physically feasible SU2 CD per box; no replacement by FNO or test set",
-        "feasibility_tolerance": 1e-4,
-        "solver_fidelity": {
-            "iterations": 500, "residual_limit_log10": -8.,
-            "dataset_overrides_except_OUTPUT_FILES": config["su2"]["dataset_only_overrides"],
-            "restart_output_retained_for_adjoint": True},
-    }
-    _write_json(root / "reference_plan.json", plan)
-    plan_hash = plot_results._sha256(root / "reference_plan.json")
-    results = []
-    for index in range(8):
-        directory = root / "box_0.0025" / f"start_{index:02d}"
-        design = np.full(38, .0005 + (index - 3) * .00001)
-        optimizer = {
-            "plan_sha256": plan_hash, "physical_bound": .0025,
-            "initial_physical_design_variables": starts[index],
-            "physical_design_variables": design.tolist(),
-            "optimizer": {"success": True},
-        }
-        _write_json(directory / "optimizer.json", optimizer)
-        coefficients = {"drag": .011 + abs(index - 3) * .001, "lift": .35,
-                        "moment_z": .024, "residual_log10": -9., "iterations": 100}
-        raw = directory / "verification/attempt_000"
-        _write_optimization_endpoint(raw, design, coefficients)
-        result = {
-            **optimizer, "start_index": index,
-            "optimizer_sha256": plot_results._sha256(directory / "optimizer.json"),
-            "verification_status": "verified", "raw_path": raw.relative_to(root).as_posix(),
-            "su2": _su2_values(coefficients, .12),
-        }
-        _write_json(directory / "result.json", result)
-        results.append(result)
-    best = {
-        "plan_sha256": plan_hash, "physical_bounds": [-.0025, .0025],
-        "start_index": 3, "physical_design_variables": results[3]["physical_design_variables"],
-        "su2": results[3]["su2"], "no_feasible_design": False,
-        "selection": "lowest quality-passing physically feasible SU2 CD among eight starts",
-        "result_sha256": plot_results._sha256(root / "box_0.0025/start_03/result.json"),
-    }
-    _write_json(root / "box_0.0025/best_design.json", best)
-    bindings = [{"start_index": index, "result_sha256": plot_results._sha256(
-        root / f"box_0.0025/start_{index:02d}/result.json")} for index in range(8)]
-    _write_json(root / "box_0.0025/progress.json", {
-        "plan_sha256": plan_hash, "completed_starts": 8, "results": bindings,
-    })
-    _write_json(root / "reference_report.json", {
-        "plan_sha256": plan_hash, "global_optimum_claimed": False,
-        "boxes": {"box_0.0025": {
-            "bounds": [-.0025, .0025], "best": best,
-            "best_design_sha256": plot_results._sha256(root / "box_0.0025/best_design.json"),
-            "results": bindings,
-        }},
-    })
-    return root
-
-
-def _fake_optimization_runner(monkeypatch, asset):
-    class FakeRunner:
-        calls = []
-
-        def __init__(self, config, workspace):
-            assert config["su2"]["dataset_only_overrides"]["OUTPUT_FILES"] == "(SURFACE_CSV, PARAVIEW_ASCII)"
-            assert config["su2"]["cleanup_successful_endpoint_meshes"] is False
-            self.template_path = self.mesh_path = self.su2_def = self.su2_cfd = asset
-
-        def run(self, amplitudes, directory):
-            design = np.asarray(amplitudes)
-            label = directory.parent.name
-            expected = {"SU2": (.0005, .011), "DIOL-DT": (.002, .012)}
-            amplitude, drag = expected[label]
-            np.testing.assert_allclose(design, np.full(38, amplitude))
-            self.calls.append((design.copy(), directory))
-            coefficients = {"drag": drag, "lift": .35, "moment_z": .024}
-            _write_optimization_endpoint(directory, design, coefficients)
-            _write_small_pressure_vtk(directory / "flow.vtk", offset=100 * design[0])
-            geometry, cp = _optimization_geometry_and_cp(design)
-            return SimpleNamespace(geometry=geometry, pressure=cp, **coefficients)
-
-    monkeypatch.setattr(plot_results, "SU2EndpointRunner", FakeRunner)
-    return FakeRunner
 
 
 @pytest.mark.parametrize("full_reference_report", [False, True], ids=["small_box_only", "full_report"])
@@ -679,13 +380,13 @@ def test_optimization_reference_rejects_conflicting_optional_full_report(tmp_pat
         plot_results._optimization_reference_case(reference, config)
 
 
-@pytest.mark.parametrize("changed", ["search", "raw", "test", "config", "evaluation", "manifest", "report"])
+@pytest.mark.parametrize("changed", ["search", "raw", "test", "config", "evaluation", "checkpoint", "manifest", "report"])
 def test_optimization_rejects_changed_evidence_before_solver(tmp_path, monkeypatch, changed):
     evaluation, risk, selection, config, fixture = _optimization_inputs(tmp_path)
     runner = _fake_optimization_runner(monkeypatch, fixture["asset"])
     paths = {"search": risk / "x8/output/search.json",
              "raw": selection / "x8/output/start_02/raw/attempt_000/endpoint.npz",
-             "test": fixture["test_path"], "config": config, "evaluation": evaluation,
+             "test": fixture["test_path"], "config": config, "evaluation": evaluation, "checkpoint": evaluation,
              "manifest": tmp_path / "manifest.json", "report": selection / "selection_report.json"}
     path = paths[changed]
     if changed in ("raw", "test"):
@@ -694,6 +395,8 @@ def test_optimization_rejects_changed_evidence_before_solver(tmp_path, monkeypat
         doc = json.loads(path.read_text())
         if changed == "evaluation":
             doc["test_sha256"] = "different"
+        elif changed == "checkpoint":
+            doc["groups"]["2"]["diol"]["member_checkpoint_sha256"][0] = "changed"
         elif changed == "report":
             doc["groups"]["8"]["output"]["selected_start_index"] = 0
         elif changed == "manifest":
@@ -769,66 +472,8 @@ def test_optimization_reference_rejects_incompatible_or_wrong_best(tmp_path, cha
         plot_results._optimization_reference_case(reference, config)
 
 
-def test_render_plots_exports_current_true_selection(tmp_path):
-    evaluation, risk, selection, config, fixture = _optimization_inputs(tmp_path)
-    document = json.loads(evaluation.read_text())
-    for scale in plot_results.SCALES:
-        for arm in plot_results.METHODS:
-            document["groups"][str(scale)][arm].update({
-                "scale": scale, "arm": arm, "labels": 3072 * scale,
-                "test_metrics": {key: .01 for key in plot_results.METRICS.values()},
-                "test_member_prediction_std": {key: .001 for key in plot_results.PREDICTION_STD_METRICS.values()},
-            })
-    _write_json(evaluation, document)
-    paths = plot_results.render_plots(evaluation, risk, tmp_path / "figures", selection, data_root=config.parent)
-    with paths["risk_csv"].open(newline="") as stream:
-        rows = list(csv.DictReader(stream))
-    assert len(rows) == 12
-    assert all(row["verification_status"] != "not_run" for row in rows)
-    assert rows[-1]["selected_start_index"] == "2"
-    assert float(rows[-1]["su2_drag"]) == pytest.approx(.012)
-    assert float(rows[-1]["surrogate_mean_drag"]) == pytest.approx(.016)
-
-
-def _current_plot_inputs(tmp_path):
-    evaluation, risk, selection, _, fixture = _optimization_inputs(tmp_path)
-    document = json.loads(evaluation.read_text())
-    for scale in plot_results.SCALES:
-        for arm in plot_results.METHODS:
-            document["groups"][str(scale)][arm].update({
-                "scale": scale, "arm": arm, "labels": 3072 * scale,
-                "test_metrics": {key: .01 for key in plot_results.METRICS.values()},
-                "test_member_prediction_std": {key: .001 for key in plot_results.PREDICTION_STD_METRICS.values()},
-            })
-    _write_json(evaluation, document)
-    return evaluation, risk, selection, fixture
-
-
-@pytest.mark.parametrize("changed", ("search", "evaluation", "missing_selection"))
-def test_render_plots_authenticates_current_inputs_before_writing(tmp_path, changed):
-    evaluation, risk, selection, _ = _current_plot_inputs(tmp_path)
-    if changed == "search":
-        path = risk / "x8/output/search.json"
-        data = json.loads(path.read_text())
-        data["records"][0]["surrogate"]["mean_drag"] = -99
-        _write_json(path, data)
-        message = "differs from frozen search"
-    elif changed == "evaluation":
-        data = json.loads(evaluation.read_text())
-        data["groups"]["2"]["diol"]["member_checkpoint_sha256"][0] = "changed"
-        _write_json(evaluation, data)
-        message = "different experiment inputs"
-    else:
-        selection = tmp_path / "missing_selection"
-        message = "requires selection_all_candidates"
-    output = tmp_path / "figures"
-    with pytest.raises(ValueError, match=message):
-        plot_results.render_plots(evaluation, risk, output, selection, data_root=risk.parent)
-    assert not output.exists()
-
-
 def test_current_metrics_distinguish_strict_margin_from_solver_tolerance(tmp_path):
-    _, _, _, fixture = _current_plot_inputs(tmp_path)
+    _, _, _, _, fixture = _optimization_inputs(tmp_path)
     report = fixture["report"]
     su2 = report["groups"]["4"]["output"]["selected_candidate"]["su2"]
     su2.update(feasible=True, maximum_thickness=.11999989,
@@ -837,33 +482,6 @@ def test_current_metrics_distinguish_strict_margin_from_solver_tolerance(tmp_pat
     row = next(row for row in rows if row["scale"] == 4 and row["training"] == "output")
     assert row["su2_feasible"] is True
     assert row["su2_strict_feasible"] is False
-
-
-def test_summary_curves_and_drag_bars_show_dt_only(tmp_path, monkeypatch):
-    values = {"output": 2., "diol": 9., "diol_dt": 1.}
-    rows = {(scale, arm): {"error": val, "su2_drag": val / 1000, "su2_feasible": True,
-                           "verification_status": "verified", "surrogate_mean_drag": val / 1000,
-                           "surrogate_std_drag": 0.00005}
-            for scale in plot_results.SCALES for arm, val in values.items()}
-    fig, axis = plot_results.plt.subplots()
-    try:
-        plot_results._line_panel(axis, rows, "error", "JVP")
-        assert axis.get_legend_handles_labels()[1] == ["FNO", "DIOL-FNO"]
-        np.testing.assert_allclose(axis.lines[1].get_ydata(), 1.)
-    finally:
-        plot_results.plt.close(fig)
-    original = plot_results.plt.subplots
-    captured = []
-    def capture(*args, **kwargs):
-        figure, axes = original(*args, **kwargs)
-        captured.append(axes)
-        return figure, axes
-    monkeypatch.setattr(plot_results.plt, "subplots", capture)
-    plot_results._plot_risk(rows, tmp_path / "risk.png")
-    left, right = captured[0]
-    for panel in (left, right):
-        assert panel.get_legend_handles_labels()[1] == ["FNO", "DIOL-FNO"]
-    np.testing.assert_allclose([bar.get_height() for bar in left.patches], [2.] * 4 + [1.] * 4)
 
 
 def test_paper_export_requires_both_displayed_methods_at_every_scale(tmp_path):
@@ -903,7 +521,6 @@ def test_paper_export_is_not_accepted_as_a_full_optimization(tmp_path):
 
 @pytest.mark.parametrize("flags, function, output_index", [
     (["--test-error"], "test_error", 3), (["--optimization"], "optimization", 4),
-    ([], "render_plots", 2),
 ])
 def test_standalone_paper_plot_uses_shared_figure_directory_and_prefers_current_run(
     tmp_path, monkeypatch, flags, function, output_index,

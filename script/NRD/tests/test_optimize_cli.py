@@ -1,5 +1,4 @@
 """The single optimization CLI separates planning, search and PDE verification."""
-from pathlib import Path
 
 import pytest
 

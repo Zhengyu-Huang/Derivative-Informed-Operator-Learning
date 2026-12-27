@@ -185,18 +185,15 @@ def centered_references(fields, states, metric):
             "endpoint_distance": distance}
 
 
-def evaluate_model(model, fields, states, metric: FEML2, batch_size=16, *, test_references=None):
-    """Evaluate center states and normalized centered-difference JVP references.
-
-    Test triples must have order center/minus/plus.  Primary summaries are
-    per-sample relative-L2 mean/median/p90/max; pooled ratios are separate.
-    This routine does not solve PDEs or choose checkpoints.
-    """
+def _centered_batches(model, fields, states, metric, batch_size, test_references, *, check_finite=False):
+    """Use the same centers, directions and FD targets for one model or an ensemble."""
     if isinstance(batch_size, bool) or not isinstance(batch_size, int) or batch_size < 1:
         raise ValueError("batch_size must be a positive integer")
     fields, states = torch.as_tensor(fields), torch.as_tensor(states)
     if fields.ndim != 4 or fields.shape[1] != 3 or fields.shape != states.shape or not len(fields):
         raise ValueError("Evaluation requires matching nonempty [batch,3,x,y] test triples")
+    if check_finite and (not torch.isfinite(fields).all() or not torch.isfinite(states).all()):
+        raise ValueError("Evaluation requires finite test triples")
     if test_references is None:
         test_references = centered_references(fields, states, metric)
     reference = next(model.parameters(), None)
@@ -205,21 +202,33 @@ def evaluate_model(model, fields, states, metric: FEML2, batch_size=16, *, test_
     device, dtype = reference.device, reference.dtype
     if dtype not in (torch.float32, torch.float64):
         raise ValueError("Evaluation model must use float32 or float64 real fields")
+    for start in range(0, len(fields), batch_size):
+        batch = slice(start, start + batch_size)
+        # Form references above in double precision, then convert to the model dtype.
+        center = fields[batch].to(device=device, dtype=dtype)[:, 0]
+        target = states[batch].to(device=device, dtype=dtype)[:, 0]
+        direction = torch.as_tensor(test_references["direction_center"][batch], device=device, dtype=dtype)
+        secant = torch.as_tensor(test_references["state_derivative_center"][batch], device=device, dtype=dtype)
+        yield center, target, direction, secant
+
+
+def evaluate_model(model, fields, states, metric: FEML2, batch_size=16, *, test_references=None):
+    """Evaluate center states and normalized centered-difference JVP references.
+
+    Test triples must have order center/minus/plus.  Primary summaries are
+    per-sample relative-L2 mean/median/p90/max; pooled ratios are separate.
+    This routine does not solve PDEs or choose checkpoints.
+    """
+    batches = _centered_batches(model, fields, states, metric, batch_size, test_references)
     values = {"state": [], "jvp": []}
     energies = {"state": [0., 0.], "jvp": [0., 0.]}
     was_training = model.training
     model.eval()
     try:
         with torch.no_grad():
-            for start in range(0, len(fields), batch_size):
-                a = fields[start:start+batch_size].to(device=device, dtype=dtype)
-                u = states[start:start+batch_size].to(device=device, dtype=dtype)
-                n, m = a.shape[-2:]
-                prediction = model(a[:,0])
-                target = u[:,0]
-                direction = torch.as_tensor(test_references["direction_center"][start:start+batch_size], device=device, dtype=dtype)
-                _, tangent = jvp(model, (a[:, 0],), (direction,))
-                secant = torch.as_tensor(test_references["state_derivative_center"][start:start+batch_size], device=device, dtype=dtype)
+            for center, target, direction, secant in batches:
+                prediction = model(center)
+                _, tangent = jvp(model, (center,), (direction,))
                 for name, predicted, true in (("state", prediction, target), ("jvp", tangent, secant)):
                     relative = metric.relative_values(predicted, true)
                     if not torch.isfinite(relative).all():
@@ -238,7 +247,7 @@ def evaluate_model(model, fields, states, metric: FEML2, batch_size=16, *, test_
             result[f"{name}_sample_relative_l2_{statistic}"] = float(value)
         error, reference_energy = energies[name]
         result[f"{name}_pooled_relative_l2"] = math.sqrt(error) / max(
-            math.sqrt(reference_energy), torch.finfo(dtype).eps)
+            math.sqrt(reference_energy), torch.finfo(target.dtype).eps)
     return result
 
 
@@ -463,6 +472,19 @@ def validate_training_config(config):
     return config
 
 
+def _history_matches(history, epochs, best_epoch, best_value):
+    """The saved checkpoint must be the first minimum of the validation loss."""
+    if not isinstance(history, list) or len(history) != epochs or not history:
+        return False
+    for epoch, row in enumerate(history, 1):
+        if (not isinstance(row, dict) or row.get("epoch") != epoch
+                or not isinstance(row.get("validation_total"), (int, float))
+                or not math.isfinite(row["validation_total"])):
+            return False
+    best = min(history, key=lambda row: row["validation_total"])
+    return best["epoch"] == best_epoch and best["validation_total"] == best_value
+
+
 def _read_completed_job(root, expected_protocol):
     """Authenticate a completed model without rewriting its frozen provenance.
 
@@ -521,10 +543,7 @@ def _read_completed_job(root, expected_protocol):
                 or best["validation"]["total"] != metrics["best_validation_total"]):
             raise ValueError("Completed model best checkpoint/metadata mismatch")
         history = read_json(root / "history.json")
-        if (len(history) != epochs or [row["epoch"] for row in history] != list(range(1, epochs+1))
-                or not all(math.isfinite(row["validation_total"]) for row in history)
-                or min(history, key=lambda row: row["validation_total"])["epoch"] != best["epoch"]
-                or history[best["epoch"]-1]["validation_total"] != best["validation"]["total"]):
+        if not _history_matches(history, epochs, best["epoch"], best["validation"]["total"]):
             raise ValueError("Completed model epoch/history mismatch")
     except (KeyError, TypeError, OSError) as error:
         raise ValueError("Completed model metadata is missing or malformed") from error
@@ -611,7 +630,7 @@ def run_job(config, subsets_root, fingerprint, physical_config, output_root, *, 
         "training_forward_labels": sample_count * (group_size if arm == "diol" else 1),
         "steps_per_epoch": sample_count // batch_size, "device": str(device),
         "code_sha256": {**{name: file_sha256(source_dir / name) for name in
-            ("train_fno.py", "train_utility.py", "data_utility.py")}, "fno2d.py": file_sha256(ROOT / "src/fno2d.py")},
+            ("train_fno.py", "train_utility.py", "data_utility.py", "subsets.py")}, "fno2d.py": file_sha256(ROOT / "src/fno2d.py")},
         "versions": {"python": platform.python_version(), "numpy": np.__version__, "torch": str(torch.__version__)}}
     protocol_hash = canonical_hash(protocol)
     root = Path(output_root) / f"x{scale_label(scale)}" / arm / f"seed{seed}"

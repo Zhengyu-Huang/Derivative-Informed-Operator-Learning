@@ -1,7 +1,7 @@
 """Small independent derivative and frozen-search checks; no production runs."""
 from pathlib import Path
 from copy import deepcopy
-from script.NRD.tests.test_evaluate_ensembles import REFERENCE_LOSS
+from script.NRD.tests.training_inputs import REFERENCE_LOSS
 import sys
 
 import numpy as np

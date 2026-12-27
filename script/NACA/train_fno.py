@@ -26,12 +26,9 @@ REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
 if str(REPOSITORY_ROOT) not in sys.path:
     sys.path.insert(0, str(REPOSITORY_ROOT))
 
-from script.NACA.data_utility import RUN_ROOT, baseline_training_root, subset_path
+from script.NACA.archives import ARMS, SCALES, SEEDS, RUN_ROOT, baseline_training_root, subset_path
 from script.NACA.transport import ALGORITHM_VERSIONS, CHORD_POINT, LINEARIZATION_POINTS, training_point
 
-SCALES = (1, 2, 4, 8)
-ARMS = ("diol", "diol_dt", "output")
-SEEDS = (20260920, 20260921, 20260922, 20260923, 20260924)
 DEFAULT_DATA_ROOT = RUN_ROOT / "subsets"
 
 
@@ -97,14 +94,14 @@ def _input_files(job: TrainingJob) -> dict[str, Path]:
 def _preflight(jobs: list[TrainingJob], device: str) -> None:
     """Check all selections before the first model changes an output folder."""
 
-    from script.NACA.train_utility import preflight_algorithm_output
+    from script.NACA.train_utility import preflight_algorithm_output, validate_training_layout
+
     for job in jobs:
         preflight_algorithm_output(job.output_dir, job.arm, job.linearization_point)
     missing = [path for job in jobs for path in _input_files(job).values() if not path.is_file()]
     if missing:
         names = "\n".join(str(path) for path in missing)
         raise FileNotFoundError(f"Required generated data are missing:\n{names}")
-    from script.NACA.train_utility import validate_training_layout
 
     checked: set[tuple[Path, str]] = set()
     for job in jobs:
@@ -135,17 +132,17 @@ def run_job(job: TrainingJob, *, epochs: int, device: str) -> Path:
     from script.NACA import train_utility as trainer
 
     trainer.preflight_algorithm_output(job.output_dir, job.arm, job.linearization_point)
+    files = _input_files(job)
     if epochs == 500 and (job.checkpoint.parent / "metrics.json").is_file():
         # A completed run records its producing code. Authenticate it without
         # changing its weights or comparing source hashes to a later reader.
         from script.NACA.evaluate_ensembles import authenticate_checkpoint
-        files = _input_files(job)
         authenticate_checkpoint(job.checkpoint, arm=job.arm, seed=job.seed,
             expected_data_hashes={name: trainer._sha256(files[name]) for name in ("train", "validation", "test")},
             linearization_point=CHORD_POINT)
         return job.checkpoint
     namespace = dict(
-        config=_input_files(job)["config"],
+        config=files["config"],
         output_dir=job.output_dir,
         epochs=epochs,
         seed=job.seed,
@@ -162,12 +159,8 @@ def run_job(job: TrainingJob, *, epochs: int, device: str) -> Path:
             lambda_drag=0.0,
             methods=[job.arm],
         )
-        # A per-run advisory file lock guards last.pt and best.pt on Windows
-        # and POSIX systems if two training commands target the same model.
-        with trainer._fno_training_lock(job.output_dir):
-            trainer.train_diol_fno(arguments)
+        train = trainer.train_diol_fno
     else:
-        files = _input_files(job)
         arguments = argparse.Namespace(
             **namespace,
             train_npz=files["train"],
@@ -175,8 +168,9 @@ def run_job(job: TrainingJob, *, epochs: int, device: str) -> Path:
             test_npz=files["test"],
             expected_train_points=3072 * job.scale,
         )
-        with trainer._fno_training_lock(job.output_dir):
-            trainer.train_output_fno(arguments)
+        train = trainer.train_output_fno
+    with trainer._fno_training_lock(job.output_dir):
+        train(arguments)
     if not job.checkpoint.is_file():
         raise RuntimeError(f"Trainer completed without best checkpoint: {job.checkpoint}")
     return job.checkpoint

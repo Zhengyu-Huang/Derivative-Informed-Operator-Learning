@@ -7,9 +7,10 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from script.NACA.data_utility import SU2EndpointRunner, _three_neighbor_samples, _shape_basis, load_config
 from script.NACA import generate_data
-from script.NACA.generate_data import centered_samples, prepare_heldout
+from script.NACA.data_utility import (
+    SU2EndpointRunner, _three_neighbor_samples, _shape_basis, centered_samples, load_config,
+)
 
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[3]

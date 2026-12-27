@@ -19,14 +19,14 @@ from torch.func import jvp
 from torch.utils.data import DataLoader
 
 from src.fno1d import FNO1d, PhysicalFNO1d
-from .train_utility import (
+from .pressure_metrics import (
     TripleDataset,
     _device_batch,
     centered_metrics as _metrics,
     _pressure_force_coefficients_batch,
     _surface_sample_relative_l1_values,
 )
-from .data_utility import RUN_ROOT, _sha256, baseline_training_root as default_baseline, subset_path
+from .archives import ARMS, SCALES, SEEDS, RUN_ROOT, _sha256, baseline_training_root as default_baseline, subset_path
 from .transport import ALGORITHM_VERSIONS, ARM_POINTS, CHORD_POINT, canonical_algorithm
 
 # Comparison commands use the no-DT rule. Each arm has one fixed algorithm.
@@ -39,9 +39,6 @@ DEFAULT_DATA_ROOT = RUN_ROOT / "subsets"
 DEFAULT_TRAINING_ROOT = RUN_ROOT / "training"
 DEFAULT_BASELINE_TRAINING_ROOT = default_baseline(RUN_ROOT)
 DEFAULT_OUTPUT = RUN_ROOT / "ensemble_metrics.json"
-SCALES = (1, 2, 4, 8)
-ARMS = ("diol", "diol_dt", "output")
-SEEDS = tuple(range(20260920, 20260925))
 METRIC_KEYS = (
     "cp_surface_sample_relative_l1_mean",
     "cp_surface_relative_l2",

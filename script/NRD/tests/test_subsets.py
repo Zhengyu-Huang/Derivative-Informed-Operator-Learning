@@ -14,6 +14,7 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from script.NRD import data_utility as data
+from script.NRD import subsets
 
 
 @pytest.fixture
@@ -65,6 +66,33 @@ def source(tmp_path):
 
 def build(source, **kwargs):
     return data.build_subsets(source, base_diol_triples=4, validation_triples=2, test_triples=2, **kwargs)
+
+
+def test_each_source_array_is_decompressed_once(source, monkeypatch):
+    from collections import Counter
+    from numpy.lib.npyio import NpzFile
+
+    spec = data.plan_subsets(source, base_diol_triples=4)["specification"]
+    reads = Counter()
+    original = NpzFile.__getitem__
+
+    def count_read(archive, key):
+        reads[key] += 1
+        return original(archive, key)
+
+    monkeypatch.setattr(NpzFile, "__getitem__", count_read)
+    subsets._read_subset_sources(spec)
+    assert reads == Counter(key for shard in spec["used_shards"] for key in shard["arrays"])
+
+
+def test_jvp_references_require_a_valid_subset_configuration(source):
+    build(source)
+    root = source / "subsets"
+    refs = data.load_test_references(root, 1, "diol")
+    assert all(value.dtype == np.float64 for value in refs.values())
+    (root / "x1/diol/config.json").write_text("{}", encoding="utf-8")
+    with pytest.raises(ValueError, match="configuration"):
+        data.load_test_references(root, 1, "diol")
 
 
 def test_four_scales_exact_prefixes_overlap_and_common_evaluation(source):
@@ -119,7 +147,7 @@ def test_repeated_build_preserves_every_completed_file(source):
 
 
 def test_interrupted_build_resumes_and_adopts_only_exact_orphan_file(source, monkeypatch):
-    original = data._subset_atomic_json
+    original = subsets._subset_atomic_json
     calls = 0
 
     def interrupted(root, path, value):
@@ -131,7 +159,7 @@ def test_interrupted_build_resumes_and_adopts_only_exact_orphan_file(source, mon
         return original(root, path, value)
 
     with monkeypatch.context() as patch:
-        patch.setattr(data, "_subset_atomic_json", interrupted)
+        patch.setattr(subsets, "_subset_atomic_json", interrupted)
         with pytest.raises(RuntimeError, match="simulated"):
             build(source)
     train = source / "subsets/x0.25/diol/train.npz"

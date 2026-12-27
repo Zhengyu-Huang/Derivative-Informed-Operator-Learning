@@ -342,7 +342,7 @@ python -m script.NRD.optimize_risk verify
 python -m script.NRD.optimize_risk predict-members --results-dirs data/NRD/data/m3_t2p5e-3_val512_test512_d1e-3/optimization_map_8starts --device cuda
 ```
 
-`reference` 生成或读取观测，并计算有限元 MAP。`search` 对两种方法和四档预算共运行 64 次优化。`verify` 复核已选定的候选。`predict-members` 在同一个集成 MAP 输入上导出五个成员的预测。
+`reference` 生成或读取观测，并计算有限元 MAP。`search` 对两种方法和四档预算共运行 64 次优化。`verify` 复核已选定的候选。`predict-members` 导出五个成员在同一 MAP 输入上的预测，供 `--inversion` 核对集成均值。
 
 ## 5. 复现论文图片
 
@@ -351,7 +351,7 @@ python -m script.NRD.optimize_risk predict-members --results-dirs data/NRD/data/
 | 参数 | 主要输出 | 说明 |
 |---|---|---|
 | `--visualization-sample --seed 123` | `NRD_visualization_sample.png` | 用指定种子采样并求解一次 PDE，绘制源项、参数场、状态场及传感器位置 |
-| `--test-errors` | `NRD_test_error_mean_std.png`、`NRD_test_error_statistics.csv` | 读取主实验集成评估中的单模型误差和 `data/NRD/poisson_results.npz` 中的 DINO 对比数据 |
+| `--test-errors` | `NRD_test_error_mean_std.png`、`NRD_test_error_statistics.csv` | 读取主实验集成评估中的单模型误差和 `data/NRD/poisson_results.npz` 中的 DIFNO 对比数据 |
 | `--inversion --scale 2` | `NRD_inversion_x2.png`、`NRD_inversion_errors_x2.csv`、`NRD_inversion_objectives_x2.csv` | 展示真值、有限元 MAP 和两种代理在 6144 个训练标签下的 MAP。CSV 包含四档结果 |
 
 测试误差表中的 `state_error_mean_percent` 和 `jvp_error_mean_percent` 是百分数。反演表中的 `parameter_error_percent_to_PDE_MAP` 是相对有限元 MAP 的百分比误差。
