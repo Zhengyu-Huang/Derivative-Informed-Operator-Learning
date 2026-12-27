@@ -2,7 +2,7 @@
 
 Derivative-informed operator learning (DIOL) trains a surrogate $\widetilde{\mathcal{G}}_\theta$ to match the outputs and directional derivatives of a target operator $\mathcal{G}\colon\mathbb{X}\to\mathbb{Y}$. The population objective is the **Sobolev loss**
 
-$$
+```math
 \begin{aligned}
 L_{\mathrm{value}}(\theta)
 &= \mathbb{E}_{x\sim\rho}
@@ -12,7 +12,7 @@ L_{\mathrm{Sobolev}}(\theta;\lambda)
 + \lambda\mathbb{E}_{(x,v)\sim\rho\otimes\gamma}
 \lVert\partial_v\mathcal{G}(x)-\partial_v\widetilde{\mathcal{G}}_\theta(x)\rVert_{\mathbb{Y}}^2.
 \end{aligned}
-$$
+```
 
 Here the input $x\sim\rho$ and the centered Gaussian direction $v\sim\gamma$ are independent, and $\lambda>0$ weights the derivative error.
 
