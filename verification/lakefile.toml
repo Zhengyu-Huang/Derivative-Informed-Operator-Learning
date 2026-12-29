@@ -1,0 +1,25 @@
+name = "diol"
+version = "0.1.0"
+defaultTargets = ["DIOL"]
+testDriver = "Audit"
+
+[leanOptions]
+autoImplicit = false
+
+[[require]]
+name = "mathlib"
+git = "https://github.com/leanprover-community/mathlib4.git"
+rev = "v4.24.0"
+
+[[lean_lib]]
+name = "DIOL"
+globs = ["DIOL", "DIOL.+"]
+
+[[input_dir]]
+name = "proofSources"
+path = "DIOL"
+text = true
+
+[[lean_lib]]
+name = "Audit"
+needs = ["proofSources"]

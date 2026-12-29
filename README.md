@@ -18,6 +18,8 @@ Here the input $x\sim\rho$ and the centered Gaussian direction $v\sim\gamma$ are
 
 We use Ornstein–Uhlenbeck transitions to generate groups of $M=3$ correlated inputs. Within each group, we approximate directional derivatives using centered finite differences of the simulator outputs.
 
+The [Lean 4 verification](verification/) proves the Gaussian directional representation for any input law satisfying the paper's closability assumption. For Gaussian inputs and a fixed surrogate, it also verifies the finite-difference and loss estimates for squared errors without relative normalization. The two experiments below train with an **unsquared relative loss**, which these estimates do not cover.
+
 In both examples, we compare a Fourier neural operator (FNO) trained on outputs alone with the same architecture trained using DIOL (DIOL-FNO). For both models, the plots show mean relative test errors over five independent runs. Error bars indicate one standard deviation.
 
 ## Bayesian inversion for nonlinear reaction–diffusion
