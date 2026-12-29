@@ -23,8 +23,8 @@ data/NRD/data/
 │   ├── subsets/x*/diol/                 # 四档 DIOL-FNO 数组
 │   ├── training/x*/diol/seed*/          # DIOL-FNO 权重和训练记录
 │   ├── ensemble_metrics.json            # 集成评估及单个模型的测试结果
-│   ├── optimize_risk_newton_cg_8starts/ # 有限元 MAP 参考
-│   ├── optimization_map_8starts/        # 两种代理的 MAP 和 PDE 复核
+│   ├── optimize_risk_newton_cg_8starts/ # 有限元反演参考解
+│   ├── optimization_map_8starts/        # 两种代理的反演解和 PDE 复核结果
 │   ├── member_predictions_at_ensemble_map/
 │   ├── figures/                         # 论文图、辅助图和 CSV
 │   └── pipeline/                        # 运行记录、原始图件和校验信息
@@ -127,7 +127,7 @@ D_{\mathrm{square}}&=[0.6,0.8]\times[0.2,0.4].
 =\frac12\lVert\mathbf{z}\rVert_2^2.
 ```
 
-### 观测模型与 MAP 目标
+### 观测模型与正则化最小二乘目标
 
 令 $\mathcal{H}$ 为观测算子，在 $s_{jk}^{\mathrm{obs}}=(0.1+0.8j/9,\,0.1+0.8k/9)$ 处提取状态值，$j,k=0,\ldots,9$。其离散形式为 $P_1$ 重心插值矩阵 $\mathbf{H}\in\mathbb{R}^{100\times n_h}$。由固定真值 $a_\star$ 生成带噪观测
 
@@ -139,7 +139,7 @@ D_{\mathrm{square}}&=[0.6,0.8]\times[0.2,0.4].
 \end{aligned}
 ```
 
-所有方法共用同一组 $\mathbf{y}_{\mathrm{obs}}$ 和噪声标准差 $\delta$，分别对应归档中的 `observations` 和 `noise_std`。最大后验（MAP）反演求解
+所有方法共用同一组观测 $\mathbf{y}_{\mathrm{obs}}$ 和噪声标准差 $\delta$，分别对应归档中的 `observations` 和 `noise_std`。我们求解以下正则化最小二乘问题，重建对数扩散系数场 $a$。
 
 ```math
 a_{\mathrm{sol}}\in
@@ -150,7 +150,7 @@ a_{\mathrm{sol}}\in
 \right\}.
 ```
 
-正则项为 Cameron–Martin 范数平方的一半，在该空间之外取 $+\infty$。离散反演在完整白化坐标中优化，参数边界节点同样参与优化。PDE-MAP 与代理 MAP 的八初值求解流程见第 4 节。
+第一项衡量预测值与观测值的偏差，第二项为正则项，等于 Cameron–Martin 范数平方的一半，在该空间之外取 $+\infty$。离散反演在完整白化坐标中优化，参数边界节点同样参与优化。有限元模型和代理模型的多初值求解流程见第 4 节。
 
 
 ### NRD 离散求解与导数检查
@@ -165,7 +165,7 @@ a_{\mathrm{sol}}\in
 +u_h^3v_h-fv_h\right)\,\mathrm{d}s.
 ```
 
-记 $R_u$ 和 $R_a$ 为残量对状态和参数的 Jacobian，状态方程及伴随方程只在内部状态自由度上求解。对参数扰动 $\Delta\mathbf{a}$，切线解 $\mathbf{w}=D\mathcal{G}_h(\mathbf{a})[\Delta\mathbf{a}]$ 和 MAP 数据项的伴随变量 $\mathbf{p}$ 满足
+记 $R_u$ 和 $R_a$ 为残量对状态和参数的 Jacobian，状态方程及伴随方程只在内部状态自由度上求解。对参数扰动 $\Delta\mathbf{a}$，切线解 $\mathbf{w}=D\mathcal{G}_h(\mathbf{a})[\Delta\mathbf{a}]$ 和数据拟合项的伴随变量 $\mathbf{p}$ 满足
 
 ```math
 R_u\mathbf{w}=-R_a\Delta\mathbf{a},\qquad
@@ -219,7 +219,7 @@ print("solve counts:", solver.counters)
 '@ | python -
 ```
 
-最后两个方向导数应在数值误差内一致。`adjoint` 接收目标函数对状态节点值的欧氏梯度 $\mathbf{g}_u$。上述能量对应 $\mathbf{M}\mathbf{u}$，MAP 数据项对应 $\mathbf{H}^{\mathsf T}(\mathbf{H}\mathbf{u}-\mathbf{y}_{\mathrm{obs}})/\delta^2$。其输出尚未包含先验梯度，也尚未转换到白化坐标。
+最后两个方向导数应在数值误差内一致。`adjoint` 接收目标函数对状态节点值的欧氏梯度 $\mathbf{g}_u$。上述能量对应 $\mathbf{M}\mathbf{u}$，数据拟合项对应 $\mathbf{H}^{\mathsf T}(\mathbf{H}\mathbf{u}-\mathbf{y}_{\mathrm{obs}})/\delta^2$。其输出尚未包含正则项的梯度，也尚未转换到白化坐标。
 
 `tangent(..., state=u)` 和 `adjoint(a,u,...)` 需要同一个参数及源项下已收敛的状态；省略 `tangent` 的 `state` 时，会先额外调用一次 `solve(a)`。同一 `(a,u)` 的切线和伴随计算复用线性化 Jacobian 的 LU 分解。`quality` 记录残量、求解次数和耗时，正向求解还记录 Newton 迭代数、回溯次数及 `converged=True`；未收敛时抛出异常。正向停止条件为内部节点非线性残量的欧氏范数不超过 `max(absolute_tolerance, relative_tolerance*||load_interior||₂)`。
 
@@ -357,9 +357,9 @@ python -m script.NRD.evaluate_ensembles --device cuda --output-path data/NRD/che
 
 手动分步运行时，首次评估可省略 `--output-path`，将结果存到实验目录。敏感性实验只训练 DIOL-FNO，直接用第 6 节的 `--test-errors` 与共享 FNO 比较。
 
-## 4. MAP 反演
+## 4. 反问题
 
-代理反演用五个独立训练模型的平均预测替换 MAP 数据项中的 $\mathcal{G}(a)$，保留相同的先验正则项。
+用代理模型求解反问题时，我们保留相同的正则项，仅将数据拟合项中的 $\mathcal{G}(a)$ 替换为五个独立训练模型的平均预测
 
 ```math
 \overline{u}(a)=\frac{1}{5}\sum_{k=1}^{5}\widetilde{\mathcal{G}}_\theta^{(k)}(a).
@@ -374,9 +374,11 @@ J(\mathbf{z})=
 +\frac12\lVert\mathbf{z}\rVert_2^2.
 ```
 
-有限元参考将 $\overline{\mathbf{u}}$ 换成 $\mathcal{G}_h$。三种方法共用观测、先验和 8 个初值，包括零向量和 7 个标准高斯样本。Newton–CG 使用双精度，最多迭代 300 次，梯度容差为 $10^{-6}$。前 5 次迭代采用 Gauss–Newton 近似，之后使用完整 Hessian–向量积。
+计算有限元参考解时，将 $\overline{\mathbf{u}}$ 换成 $\mathcal{G}_h$。三种方法共用观测、正则项和 8 个初值，包括零向量和 7 个标准高斯样本。Newton–CG 使用双精度，最多迭代 300 次，梯度容差为 $10^{-6}$。前 5 次迭代采用 Gauss–Newton 近似，之后使用完整 Hessian–向量积。
 
-每组优先选择**已收敛且自身目标函数最小**的解。若无收敛解，程序会标记未收敛并保留目标值最小的有限候选。选定代理解后再用有限元求解器复核。重建误差相对于有限元 MAP 计算，八个起点不参与误差平均。
+每组从已收敛的解中选择**自身目标函数值最小**的解。若无收敛解，程序会标记未收敛并保留目标值最小的有限候选。选定代理解后再用有限元求解器复核。相对 $L^2$ 误差以有限元反演解为参照，只比较各方法选定的解。
+
+在四档训练样本量中，DIOL-FNO 有三档的反演误差低于 FNO。当 $NM=6144$ 时，DIOL-FNO 和 FNO 的相对误差分别为 **12.16%** 和 **14.76%**。
 
 完整流程已包含以下各步。单独运行时按以下顺序执行，先完成第 2 节的模型训练。
 
@@ -387,7 +389,7 @@ python -m script.NRD.optimize_risk verify
 python -m script.NRD.optimize_risk predict-members --results-dirs data/NRD/data/m3_t2p5e-3_val512_test512_d1e-3/optimization_map_8starts --device cuda
 ```
 
-`reference` 生成或读取观测，并计算有限元 MAP。`search` 对两种方法和四档预算共运行 64 次优化。`verify` 复核已选定的候选。`predict-members` 导出五个成员在同一 MAP 输入上的预测，供 `--inversion` 核对集成均值。
+`reference` 生成或读取观测，并计算有限元反演解。`search` 对两种方法和四档预算共运行 64 次优化。`verify` 复核已选定的候选。`predict-members` 将选定的反演解输入五个成员并导出各自的预测，供 `--inversion` 核对集成均值。
 
 ## 5. 复现论文图片
 
@@ -397,9 +399,9 @@ python -m script.NRD.optimize_risk predict-members --results-dirs data/NRD/data/
 |---|---|---|
 | `--visualization-sample --seed 123` | `NRD_visualization_sample.png` | 用指定种子采样并求解一次 PDE，绘制源项、参数场、状态场及传感器位置 |
 | `--test-errors` | `NRD_test_error_mean_std.png`、`NRD_test_error_statistics.csv` | 读取主实验集成评估中的单模型误差和 `data/NRD/poisson_results.npz` 中的 DIFNO 对比数据 |
-| `--inversion --scale 2` | `NRD_inversion_x2.png`、`NRD_inversion_errors_x2.csv`、`NRD_inversion_objectives_x2.csv` | 展示真值、有限元 MAP 和两种代理在 6144 个训练标签下的 MAP。CSV 包含四档结果 |
+| `--inversion --scale 2` | `NRD_inversion_x2.png`、`NRD_inversion_errors_x2.csv`、`NRD_inversion_objectives_x2.csv` | 从左到右展示生成观测的真值、有限元反演解，以及用 6144 个训练样本得到的 FNO 和 DIOL-FNO 反演解。CSV 包含四档结果 |
 
-测试误差表中的 `state_error_mean_percent` 和 `jvp_error_mean_percent` 是百分数。反演表中的 `parameter_error_percent_to_PDE_MAP` 是相对有限元 MAP 的百分比误差。
+测试误差表中的 `state_error_mean_percent` 和 `jvp_error_mean_percent` 是百分数。反演表中的 `parameter_error_percent_to_PDE_MAP` 记录代理反演解相对于有限元反演解的 $L^2$ 误差（%）。
 
 
 ```powershell
