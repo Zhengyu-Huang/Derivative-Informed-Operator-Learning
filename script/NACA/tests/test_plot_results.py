@@ -81,8 +81,12 @@ def test_test_error_writes_two_panels_and_member_statistics(
             expected_mean = 5.0 if label.startswith("DIOL-FNO") else 7.0
             np.testing.assert_allclose(line.get_ydata(orig=False), np.full(len(plot_results.SCALES), expected_mean))
     for axis in subplot_axes[0]:
-        assert axis.title.get_fontsize() == axis.xaxis.label.get_fontsize() == axis.yaxis.label.get_fontsize() == 12
-        assert all(tick.get_fontsize() == 12 for tick in axis.get_xticklabels() + axis.get_yticklabels())
+        for text in (axis.title, axis.xaxis.label, axis.yaxis.label, *axis.get_xticklabels(),
+                     *axis.get_yticklabels(which="both")):
+            assert text.get_fontsize() == 15
+            assert text.get_fontname() == "cmr10"
+            assert text.get_math_fontfamily() == "cm"
+        assert all(text.get_fontsize() == 13 for text in axis.get_legend().get_texts())
     assert paths["test_error_plot"].read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
     assert paths["test_error_plot"].name == "NACA_test_error_mean_std.png"
     assert paths["test_error_statistics"].name == "NACA_test_error_statistics.csv"
@@ -253,6 +257,9 @@ def test_optimization_uses_direct_su2_and_true_diol_winners(
     assert [path.parent.name for _, path in runner.calls] == ["SU2", source_label]
     axes = captured[0]
     assert axes.shape == (2, 2)
+    assert all(axis.title.get_fontsize() == 18 and axis.title.get_fontname() == "cmr10"
+               for axis in axes.flat)
+    assert axes[0, 1].get_legend().get_title().get_fontsize() == 18
     assert axes[0, 0].get_legend_handles_labels()[1] == ["NACA0012", "SU2", "DIOL-FNO"]
     assert axes[0, 1].get_legend_handles_labels()[1] == ["SU2", "DIOL-FNO"]
     assert [a.get_title() for a in axes[1]] == ["(c) Pressure: SU2", "(d) Pressure: DIOL-FNO"]

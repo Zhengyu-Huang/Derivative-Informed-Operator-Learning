@@ -29,10 +29,10 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import matplotlib.tri as mtri
-from matplotlib.text import Text
 from matplotlib.ticker import FuncFormatter, LogLocator
 import numpy as np
 
+from ..plot_style import plot_style
 from .data_utility import RUN_ROOT, SU2EndpointRunner, _read_json, _sha256
 from .evaluate_ensembles import CHORD_POINT, LINEARIZATION_POINTS, resolve_model_roots
 from .plot_sources import (
@@ -76,9 +76,9 @@ TEST_ERROR_COLUMNS = (
 )
 
 
+@plot_style(15)
 def _plot_test_error(rows: list[dict[str, Any]], output: Path) -> None:
     """Log-log panels for Cp L1/CD and JVP L1, with member-error SD bars."""
-    font_size = 12
     indexed = {(int(row["scale"]), row["training"], row["metric"]): row for row in rows}
     figure, axes = plt.subplots(1, 2, figsize=(9, 3.5), constrained_layout=True)
     try:
@@ -109,12 +109,10 @@ def _plot_test_error(rows: list[dict[str, Any]], output: Path) -> None:
                 )
         for axis, title, ylabel in zip(
             axes,
-            ("Pressure and drag errors", "Jacobian–vector product error"),
+            ("Pressure and drag errors", "Jacobian-vector product error"),
             ("Relative error (%)", "Relative $L_1$ error (%)"),
         ):
-            axis.set_title(title, fontsize=font_size)
-            axis.set_xlabel("Training data size ($NM$)", fontsize=font_size)
-            axis.set_ylabel(ylabel, fontsize=font_size)
+            axis.set(title=title, xlabel="Training data size ($NM$)", ylabel=ylabel)
             axis.set_xscale("log", base=2)
             axis.set_yscale("log")
             # Reserve space inside each log axis so the legend cannot
@@ -122,17 +120,16 @@ def _plot_test_error(rows: list[dict[str, Any]], output: Path) -> None:
             bottom, top = axis.get_ylim()
             headroom = 0.33 if axis is axes[0] else 0.19
             axis.set_ylim(bottom, top * (top / bottom) ** headroom)
-            axis.yaxis.set_minor_locator(LogLocator(base=10, subs=(1.2, 1.4, 1.6, 1.8, 2, 3, 4, 5, 6, 7, 8, 9)))
+            # Leave more space between labels on the wider pressure/drag scale.
+            subs = ((1.2, 1.4, 1.6, 2, 3, 4, 5, 6, 7, 8) if axis is axes[0]
+                    else (1.2, 1.4, 1.6, 1.8, 2, 3, 4, 5, 6, 7, 8, 9))
+            axis.yaxis.set_minor_locator(LogLocator(base=10, subs=subs))
             axis.yaxis.set_major_formatter(FuncFormatter(lambda y, _: f"{y:g}"))
             axis.yaxis.set_minor_formatter(FuncFormatter(lambda y, _: f"{y:g}"))
             axis.set_xticks([3072 * scale for scale in SCALES],
                             [f"{3072 * scale:,}" for scale in SCALES])
-            axis.tick_params(axis="both", which="both", labelsize=font_size)
             axis.grid(alpha=0.25)
-        axes[0].legend(frameon=True, ncol=2,
-                       loc="upper right", fontsize=font_size)
-        axes[1].legend(frameon=True, ncol=2,
-                       loc="upper right", fontsize=font_size)
+            axis.legend(frameon=True, ncol=2, loc="upper right", fontsize=13)
         figure.savefig(output, dpi=250, facecolor="white", bbox_inches="tight")
     finally:
         plt.close(figure)
@@ -207,6 +204,7 @@ def _pressure_limits(cases):
     return minimum, maximum
 
 
+@plot_style(18)
 def _plot_airfoils(panels, outputs, *, baseline=None):
     """Plot geometry and surface Cp above two SU2 pressure fields."""
     minimum, maximum = _pressure_limits(case for case, _, _ in panels if case is not None)
@@ -246,23 +244,13 @@ def _plot_airfoils(panels, outputs, *, baseline=None):
         title = "(a) Two airfoils" if baseline is None else "(a) Optimized airfoils"
         shape.set(title=title, xlim=(-0.05, 1.05), ylim=(-0.25, 0.25))
         shape.set_aspect("equal", adjustable="box")
-        shape.legend(frameon=True, loc="upper right", fontsize=18 if baseline is None else 15, ncol=2)
+        shape.legend(frameon=True, loc="upper right", ncol=2)
         surface.set(title="(b) Surface $C_p$", ylabel="$C_p$")
         surface.set_box_aspect(0.5)
         surface.invert_yaxis()
-        if baseline is None:
-            surface.legend(title="Solid: upper;   dashed: lower", frameon=True,
-                           loc="lower right", fontsize=18, title_fontsize=18, ncol=2)
-        else:
-            surface.legend(title="Upper (solid), lower (dashed)", frameon=True,
-                           loc="lower center", bbox_to_anchor=(0.44, 0),
-                           fontsize=15, title_fontsize=15, ncol=2)
+        key = "Solid: upper;   dashed: lower" if baseline is None else "Upper (solid), lower (dashed)"
+        surface.legend(title=key, loc="lower center", bbox_to_anchor=(0.44, 0), ncol=2)
         figure.colorbar(pressure_artist, ax=list(axes[1]), fraction=0.035, pad=0.02)
-        for axis in figure.axes:
-            axis.tick_params(axis="both", which="both", labelsize=15)
-        figure.canvas.draw()
-        for text in figure.findobj(match=Text):
-            text.set_fontsize(15)
         figure.savefig(outputs["png"], dpi=250)
         figure.savefig(outputs["svg"])
     finally:

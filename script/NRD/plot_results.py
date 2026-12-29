@@ -29,6 +29,7 @@ if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
     __package__ = "script.NRD"
 
+from ..plot_style import plot_style
 from .data_utility import (
     PAPER_SCALES as DEFAULT_SCALES,
     read_json as _read_json,
@@ -46,7 +47,7 @@ VISUALIZATION_STREAM = 50  # Independent of training, held-out data, and noise.
 
 
 def _draw_panel(figure, axes, triangulation, values, title, *, cax=None,
-                contours=True, title_size=15, colorbar_ticks=None, color_limits=None,
+                contours=True, colorbar_ticks=None, color_limits=None,
                 show_colorbar=True, colorbar_axes=None, title_pad=13):
     values = np.asarray(values).ravel()
     low, high = ((float(values.min()), float(values.max())) if color_limits is None
@@ -63,7 +64,7 @@ def _draw_panel(figure, axes, triangulation, values, title, *, cax=None,
                         colors="white", linewidths=0.28, alpha=0.38)
     axes.set(xlim=(0., 1.), ylim=(0., 1.), aspect="equal")
     axes.set_axis_off()
-    axes.set_title(title, fontsize=title_size, pad=title_pad)
+    axes.set_title(title, pad=title_pad)
     if show_colorbar:
         shared = colorbar_axes is not None
         colorbar = figure.colorbar(filled, ax=colorbar_axes if shared else axes, cax=cax,
@@ -71,7 +72,7 @@ def _draw_panel(figure, axes, triangulation, values, title, *, cax=None,
                                   pad=0.015 if shared else 0.035,
                                   ticks=(ticker.MaxNLocator(nbins=5) if colorbar_ticks is None
                                          else colorbar_ticks))
-        colorbar.ax.tick_params(labelsize=15, width=0.5, length=3)
+        colorbar.ax.tick_params(width=0.5, length=3)
         colorbar.outline.set_linewidth(0.5)
         colorbar.formatter = ticker.ScalarFormatter(useOffset=False)
         colorbar.update_ticks()
@@ -103,9 +104,7 @@ def visualization_sample(config, output_dir=DEFAULT_OUTPUT, *, seed=None, sample
     stem = output_dir / "NRD_visualization_sample"
     files = {extension: str(stem.with_suffix("." + extension))
              for extension in ("png", "svg", "json")}
-    with plt.rc_context({"font.family": "DejaVu Sans",
-                         "mathtext.fontset": "dejavusans", "text.usetex": False,
-                         "svg.fonttype": "none", "figure.facecolor": "white"}):
+    with plot_style(18):
         figure, axes = plt.subplots(1, 3, figsize=(12, 4.0), layout="constrained")
         try:
             for ax, values, title in zip(axes, (source, parameter, state),
@@ -363,16 +362,15 @@ def ensemble_inversion(results_dir=DEFAULT_RESULTS, output_dir=None, *,
     files = {"png": str(output / f"NRD_inversion_x{scale_label(scale)}.png"),
              "errors_csv": str(output / f"NRD_inversion_errors_x{scale_label(scale)}.csv"),
              "objectives_csv": str(output / f"NRD_inversion_objectives_x{scale_label(scale)}.csv")}
-    with plt.rc_context({"font.family": "DejaVu Sans",
-                         "mathtext.fontset": "dejavusans", "text.usetex": False, "figure.facecolor": "white"}):
+    with plot_style(18):
         figure, axes = plt.subplots(1, 4, figsize=(14., 4.0), layout="constrained")
         try:
             for index, (key, title) in enumerate(zip(("true", "pde", "output", "diol"), titles)):
                 _draw_panel(figure, axes[index], triangulation, fields[key], title, contours=index != 0,
-                            title_size=15, title_pad=8, colorbar_ticks=colorbar_ticks, color_limits=limits,
+                            title_pad=8, colorbar_ticks=colorbar_ticks, color_limits=limits,
                             show_colorbar=index == len(axes) - 1, colorbar_axes=axes)
             if mode == "smoke":
-                figure.suptitle("Smoke run: incomplete training protocol", color="#984333", fontsize=10)
+                figure.suptitle("Smoke run: incomplete training protocol", color="#984333", fontsize=13)
             figure.savefig(files["png"], dpi=dpi, facecolor="white")
         finally:
             plt.close(figure)
@@ -439,11 +437,7 @@ def test_errors(data_dir=DEFAULT_DATA, output_dir=None, *, ensemble_metrics_path
     files = {"test_error_mean_std": {"png": str(output / "NRD_test_error_mean_std.png")},
              "test_error_statistics": {"csv": str(output / "NRD_test_error_statistics.csv")}}
     budgets = [192, 384, 768, 1536, 3072, 6144]
-    with plt.rc_context({"font.family": "DejaVu Sans", "font.size": 12,
-                         "axes.titlesize": 12, "axes.labelsize": 12,
-                         "xtick.labelsize": 12, "ytick.labelsize": 12,
-                         "legend.fontsize": 12, "legend.title_fontsize": 12,
-                         "figure.facecolor": "white"}):
+    with plot_style(15):
         figure, axes = plt.subplots(1, 2, figsize=(9, 3.5), layout="constrained")
         try:
             for ax, quantity in zip(axes, ("state", "jvp")):
@@ -469,7 +463,8 @@ def test_errors(data_dir=DEFAULT_DATA, output_dir=None, *, ensemble_metrics_path
             axes[1].plot(dino_data["n_train_values"], 100*dino_data["dino_mixed_res_jac"], marker="s", linestyle="--", color="C1", label="DIFNO Mixed Res")
             axes[1].plot(dino_data["n_train_values"], 100*dino_data["dino_subspace_jac"], marker="^", linestyle="--", color="C2", label="DIFNO KLE-POD")
             axes[1].plot(dino_data["n_train_values"], 100*dino_data["dino_as_jac"], marker="d", linestyle="--", color="C7", label="DIFNO DIS")
-            axes[0].legend()
+            axes[0].legend(loc="upper right", fontsize=13, borderaxespad=0.35,
+                           handlelength=1.2, handletextpad=0.35, labelspacing=0.2)
 
             figure.savefig(files["test_error_mean_std"]["png"], dpi=dpi, facecolor="white")
         finally:

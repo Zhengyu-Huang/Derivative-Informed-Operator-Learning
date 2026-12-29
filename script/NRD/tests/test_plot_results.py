@@ -213,7 +213,10 @@ def test_ensemble_inversion_plots_x2_and_exports_all_eight_errors_and_seventeen_
     original = plotting._draw_panel
     def draw(*args, **kwargs):
         captured.append({"field": args[3].copy(), "title": args[4], **kwargs})
-        return original(*args, **kwargs)
+        result = original(*args, **kwargs)
+        assert args[1].title.get_fontsize() == 18
+        assert args[1].title.get_fontname() == "cmr10"
+        return result
     monkeypatch.setattr(plotting, "_draw_panel", draw)
     result = plotting.ensemble_inversion(reference, output, surrogate_results_dir=roots[2],
                                          member_predictions_dir=predictions, scale=2, dpi=40)
@@ -385,6 +388,14 @@ def test_test_errors_writes_only_root_png_and_summary_csv(tmp_path, monkeypatch,
         captured["bars"] = [{container.get_label(): container.lines[2][0].get_segments()[0][:, 1].tolist() for container in axis.containers}
                              for axis in figure.axes]
         assert all(axis.get_yscale() == "linear" for axis in figure.axes)
+        for axis in figure.axes:
+            assert axis.title.get_fontsize() == axis.yaxis.label.get_fontsize() == 15
+            assert axis.title.get_fontname() == "cmr10"
+            assert axis.yaxis.label.get_math_fontfamily() == "cm"
+        legend = figure.axes[0].get_legend()
+        assert legend is not None and len(legend.get_texts()) == 5
+        assert all(text.get_fontsize() == 13 for text in legend.get_texts())
+        assert figure.axes[1].get_legend() is None and not figure.legends
         assert figure.axes[1].get_ylim()[0] < 0, "Show the full mean ± SD, including a negative lower bar"
         return original_save(figure, filename, *args, **kwargs)
     monkeypatch.setattr(plotting.plt.Figure, "savefig", inspect)

@@ -1,6 +1,6 @@
 # NRD 非线性反应扩散反问题
 
-本实验学习从对数扩散系数场 $a$ 到方程解 $u$ 的映射，再由 100 个稀疏观测反演 $a$。问题设置参考 [Derivative-Informed Fourier Neural Operator，第 6.1–6.2 节](https://arxiv.org/pdf/2512.14086v2#page=26)。主实验采用 $M=3$、$t=2.5\times10^{-3}$，比较修正中点 DIOL-FNO 与仅使用输出标签的 FNO。
+本实验学习从对数扩散系数场 $a$ 到方程解 $u$ 的映射 $\mathcal{G}\colon a\mapsto u$，再由 100 个稀疏观测反演 $a$。问题设置参考 [Derivative-Informed Fourier Neural Operator，第 6.1–6.2 节](https://arxiv.org/pdf/2512.14086v2#page=26)。主实验采用 $M=3$、$t=2.5\times10^{-3}$，比较修正中点 DIOL-FNO 与仅使用输出标签的 FNO。
 
 在仓库根目录 `Derivative-Informed-Operator-Learning` 运行下列 PowerShell 命令。
 
@@ -51,14 +51,16 @@ python -m pip install -r requirements.txt
 
 ### 方程与网格
 
-在单位方形上，状态满足
+在单位方形 $\Omega=(0,1)^2$ 上，以 $s=(s_1,s_2)$ 表示空间位置，状态 $u=\mathcal{G}(a)$ 满足
 
-\[
--\nabla\cdot\left(e^{a(x)}\nabla u(x)\right)+u(x)^3=f(x),
-\qquad u|_{\partial\Omega}=0,\qquad \Omega=(0,1)^2.
-\]
+```math
+\begin{aligned}
+-\nabla\cdot\bigl(e^{a(s)}\nabla u(s)\bigr)+u(s)^3 &= f(s) && s\in\Omega,\\
+u(s) &= 0 && s\in\partial\Omega.
+\end{aligned}
+```
 
-未知量是 log-diffusivity `a`，扩散系数为 `exp(a)`。源项由四个 Gaussian bumps 构成。参考论文 v2 采用每轴 64 个单元的线性三角形有限元，对应 65×65 节点；输入和状态均用 P1 场表示，输出空间为 `L²(Ω)`。[原始设置，v2 第 27 页](https://arxiv.org/pdf/2512.14086v2#page=27)
+未知量 $a$ 为对数扩散系数，扩散系数为 $e^a$。在每个坐标方向划分 64 个区间，用线性三角形有限元离散，节点数为 $n_h=65^2=4225$。输入和状态均用 $P_1$ 场表示，输出空间为 $L^2(\Omega)$。[原始设置，v2 第 27 页](https://arxiv.org/pdf/2512.14086v2#page=27)
 
 - 参数场保留全部 **4225 个节点自由度**，包括参数边界节点；状态的零 Dirichlet 条件不作用于参数场。
 - 状态有 63×63 个内部未知数，输出仍存为含零边界的 65×65 数组。
@@ -69,91 +71,109 @@ python -m pip install -r requirements.txt
 
 | 项目 | 本仓库冻结设置 | 数值来源 |
 | --- | --- | --- |
-| 四个源项中心 | `(0.2,0.1), (0.9,0.3), (0.1,0.5), (0.7,0.8)` | Figure 3 源项图的等高线重建 |
-| 每个 Gaussian | `sigma=0.1`，幅值 `1/(2*pi*sigma²)` | 同一图形重建，不是正文给出的精确公式 |
-| 观测点 | `linspace(0.1,0.9,10) × linspace(0.1,0.9,10)`，共 **100 点** | v2 Figure 3 中 100 个圆形 marker 的矢量坐标恢复 |
-| 真值 | 圆弧 `−4`、方块 `+2`、背景 `−2` | 按用户指定采用 v2 Figure 5 的名义整数值；几何参考引用模型 |
-| prior 边界 | Robin 约定 | 参考论文引用的 NRD 模型及 hIPPYlib 约定 |
-| 噪声 | 1%，以无噪观测最大绝对值定标 | 1% 来自正文；最大绝对值规则来自引用模型 |
+| 源项中心 $c_1,\ldots,c_4$ | $(0.2,0.1)$、$(0.9,0.3)$、$(0.1,0.5)$、$(0.7,0.8)$ | Figure 3 源项图的等高线重建 |
+| 每个高斯峰 | $\sigma_f=0.1$，幅值为 $1/(2\pi\sigma_f^2)$ | 同一图形重建 |
+| 观测点 $s_{jk}^{\mathrm{obs}}$ | $[0.1,0.9]^2$ 上的 $10\times10$ 均匀网格 | v2 Figure 3 中 100 个观测点的矢量坐标恢复 |
+| 真值 $a_\star$ | 四分之一圆环内为 $-4$，正方形内为 $2$，背景为 $-2$ | v2 Figure 5 的名义整数值，几何参考引用模型 |
+| 先验边界 | Robin 条件 | 参考论文引用的 NRD 模型及 hIPPYlib 约定 |
+| 噪声 | 标准差 $\delta$ 为无噪观测最大绝对值的 1% | 噪声水平来自正文，定标规则来自引用模型 |
 
-源项明确写为
+所有样本共用固定源项
 
-\[
-f(x)=\sum_{j=1}^{4}\frac1{2\pi(0.1)^2}
-\exp\left(-\frac{|x-c_j|^2}{2(0.1)^2}\right).
-\]
+```math
+f(s)=\sum_{j=1}^{4}\frac{1}{2\pi\sigma_f^2}
+\exp\left(-\frac{\lvert s-c_j\rvert^2}{2\sigma_f^2}\right).
+```
 
 源项与观测图形均来自 [v2 第 27 页 Figure 3](https://arxiv.org/pdf/2512.14086v2#page=27)。将恢复的源项按图形的 P1 绘图网格评价在 15.6 等值线的 74 个顶点上，数值对 15.6 的 RMSE 为 `1.53e-8`，支持这一源项公式。真值几何与边界/噪声约定参考 [Cao 等的 NRD 模型，固定 commit](https://github.com/dinoSciML/geometric_mcmc/blob/4d86827047576f93b6a16f336e821dcde9dd79da/application/nonlinear_diffusion_reaction/ndr_model.py)，只作为参数出处；真值幅值按用户指定采用 v2 Figure 5 的名义整数值。
 
-真值分为两个闭区域和背景。圆弧区域以 `(0.8,0.2)` 为圆心，半径位于 `[0.5,0.6]` 且满足 `x≤0.8, y≥0.2`，取 `a_true=-4`；矩形 `[0.6,0.8]×[0.2,0.4]` 取 `a_true=2`；其余背景取 `a_true=-2`。在 65×65 参数节点评价该函数，得到本离散问题的 P1 真值；各边界判断包含等号。两个区域取不同数值，不能合并为同一个高扩散 inclusion。
+生成观测的真值为
 
-这三档整数值对应 [v2 第 29 页 Figure 5](https://arxiv.org/pdf/2512.14086v2#page=29) 所示的名义值，并由用户明确指定为本实验设置。它是固定的非 Gaussian 真值，不以 prior 随机样本替代。
+```math
+\begin{aligned}
+a_\star(s)&=-2-2\mathbf{1}_{D_{\mathrm{annulus}}}(s)+4\mathbf{1}_{D_{\mathrm{square}}}(s),\\
+D_{\mathrm{annulus}}&=\{s\in\Omega:0.5\leq\lvert s-(0.8,0.2)\rvert\leq0.6,\ s_1\leq0.8,\ s_2\geq0.2\},\\
+D_{\mathrm{square}}&=[0.6,0.8]\times[0.2,0.4].
+\end{aligned}
+```
+
+在 $n_h$ 个参数节点上对 $a_\star$ 取值，得到离散的 $P_1$ 真值。两个区域均包含边界。三个取值对应 [v2 第 29 页 Figure 5](https://arxiv.org/pdf/2512.14086v2#page=29) 所示的名义值。该真值固定，位于训练分布之外。
 
 ### 先验、Cameron–Martin 范数和离散正则化
 
-参考先验为中心 Gaussian，其协方差是
+对数扩散系数场 $a$ 的先验为
 
-\[
-C=\left(\frac{10}{3}I-\frac1{30}\Delta\right)^{-2}.
-\]
+```math
+\mu_0=\mathcal{N}(0,\mathcal{C}_0),\qquad
+\mathcal{C}_0=(\omega I-\kappa\Delta)^{-2},\qquad
+\omega=\frac{10}{3},\quad \kappa=\frac{1}{30}.
+```
 
-在完整 P1 参数空间，令 `M` 为一致质量矩阵，`K` 为 Laplacian 刚度矩阵，`B_∂` 为边界质量矩阵。本实现采用引用模型的 Robin 约定：
+椭圆算子采用 Robin 边界条件 $\kappa\partial_n a+\beta_R a=0$，其中 $\beta_R=\sqrt{\omega\kappa}/1.42$。配置文件中的 `prior.rho` 对应论文的 $\kappa$。该边界约定来自引用模型。
 
-\[
-A=\frac{10}{3}M+\frac1{30}K+\beta_R B_\partial,
-\qquad \beta_R=\frac{\sqrt{(10/3)(1/30)}}{1.42}.
-\]
+用粗体表示离散向量和矩阵，区分组大小 $M$ 与质量矩阵 $\mathbf{M}$。$\mathbf{M}$、$\mathbf{K}$ 和 $\mathbf{B}_\partial$ 分别为一致质量矩阵、刚度矩阵和边界质量矩阵。离散椭圆算子和参数节点向量 $\mathbf{a}$ 的协方差为
 
-离散采样和先验惩罚必须配套。若 `w` 为协方差 `M` 的 Gaussian 载荷，解 `Aa=w`，则参数节点向量的协方差为
+```math
+\mathbf{A}=\omega\mathbf{M}+\kappa\mathbf{K}+\beta_R\mathbf{B}_\partial,\qquad
+\boldsymbol{\Sigma}_h=\mathbf{A}^{-1}\mathbf{M}\mathbf{A}^{-\mathsf T}.
+```
 
-\[
-C_h=A^{-1}MA^{-T},\qquad
-R_h(a)=\frac12a^TA^TM^{-1}Aa.
-\]
+代码用带状 Cholesky 分解 $\mathbf{M}=\mathbf{L}\mathbf{L}^{\mathsf T}$ 采样。白化坐标 $\mathbf{z}$ 对应代码中的 `xi`，保留全部 $n_h$ 个自由度，不作 KL 截断。
 
-实现中使用一致质量矩阵的带状 Cholesky 分解 `M=LLᵀ`，以 **4225 维** `xi~N(0,I)` 生成 `a=A⁻¹Lxi`，没有 KL 截断。反演也可在这套完整白化坐标中进行，此时先验项精确等于 `0.5||xi||²`。这区别于将 Euclidean 白噪声直接作为 `Aa=xi` 的右端；后者会得到另一种离散先验。Robin 参数来自引用模型的约定，第 6.2 节正文没有明确给出；不将它写成原文显式参数。
+```math
+\mathbf{z}\sim\mathcal{N}(0,\mathbf{I}_{n_h}),\qquad
+\mathbf{a}=\mathbf{A}^{-1}\mathbf{L}\mathbf{z},\qquad
+\frac12\mathbf{a}^{\mathsf T}\boldsymbol{\Sigma}_h^{-1}\mathbf{a}
+=\frac12\lVert\mathbf{z}\rVert_2^2.
+```
 
 ### 观测模型与 MAP 目标
 
-令 `F_h(a)` 为完整节点上的离散状态，`H_h∈R^(100×4225)` 为在上述 100 个观测点作 P1 重心插值的稀疏矩阵。先由固定真值计算无噪观测，再生成一次带噪观测：
+令 $\mathcal{H}$ 为观测算子，在 $s_{jk}^{\mathrm{obs}}=(0.1+0.8j/9,\,0.1+0.8k/9)$ 处提取状态值，$j,k=0,\ldots,9$。其离散形式为 $P_1$ 重心插值矩阵 $\mathbf{H}\in\mathbb{R}^{100\times n_h}$。由固定真值 $a_\star$ 生成带噪观测
 
-\[
-y_{\mathrm{clean}}=H_hF_h(a_{\mathrm{true}}),\qquad
-\gamma=0.01\max_i|(y_{\mathrm{clean}})_i|,\qquad
-y=y_{\mathrm{clean}}+\gamma\epsilon,\quad \epsilon\sim N(0,I_{100}).
-\]
+```math
+\begin{aligned}
+\mathbf{y}_{\mathrm{obs}}&=\mathcal{H}\mathcal{G}(a_\star)+\boldsymbol{\eta},\\
+\boldsymbol{\eta}&\sim\mathcal{N}(0,\delta^2\mathbf{I}_{100}),\qquad
+\delta=0.01\lVert\mathcal{H}\mathcal{G}(a_\star)\rVert_\infty.
+\end{aligned}
+```
 
-噪声协方差为 `Γ=gamma² I_100`。观测 `y` 和噪声标准差 `gamma` 在优化前冻结，所有方法共用，优化过程中不重新定标。本实验求解贝叶斯最大后验（MAP）问题，忽略与参数无关的常数后，目标为
+所有方法共用同一组 $\mathbf{y}_{\mathrm{obs}}$ 和噪声标准差 $\delta$，分别对应归档中的 `observations` 和 `noise_std`。最大后验（MAP）反演求解
 
-\[
-\min_{a\in\mathbb R^{4225}}J_h(a;y)
-=\frac1{2\gamma^2}\|H_hF_h(a)-y\|_2^2
-+\frac12a^TA^TM^{-1}Aa.
-\]
+```math
+a_{\mathrm{sol}}\in
+\operatorname*{arg\,min}_{a\in L^2(\Omega)}
+\left\{
+\frac{\lVert\mathcal{H}\mathcal{G}(a)-\mathbf{y}_{\mathrm{obs}}\rVert_2^2}{2\delta^2}
++\frac12\lVert\mathcal{C}_0^{-1/2}a\rVert_{L^2(\Omega)}^2
+\right\}.
+```
 
-代码通过 `a=A⁻¹Lxi` 在完整白化坐标 `xi` 中优化，先验项为 `0.5||xi||²`。参数边界节点同样参与优化；仅状态满足零 Dirichlet 条件。PDE-MAP 与代理 MAP 的实现及八初值协议见第 4 节。
+正则项为 Cameron–Martin 范数平方的一半，在该空间之外取 $+\infty$。离散反演在完整白化坐标中优化，参数边界节点同样参与优化。PDE-MAP 与代理 MAP 的八初值求解流程见第 4 节。
 
 
 ### NRD 离散求解与导数检查
 
-所有主标签、观测、PDE 参考反演和候选的 PDE 验证使用同一离散算子 `F_h(a)`。正方形单元沿左下至右上对角线剖分；场数组按 `[ix,iy]`、C-order 存储。采用对五次多项式精确的七点正权三角积分规则，在积分点评价 `exp(a_h)`，不先插值节点 `exp(a)`；指数扩散项按该规则作数值积分。数据生成的非线性 PDE 使用带回溯的 Newton 外层，每步线性系统使用 SciPy 稀疏直接 LU；不在状态求解内使用 CG。下文 MAP 参数优化的 Newton-CG 是另一层算法。这些离散实现细节是本仓库冻结的选择。
+用 $\mathcal{G}_h\colon\mathbf{a}\mapsto\mathbf{u}$ 表示 $\mathcal{G}$ 的有限元离散。训练标签、观测、PDE 参考反演和候选验证均使用该离散算子。正方形单元沿左下至右上的对角线剖分，场数组按 `[ix,iy]`、C-order 存储。采用对五次多项式精确的七点正权三角积分规则，在积分点计算 $e^{a_h}$。非线性状态方程用带回溯的 Newton 法求解，每步线性系统用 SciPy 稀疏直接 LU 求解。第 4 节的 Newton–CG 用于外层参数优化。
 
-弱残量包含扩散和反应两部分：
+设 $a_h,u_h,v_h$ 是节点向量 $\mathbf{a},\mathbf{u},\mathbf{v}$ 对应的有限元函数。离散弱残量为
 
-\[
-\mathcal R_h(u,a)[v]
-=\int_\Omega e^{a_h}\nabla u_h\cdot\nabla v_h
-+u_h^3v_h-fv_h\,dx.
-\]
+```math
+\mathcal{R}_h(\mathbf{u},\mathbf{a})[\mathbf{v}]
+=\int_\Omega\left(e^{a_h}\nabla u_h\cdot\nabla v_h
++u_h^3v_h-fv_h\right)\,\mathrm{d}s.
+```
 
-Newton Jacobian 必须包含反应项 `3u_h²`。在已收敛状态处，精确离散 tangent 和 adjoint 满足
+记 $R_u$ 和 $R_a$ 为残量对状态和参数的 Jacobian，状态方程及伴随方程只在内部状态自由度上求解。对参数扰动 $\Delta\mathbf{a}$，切线解 $\mathbf{w}=D\mathcal{G}_h(\mathbf{a})[\Delta\mathbf{a}]$ 和 MAP 数据项的伴随变量 $\mathbf{p}$ 满足
 
-\[
-R_u w=-R_a z,\qquad
-R_u^T\lambda=H_h^T\Gamma^{-1}(H_hu-y).
-\]
+```math
+R_u\mathbf{w}=-R_a\Delta\mathbf{a},\qquad
+R_u^{\mathsf T}\mathbf{p}
+=\frac{1}{\delta^2}\mathbf{H}^{\mathsf T}(\mathbf{H}\mathbf{u}-\mathbf{y}_{\mathrm{obs}}).
+```
 
-只用扩散刚度矩阵代替 `R_u` 会漏掉 NRD 的非线性敏感性。数据质量检查使用重新计算的**非线性残量**；线性子问题收敛不能替代非线性收敛。
+$\mathbf{w}$ 的边界值为零，伴随方程右端取内部节点对应的分量。$R_u$ 包含反应项的导数 $3u_h^2$。数据质量检查使用重新计算的非线性残量。
 
 正式生成前完成小规模检查：可制造解的网格收敛、Newton 残量、tangent 与中心差分、adjoint 与方向导数、观测算子及其转置、先验协方差/质量矩阵约定，以及收紧求解容差后的 OU 差商稳定性。只对同一个离散问题比较代理误差；细网格真值的检验单列为离散误差实验。
 
@@ -165,12 +185,12 @@ R_u^T\lambda=H_h^T\Gamma^{-1}(H_hu-y).
 | 调用 | 返回值与含义 |
 | --- | --- |
 | `solver.solve(a)` | `(u, quality)`：给定节点 log-diffusivity，求解非线性状态 |
-| `solver.tangent(a, z, state=u)` | `(w, quality)`：计算精确离散方向导数 `w=DF_h(a)[z]` |
-| `solver.adjoint(a, u, g_u)` | `g_a`：计算 `DF_h(a)ᵀ g_u`，返回参数节点的 Euclidean 梯度，不返回伴随变量 `lambda` |
+| `solver.tangent(a, z, state=u)` | `(w, quality)`，计算 $\mathbf{w}=D\mathcal{G}_h(\mathbf{a})[\Delta\mathbf{a}]$，其中 `z` 是参数方向 $\Delta\mathbf{a}$ |
+| `solver.adjoint(a, u, g_u)` | 返回参数节点的欧氏梯度 $\mathbf{g}_a=D\mathcal{G}_h(\mathbf{a})^{\mathsf T}\mathbf{g}_u$ |
 
 默认构造参数是 `cells_per_axis=64`、`relative_tolerance=1e-10`、`absolute_tolerance=1e-12`、`max_iterations=50`，源项默认为上述四个 Gaussian。输入 `a`、`z`、`u`、`g_u` 接受 `(65,65)` 数组或 C-order 展平的 `(4225,)` 向量；返回的场为 `(65,65)`、`float64` 数组。网格改变时，形状相应改为 `(cells_per_axis+1, cells_per_axis+1)`。参数 `a` 和方向 `z` 的边界值不要求为零，传入的状态 `u` 必须在边界严格为零。
 
-下面是可直接粘贴到 PowerShell 的单样本示例，使用当前共享环境。示例取 `a=0`（即扩散系数为 1），依次计算状态、一个方向导数，以及状态能量 `Q(a)=0.5*uᵀMu` 对参数的梯度；只在内存计算，不写数据文件。
+下面的 PowerShell 示例取 $a=0$，依次计算状态、方向导数和状态能量 $Q(a)=\tfrac12\mathbf{u}^{\mathsf T}\mathbf{M}\mathbf{u}$ 对参数的梯度。示例只在内存中计算。
 
 ```powershell
 @'
@@ -199,9 +219,9 @@ print("solve counts:", solver.counters)
 '@ | python -
 ```
 
-最后两个方向导数应在数值误差内一致。`adjoint` 接收的是目标函数对状态节点值的 Euclidean 导数：例如上述 FE 能量需传入 `M @ u`，MAP 观测误差则传入 `H_h.T @ ((H_h @ u.ravel()-y)/gamma**2)`。其输出尚未包含先验梯度，也尚未转换为白化坐标的梯度。
+最后两个方向导数应在数值误差内一致。`adjoint` 接收目标函数对状态节点值的欧氏梯度 $\mathbf{g}_u$。上述能量对应 $\mathbf{M}\mathbf{u}$，MAP 数据项对应 $\mathbf{H}^{\mathsf T}(\mathbf{H}\mathbf{u}-\mathbf{y}_{\mathrm{obs}})/\delta^2$。其输出尚未包含先验梯度，也尚未转换到白化坐标。
 
-`tangent(..., state=u)` 和 `adjoint(a,u,...)` 需要同一个参数及源项下已收敛的状态；省略 `tangent` 的 `state` 时，会先额外调用一次 `solve(a)`。同一 `(a,u)` 的切线和伴随计算复用线性化 Jacobian 的 LU 分解。`quality` 记录残量、求解次数和耗时，正向求解还记录 Newton 迭代数、回溯次数及 `converged=True`；未收敛时抛出异常。正向停止条件为内部节点非线性残量的 Euclidean 范数不超过 `max(absolute_tolerance, relative_tolerance*||load_interior||₂)`。
+`tangent(..., state=u)` 和 `adjoint(a,u,...)` 需要同一个参数及源项下已收敛的状态；省略 `tangent` 的 `state` 时，会先额外调用一次 `solve(a)`。同一 `(a,u)` 的切线和伴随计算复用线性化 Jacobian 的 LU 分解。`quality` 记录残量、求解次数和耗时，正向求解还记录 Newton 迭代数、回溯次数及 `converged=True`；未收敛时抛出异常。正向停止条件为内部节点非线性残量的欧氏范数不超过 `max(absolute_tolerance, relative_tolerance*||load_interior||₂)`。
 
 自定义源项可在构造时传入 `forcing=常数` 或向量化函数 `forcing(x,y)`；后者应返回能广播到积分点数组形状的数值。仅覆盖某次正向求解的源项可用 `solve(a, forcing=...)`，随后做导数计算时应显式传入这次返回的 `u`。正式实验按配置构造同一个求解器：
 
@@ -216,13 +236,15 @@ solver = make_solver(config)
 
 ## 1. 生成与划分数据
 
-主实验使用 [nrd_triples.json](configs/nrd_triples.json)。`--triples` 是历史命令名，训练和验证均支持 $M$ 个 OU 邻点。先独立采样 $a_0,\xi_1,\ldots,\xi_M\sim\mathcal N(0,C)$，再生成
+主实验使用 [nrd_triples.json](configs/nrd_triples.json)。`--triples` 是历史命令名，训练和验证均支持每组 $M$ 个 OU 邻点。沿用论文记号，输入为 $x=a$，标签为 $y=\mathcal{G}(x)=u$。对第 $i$ 组，独立采样基点 $x^{(i)}$ 和扰动 $w^{(i,1)},\ldots,w^{(i,M)}$，它们均服从 $\mu_0$。令
 
-$$
-a_j=e^{-t}a_0+\sqrt{1-e^{-2t}}\,\xi_j,\qquad j=1,\ldots,M.
-$$
+```math
+h_t=\sqrt{2(1-e^{-2t})},\qquad
+x^{(i,j)}=e^{-t}x^{(i)}+\frac{h_t}{\sqrt{2}}w^{(i,j)},\qquad
+j=1,\ldots,M.
+```
 
-每个 $a_j$ 都服从原先验，同组两点的相关系数为 $e^{-2t}$。只在 $M$ 个邻点求解 PDE，中心 $a_0$ 不计入训练标签。
+每个 $x^{(i,j)}$ 都服从原先验 $\mu_0$，同组两点的相关系数为 $e^{-2t}$。每组只在 $M$ 个邻点求解 PDE，基点 $x^{(i)}$ 不计入训练标签。
 
 ```powershell
 python -m script.NRD.generate_data --triples --M 3 --t 2.5e-3 --dry-run
@@ -239,9 +261,9 @@ python -m script.NRD.generate_data --subsets --generate
 | FNO 验证 | 512 × 3 | 1536 | 独立样本，每三个打包存储 |
 | 共享测试 | 512 × 3 | 1536 | 每个中心和两侧扰动点 |
 
-完整数据池包含 78336 个标签。表中训练池是原始数据规模，论文横轴是**单个模型实际使用的训练标签数**。在预算 $B=NM$ 下，DIOL-FNO 取前 $N$ 组的全部邻点，FNO 取前 $B$ 个独立组的第一个邻点。两种方法会共享部分输入。四档子集均从同一序列开头取样，预算之间无需重复求解。
+完整数据池包含 78336 个标签。表中训练池是原始数据规模，论文横轴是**单个模型实际使用的训练标签数**。在预算 $NM$ 下，DIOL-FNO 取前 $N$ 组的全部邻点，FNO 取前 $NM$ 个独立组的第一个邻点。两种方法会共享部分输入。四档子集均从同一序列开头取样，预算之间无需重复求解。
 
-| `--scale` | 路径 | 每种方法的训练标签数 $B$ | DIOL-FNO 组数 $N$ | FNO 独立样本数 |
+| `--scale` | 路径 | 每种方法的训练标签数 $NM$ | DIOL-FNO 组数 $N$ | FNO 独立样本数 |
 |---:|---|---:|---:|---:|
 | 0.25 | `x0.25` | 768 | 256 | 768 |
 | 0.5 | `x0.5` | 1536 | 512 | 1536 |
@@ -279,36 +301,51 @@ python -m script.NRD.train_fno --scale 2 --arm diol --seed 20260920 --device cud
 
 ### 修正中点和损失
 
-记 $G_\theta$ 为代理，$u_j=F_h(a_j)$，$\|v\|_h=(v^\top M_hv)^{1/2}$，其中 $M_h$ 为 P1 一致质量矩阵。对同组所有 $j<k$，定义
+设 $\widetilde{\mathcal{G}}_\theta$ 为代理，$y^{(i,j)}=\mathcal{G}(x^{(i,j)})$。论文中的 $L^2(\Omega)$ 范数在 $P_1$ 有限元空间中用一致质量矩阵 $\mathbf{M}$ 计算。记 $E$ 为逐样本相对误差，$\epsilon$ 为数值类型的机器精度。
 
-$$
-q_t=\sqrt{\frac{1+e^{-2t}}2},\qquad
-a^*_{jk}=\frac{a_j+a_k}{2q_t},\qquad
-\Delta a_{jk}=a_k-a_j,\qquad \Delta u_{jk}=u_k-u_j.
-$$
+```math
+\lVert u_h\rVert_{L^2(\Omega)}
+=(\mathbf{u}^{\mathsf T}\mathbf{M}\mathbf{u})^{1/2},\qquad
+E(p,y)=\frac{\lVert p-y\rVert_{L^2(\Omega)}}{\max\{\lVert y\rVert_{L^2(\Omega)},\epsilon\}}.
+```
 
-修正使 $a^*_{jk}$ 服从原高斯先验。DIOL-FNO 对每组计算
+设 $\mathscr{E}_M=\lbrace(j,k):1\le j<k\le M\rbrace$，$K_M=M(M-1)/2$。对第 $i$ 组中的每一对 $(j,k)\in\mathscr{E}_M$，定义
 
-$$
-\ell_\theta=
-\frac1M\sum_{j=1}^M
-\frac{\|G_\theta(a_j)-u_j\|_h}{\|u_j\|_h}
-+\frac{1}{\binom M2}\sum_{j<k}
-\frac{\|DG_\theta(a^*_{jk})[\Delta a_{jk}]-\Delta u_{jk}\|_h}
-     {\|\Delta u_{jk}\|_h}.
-$$
+```math
+\begin{aligned}
+q_t&=\sqrt{\frac{1+e^{-2t}}{2}},&
+\hat x^{(i,j,k)}&=\frac{x^{(i,j)}+x^{(i,k)}}{2q_t},\\
+v^{(i,j,k)}&=\frac{x^{(i,k)}-x^{(i,j)}}{h_t},&
+\Delta y^{(i,j,k)}&=y^{(i,k)}-y^{(i,j)}.
+\end{aligned}
+```
 
-训练损失为各组损失的均值。两个相对误差均不平方，权重相同。差分步长在相对误差中约掉，分母下限为数值类型的机器精度。仅对代理计算 Jacobian–向量积（JVP）。FNO 对独立样本只计算输出相对误差。
+修正后的线性化点 $\hat x^{(i,j,k)}$ 服从原先验 $\mu_0$。实验采用论文相对损失的不平方版本，取 $\lambda=1$。约去公共尺度 $h_t$ 后，每组损失为
+
+```math
+\begin{aligned}
+\ell^{(i)}_{t,M,\mathrm{rel}}(\theta;1,\epsilon)
+={}&\frac{1}{M}\sum_{j=1}^{M}
+E\bigl(\widetilde{\mathcal{G}}_\theta(x^{(i,j)}),y^{(i,j)}\bigr)\\
+&+\frac{1}{K_M}\sum_{(j,k)\in\mathscr{E}_M}
+E\bigl(D\widetilde{\mathcal{G}}_\theta(\hat x^{(i,j,k)})[h_t v^{(i,j,k)}],
+\Delta y^{(i,j,k)}\bigr).
+\end{aligned}
+```
+
+DIOL-FNO 对 $N$ 组损失取平均，仅对代理计算 Jacobian–向量积（JVP）。普通 FNO 仅计算独立样本的平均输出相对误差。
 
 每个 epoch 按相应方法的验证损失选择 `best.pt`。同目录的 `last.pt` 用于续训，`protocol.json`、`history.json`、`metrics.json` 记录训练设置、曲线和测试误差。已完成且校验一致的模型会被复用。`--output-root` 会覆盖两种方法的默认权重根目录，标准实验无需指定。
 
 ## 3. 测试误差与集成评估
 
-测试集使用独立的 512 个中心 $a$ 和先验方向 $v$，方向按 $\|v\|_h=1$ 归一化。两侧输入为 $a_\pm=a\pm 0.0005v$，参考 JVP 为
+测试集包含 512 个独立中心 $a\sim\mu_0$。从同一先验独立抽取方向并归一化为 $\lVert v\rVert_{L^2(\Omega)}=1$。令 $a_\pm=a\pm\frac{10^{-3}}{2}v$，以两端点的实际有限元 $L^2$ 距离计算参考 JVP。
 
-$$
-\frac{F_h(a_+)-F_h(a_-)}{\|a_+-a_-\|_h}.
-$$
+```math
+D\mathcal{G}(a)[v]\approx
+\frac{\mathcal{G}(a_+)-\mathcal{G}(a_-)}
+{\lVert a_+-a_-\rVert_{L^2(\Omega)}}.
+```
 
 在中心比较解与 JVP 的相对有限元 $L^2$ 误差。对每个模型先求 512 个样本的平均相对误差，再对五个种子取均值和样本标准差（`ddof=1`）。这是论文测试误差图的统计方式。
 
@@ -322,14 +359,22 @@ python -m script.NRD.evaluate_ensembles --device cuda --output-path data/NRD/che
 
 ## 4. MAP 反演
 
-在白化坐标中令 $a=A^{-1}L\xi$。代理采用五个模型预测的均值 $\overline G(a)=\tfrac15\sum_{k=1}^5 G_{\theta_k}(a)$，目标函数为
+代理反演用五个独立训练模型的平均预测替换 MAP 数据项中的 $\mathcal{G}(a)$，保留相同的先验正则项。
 
-$$
-J(\xi)=\frac{\|H_h\overline G(A^{-1}L\xi)-y\|_2^2}{2\gamma^2}
-      +\frac12\|\xi\|_2^2.
-$$
+```math
+\overline{u}(a)=\frac{1}{5}\sum_{k=1}^{5}\widetilde{\mathcal{G}}_\theta^{(k)}(a).
+```
 
-有限元参考将 $\overline G$ 换成 $F_h$。三种方法共用观测、先验和 8 个初值，包括零向量和 7 个标准高斯样本。Newton–CG 使用双精度，最多迭代 300 次，梯度容差为 $10^{-6}$。前 5 次迭代采用 Gauss–Newton 近似，之后使用完整 Hessian–向量积。
+记 $\overline{\mathbf{u}}$ 为集成预测的节点向量。采用白化坐标 $\mathbf{a}=\mathbf{A}^{-1}\mathbf{L}\mathbf{z}$ 后，离散代理目标为
+
+```math
+J(\mathbf{z})=
+\frac{\lVert\mathbf{H}\overline{\mathbf{u}}(\mathbf{A}^{-1}\mathbf{L}\mathbf{z})
+-\mathbf{y}_{\mathrm{obs}}\rVert_2^2}{2\delta^2}
++\frac12\lVert\mathbf{z}\rVert_2^2.
+```
+
+有限元参考将 $\overline{\mathbf{u}}$ 换成 $\mathcal{G}_h$。三种方法共用观测、先验和 8 个初值，包括零向量和 7 个标准高斯样本。Newton–CG 使用双精度，最多迭代 300 次，梯度容差为 $10^{-6}$。前 5 次迭代采用 Gauss–Newton 近似，之后使用完整 Hessian–向量积。
 
 每组优先选择**已收敛且自身目标函数最小**的解。若无收敛解，程序会标记未收敛并保留目标值最小的有限候选。选定代理解后再用有限元求解器复核。重建误差相对于有限元 MAP 计算，八个起点不参与误差平均。
 
@@ -369,7 +414,7 @@ python -m script.NRD.plot_results --inversion --scale 2
 
 复用主实验的 $M=3,t=0.0025$ 结果和同一套 FNO 基线。新实验只生成 DIOL-FNO 数据。每个设置包含 **6144 个训练标签、1536 个验证标签和 1536 个测试标签**，共 9216 个有效标签。各档使用相同的标签预算、训练轮数和五个随机种子。
 
-| $M$ | $t$ | 最大训练组数 | 验证组数 | 每组差分对数 |
+| $M$ | $t$ | 最大训练组数 | 验证组数 | 每组差分对数 $K_M$ |
 |---:|---|---:|---:|---:|
 | 2 | 0.0025 | 3072 | 768 | 1 |
 | 3 | 0.0025 | 2048 | 512 | 3 |

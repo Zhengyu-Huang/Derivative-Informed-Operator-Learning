@@ -1,6 +1,6 @@
 # NACA0012 跨声速翼型优化
 
-学习从翼型表面几何 $g$ 到表面压力系数 $C_p$ 的映射，利用代理模型优化翼型，再用 SU2 验证候选设计。主实验比较三种方法。**论文图中 DIOL-FNO 使用有 $DT$ 的 `diol_dt`**，完整统计表同时保留无 $DT$ 的 `diol` 和普通 FNO。
+学习从翼型表面几何 $g=(g_l,g_u)$ 到表面压力系数 $C_p$ 的映射 $\mathcal{G}\colon g\mapsto C_p$，利用代理模型 $\widetilde{\mathcal{G}}_\theta$ 优化翼型，再用 SU2 验证候选设计。正文中的 **DIOL-FNO** 对应使用精确传输导数 $D\mathcal{T}$ 的 `diol_dt`。补充材料中的 DIOL-FNO (no $D\mathcal{T}$) 对应使用弦方向的 `diol`。普通 FNO 对应 `output`。
 
 以下 PowerShell 命令均在仓库根目录 `Derivative-Informed-Operator-Learning` 运行。
 
@@ -68,16 +68,34 @@ $su2 = @(
 
 ### 1.1 翼型与训练样本
 
-SU2 求解稳态无黏 Euler 方程，来流 Mach 数为 0.8，迎角为 $1.25^\circ$，弦长为 1。以 NACA0012 为基准，在上下表面各用 19 个 Hicks–Henne 系数改变几何。38 维参数按下表面、上表面的顺序排列，每个系数的训练范围为 $[-0.005,0.005]$。
+SU2 求解稳态无黏 Euler 方程，来流 Mach 数为 $0.8$，迎角为 $1.25^\circ$，弦长为 $c=1$。设 $s\in[0,1]$ 为归一化弦向坐标。以 NACA0012 为基准，上、下表面各用 19 个 Hicks–Henne 基函数 $b_i(s)$ 参数化。
 
-两种 DIOL 共用 $M=3$ 个 OU 邻点，$t=0.0025$。以 scrambled Sobol 点经正态分位数映射构造潜变量，令
+```math
+\begin{aligned}
+g_u(s;\boldsymbol{\alpha}) &= g_u^{(0)}(s)+\sum_{i=1}^{19}\alpha_i^u b_i(s),\\
+g_l(s;\boldsymbol{\alpha}) &= g_l^{(0)}(s)-\sum_{i=1}^{19}\alpha_i^l b_i(s).
+\end{aligned}
+```
 
-$$
-z_j=e^{-t}z_0+\sqrt{1-e^{-2t}}\,\varepsilon_j,\qquad
-\alpha_j=0.005\,[2\Phi(z_j)-1],\quad j=1,2,3.
-$$
+设计向量按先下表面、后上表面的顺序排列。对 $z\sim\mathcal{N}(0,I_{38})$，逐分量应用标准正态分布函数 $\Phi_{\mathrm{std}}$，得到
 
-每组仅在三个邻点求解 SU2。共享中心 $z_0$ 不需要压力标签，也不参与归一化。训练归档的 `center/minus/plus` 对应三个邻点。测试归档的同名后缀分别表示真实中心和两个对称端点。普通 FNO 采用独立的 scrambled Sobol 设计。
+```math
+\boldsymbol{\alpha}(z)
+=(\alpha_1^l,\ldots,\alpha_{19}^l,\alpha_1^u,\ldots,\alpha_{19}^u)^{\mathsf T}
+=0.005\bigl(2\Phi_{\mathrm{std}}(z)-1\bigr).
+```
+
+训练范围为 $[-0.005,0.005]^{38}$。传输映射 $\mathcal{T}$ 将潜变量 $z$ 映射到对应的几何 $g$。用论文的输入和标签记号，$x=\mathcal{T}(z)=g$，$y=\mathcal{G}(g)=C_p$，其中 $C_p=(p-p_\infty)/(\rho_\infty\lvert\boldsymbol{v}_\infty\rvert^2/2)$。
+
+两种 DIOL 共用 $N$ 组训练样本，每组有 $M=3$ 个 OU 邻点，$t=2.5\times10^{-3}$。第 $i$ 组的基点 $z^{(i)}$ 和扰动 $w^{(i,j)}$ 由 scrambled Sobol 点经标准正态分位数映射生成。令
+
+```math
+h_t=\sqrt{2(1-e^{-2t})},\qquad
+z^{(i,j)}=e^{-t}z^{(i)}+\frac{h_t}{\sqrt{2}}w^{(i,j)},\qquad
+j=1,\ldots,M.
+```
+
+每组仅在 $x^{(i,j)}=\mathcal{T}(z^{(i,j)})$ 上求解 SU2。共享基点 $z^{(i)}$ 不需要压力标签，也不参与归一化。训练归档的 `center/minus/plus` 对应三个邻点。测试归档的同名后缀分别表示测试中心和两个对称端点。普通 FNO 采用独立的 scrambled Sobol 设计。
 
 主训练序列种子为 `20261025`，第二和第三个创新的种子为 `21261028`、`20261101`，FNO 序列种子为 `20261102`。最多尝试 16384 个 DIOL 候选组和 32768 个 FNO 候选点。若任一邻点几何无效、网格变形失败或残差超限，整组丢弃。普通 FNO 按单点筛选。
 
@@ -93,7 +111,15 @@ $$
 
 共 53760 个合格标签，包含 49152 个训练标签和 4608 个验证、测试标签。失败或拒绝的求解另计。第二种 DIOL 复用同一批标签。
 
-测试时使用正态分布函数映射的导数将潜变量方向变换到 38 维设计系数空间，按欧氏范数归一化为 $v$。两个端点为 $\alpha_\pm=\alpha\pm0.0005v$，间距为 $10^{-3}$。所有方法都在相同的 512 个中心评估 $C_p,C_D,C_L$ 和 JVP。两侧的压力标签用于构造中心差分参考值。
+测试时，先用 $D\boldsymbol{\alpha}(z)$ 将潜空间的高斯方向映射到设计系数空间，再按欧氏范数归一化为 $v_\alpha$。令 $\boldsymbol{\alpha}_\pm=\boldsymbol{\alpha}\pm\frac{10^{-3}}{2}v_\alpha$，对应几何为 $g_\pm=g(\cdot;\boldsymbol{\alpha}_\pm)$。在中心 $g$ 处，代理的 JVP 使用几何方向 $v_g=D_{\boldsymbol{\alpha}}g(\cdot;\boldsymbol{\alpha})[v_\alpha]$。参考 JVP 用两端点在设计系数空间的实际距离作分母。
+
+```math
+D\mathcal{G}(g)[v_g]\approx
+\frac{\mathcal{G}(g_+)-\mathcal{G}(g_-)}
+{\lVert\boldsymbol{\alpha}_+-\boldsymbol{\alpha}_-\rVert_2}.
+```
+
+三种方法都在相同的 512 个中心评估 $C_p$、$C_d$、$C_l$ 和 JVP。
 
 ### 1.3 单独生成和划分
 
@@ -106,7 +132,7 @@ python -m script.NACA.data_utility subsets
 
 自定义实验需要给生成命令加 `--output-dir $D`，给划分命令加 `--data-root $D`。两种 DIOL 读取同一个 `diol/` 子集。FNO 读取 `output/` 子集。程序会自动选择相应验证文件，并核对各集合之间的设计参数是否重复。
 
-| `--scale` | 每种 DIOL 的组数 | FNO 独立样本数 | 每个模型的训练标签数 |
+| `--scale` | 每种 DIOL 的组数 $N$ | FNO 独立样本数 | 每个模型的训练标签数 $NM$ |
 |---:|---:|---:|---:|
 | 1 | 1024 | 3072 | 3072 |
 | 2 | 2048 | 6144 | 6144 |
@@ -119,40 +145,49 @@ python -m script.NACA.data_utility subsets
 
 ### 2.1 修正中点和训练损失
 
-设 $g_j=T(z_j)$ 为第 $j$ 个翼型，$Y_j$ 为 SU2 给出的表面压力系数。几何映射为 $T(z)=b+B\{0.005[2\Phi(z)-1]\}$，其中 $b$ 是零振幅的基准翼型，也是对称振幅分布下的平均几何。[transport.py](transport.py) 从训练参数和几何重建仿射映射，检查秩与重建误差，并解析计算 $DT$。
+[transport.py](transport.py) 从训练样本中重建设计系数到离散几何的仿射映射，并检查秩和重建误差。与 $\boldsymbol{\alpha}(z)$ 复合后得到 $\mathcal{T}$。两种 DIOL 均使用 $y^{(i,j)}=\mathcal{G}(x^{(i,j)})$ 作为压力标签。
 
-对三个邻点的每一对 $j<k$，记
+设 $\mathscr{E}_M=\lbrace(j,k):1\le j<k\le M\rbrace$，$K_M=M(M-1)/2$。对第 $i$ 组中的每一对 $(j,k)\in\mathscr{E}_M$，定义
 
-$$
-q_t=\sqrt{\frac{1+e^{-2t}}{2}},\qquad
-z_{jk}^*=\frac{z_j+z_k}{2q_t},\qquad
-\Delta Y_{jk}=Y_k-Y_j.
-$$
+```math
+\begin{aligned}
+q_t&=\sqrt{\frac{1+e^{-2t}}{2}},&
+\hat z^{(i,j,k)}&=\frac{z^{(i,j)}+z^{(i,k)}}{2q_t},\\
+u^{(i,j,k)}&=\frac{z^{(i,k)}-z^{(i,j)}}{h_t},&
+\hat x^{(i,j,k)}&=\mathcal{T}(\hat z^{(i,j,k)}).
+\end{aligned}
+```
 
-| 训练参数 | 计算 JVP 的位置 $r_{jk}$ | 输入方向 $v_{jk}$ |
+两种 DIOL 都在 $\hat x^{(i,j,k)}$ 处计算代理的 JVP。修正系数 $1/q_t$ 只作用于潜空间中点。正文使用 $v^{(i,j,k)}=D\mathcal{T}(\hat z^{(i,j,k)})[u^{(i,j,k)}]$，补充材料中的近似方法用两个端点的几何差除以 $h_t$ 近似这一切向量。
+
+| 训练参数 | 方法 | 传给代理 JVP 的完整方向 $h_t v^{(i,j,k)}$ |
 |---|---|---|
-| `--arm output` | 普通 FNO，仅拟合独立样本的压力 | 不使用 JVP |
-| `--arm diol` | $b+((g_j+g_k)/2-b)/q_t$ | $g_k-g_j$ |
-| `--arm diol_dt` | $T(z_{jk}^*)$ | $DT(z_{jk}^*)[z_k-z_j]$ |
+| `--arm output` | FNO | 仅拟合独立样本的压力，不使用 JVP |
+| `--arm diol` | DIOL-FNO (no $D\mathcal{T}$) | $x^{(i,k)}-x^{(i,j)}$ |
+| `--arm diol_dt` | DIOL-FNO | $D\mathcal{T}(\hat z^{(i,j,k)})[z^{(i,k)}-z^{(i,j)}]$ |
 
-修正系数 $1/q_t$ 作用于中点。两种 DIOL 都使用完整的方向和压力差。设 $E_g(p,y)$ 为在几何 $g$ 上的表面加权相对 $L^1$ 误差，
+在几何 $g$ 上，用表面弧长积分权重 $w_j(g)$ 计算论文中的加权 $L^1$ 范数。对任意表面场 $p$ 和参考场 $y$，记 $E_g$ 为相应的相对误差，$\epsilon$ 为数值类型的机器精度。
 
-$$
-E_g(p,y)=
-\frac{\sum_i w_i(g)\lvert p_i-y_i\rvert}
-     {\max\{\sum_i w_i(g)\lvert y_i\rvert,\epsilon\}},
-$$
+```math
+\lVert p\rVert_{1,w}\approx\sum_j w_j(g)\lvert p_j\rvert,\qquad
+E_g(p,y)=\frac{\lVert p-y\rVert_{1,w}}{\max\{\lVert y\rVert_{1,w},\epsilon\}}.
+```
 
-其中 $w_i(g)$ 为表面弧长积分权重。DIOL 每组损失为
+实验采用论文相对损失的不平方版本，取 $\lambda=1$。令 $\Delta y^{(i,j,k)}=y^{(i,k)}-y^{(i,j)}$。约去公共尺度 $h_t$ 后，每组损失为
 
-$$
-\ell_\theta=
-\frac13\sum_{j=1}^{3} E_{g_j}(G_\theta(g_j),Y_j)
-+\frac13\sum_{j<k} E_{r_{jk}}
-\bigl(DG_\theta(r_{jk})[v_{jk}],\Delta Y_{jk}\bigr).
-$$
+```math
+\begin{aligned}
+\ell^{(i)}_{t,M,\mathrm{rel}}(\theta;1,\epsilon)
+={}&\frac{1}{M}\sum_{j=1}^{M}
+E_{x^{(i,j)}}\bigl(\widetilde{\mathcal{G}}_\theta(x^{(i,j)}),y^{(i,j)}\bigr)\\
+&+\frac{1}{K_M}\sum_{(j,k)\in\mathscr{E}_M}
+E_{\hat x^{(i,j,k)}}\bigl(
+D\widetilde{\mathcal{G}}_\theta(\hat x^{(i,j,k)})[h_t v^{(i,j,k)}],
+\Delta y^{(i,j,k)}\bigr).
+\end{aligned}
+```
 
-两项权重相同，均不平方。训练只需要 SU2 的压力标签。FNO 使用独立数据的平均压力相对误差。
+DIOL-FNO 对 $N$ 组损失取平均。训练只需 SU2 的压力标签。普通 FNO 仅计算独立样本的平均压力相对误差。
 
 ### 2.2 网络与训练设置
 
@@ -160,7 +195,7 @@ $$
 
 | 项目 | 设置 |
 |---|---|
-| 输入、输出 | 输入 $3\times256$，含上下表面纵坐标和弦向坐标。输出 $2\times256$，含上下表面的 $C_p$ |
+| 输入、输出 | 论文记 $g=(g_l,g_u)$。代码按 $(g_u,g_l,s)$ 排列输入通道，尺寸为 $3\times256$。输出按上、下表面排列 $C_p$，尺寸为 $2\times256$ |
 | 网络 | 4 个 FNO 块，宽度 64，保留 32 个 Fourier 模态，右侧填充 16 个点，投影宽度 128 |
 | 归一化 | 只用各自训练子集计算逐通道统计量 |
 | 优化器 | Adam，权重衰减 $10^{-4}$，OneCycleLR 最大学习率 $10^{-3}$，`div_factor=2`、`final_div_factor=100`、`pct_start=0.2` |
@@ -190,7 +225,7 @@ python -m script.NACA.train_fno --scale 1 --arm diol_dt --seed 20260920 --device
 
 ## 3. 测试与集成评估
 
-`--test-error` 从每个成员的 `metrics.json` 读取测试误差。先对 512 个中心逐样本计算相对误差并取均值，再对五个成员的结果取均值和样本标准差（`ddof=1`）。$C_p$ 和 JVP 用表面加权相对 $L^1$ 误差，$C_D$ 和 $C_L$ 用逐样本绝对相对误差。图中显示 $C_p$、$C_D$ 和 JVP。
+`--test-error` 从每个成员的 `metrics.json` 读取测试误差。先对 512 个中心逐样本计算相对误差并取均值，再对五个成员的结果取均值和样本标准差（`ddof=1`）。$C_p$ 和 JVP 用表面加权相对 $L^1$ 误差，$C_d$ 和 $C_l$ 用逐样本绝对相对误差。图中显示 $C_p$、$C_d$ 和 JVP。
 
 集成评估先平均五个成员在物理单位下的预测，再计算误差。`ensemble_metrics.json` 中的 `test_metrics` 记录集成误差，`test_member_prediction_std` 记录相同输入上五个成员预测的分歧。后者与论文图上的单模型误差标准差含义不同。
 
@@ -219,16 +254,30 @@ python -m script.NACA.optimize_risk --reference
 
 ### 4.2 代理模型优化
 
-每种方法和训练预算各组成一个五成员集成。记 $\overline C$ 和 $s(C)$ 为五个成员的均值与样本标准差。设计空间为 $[-0.0025,0.0025]^{38}$，优化问题为
+各方法在每档训练预算下使用五个独立训练的模型。对 $q\in\lbrace d,l,m_z\rbrace$，记第 $k$ 个模型预测的气动系数为 $C_q^{(k)}(\boldsymbol{\alpha})$。集成均值和样本标准差为
 
-$$
+```math
 \begin{aligned}
-\min_{\alpha}\quad &\overline C_D+3s(C_D),\\
-\text{s.t.}\quad &\overline C_L-3s(C_L)\geq0.327,\\
-&\overline C_{M_z}-3s(C_{M_z})\geq0,\\
-&h_{\max}/c\geq0.12.
+\overline C_q(\boldsymbol{\alpha})
+&=\frac{1}{5}\sum_{k=1}^{5} C_q^{(k)}(\boldsymbol{\alpha}),\\
+\sigma_q(\boldsymbol{\alpha})
+&=\left[\frac{1}{4}\sum_{k=1}^{5}
+\bigl(C_q^{(k)}(\boldsymbol{\alpha})-\overline C_q(\boldsymbol{\alpha})\bigr)^2\right]^{1/2}.
 \end{aligned}
-$$
+```
+
+最大厚度为 $d_{\max}(\boldsymbol{\alpha})=\max_s\bigl(g_u(s;\boldsymbol{\alpha})-g_l(s;\boldsymbol{\alpha})\bigr)$。代理优化问题为
+
+```math
+\begin{aligned}
+\min_{\boldsymbol{\alpha}\in[-0.0025,0.0025]^{38}}\quad
+&\overline C_d(\boldsymbol{\alpha})+3\sigma_d(\boldsymbol{\alpha})\\
+\text{subject to}\quad
+&\overline C_l(\boldsymbol{\alpha})-3\sigma_l(\boldsymbol{\alpha})\geq0.327,\\
+&\overline C_{m_z}(\boldsymbol{\alpha})-3\sigma_{m_z}(\boldsymbol{\alpha})\geq0,\\
+&d_{\max}(\boldsymbol{\alpha})\geq0.12.
+\end{aligned}
+```
 
 阻力目标除以固定尺度 0.02 改善数值条件。俯仰力矩参考点为四分之一弦长。每组从零向量和 7 个固定的 scrambled Sobol 点开始，用 SLSQP 搜索。代理搜索不调用 SU2。三倍标准差用于惩罚成员预测分歧，未经过置信度校准。
 
@@ -247,7 +296,7 @@ python -m script.NACA.verify_all_candidates
 python -m script.NACA.verify_all_candidates --verify-only
 ```
 
-冻结全部搜索结果后，对 12 组各 8 个终点共 96 个候选逐一验证，包括优化器未报告收敛或代理约束未通过的终点。真实约束为 $C_L\geq0.327$、$C_{M_z}\geq0$、$h_{\max}/c\geq0.12$，各约束裕量采用 $10^{-4}$ 容差。最大厚度由真实 SU2 表面坐标计算，上下表面各插值到 8192 个位置。
+冻结全部搜索结果后，对 12 组各 8 个终点共 96 个候选逐一验证，包括优化器未报告收敛或代理约束未通过的终点。真实约束为 $C_l\geq0.327$、$C_{m_z}\geq0$、$d_{\max}\geq0.12$，各约束裕量采用 $10^{-4}$ 容差。最大厚度由真实 SU2 表面坐标计算，上下表面各插值到 8192 个位置。
 
 每组选出求解质量和真实约束均合格的最低阻力设计，阻力相同时按起点编号选择。没有可行终点则记录 `no_feasible_candidate`。进度和结果分别写入 `selection_all_candidates_su2/status.json` 和 `selection_all_candidates_su2/selection_report.json`。
 
