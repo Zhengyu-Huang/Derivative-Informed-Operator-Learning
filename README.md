@@ -88,5 +88,5 @@ We welcome questions, feedback, and discussion about the method and experiments.
 
 ## Reference
 
-Lianghao Cao and Daniel Zhengyu Huang. *Derivative-Informed Operator Learning without Derivative Data*. Preprint.
+Lianghao Cao and Daniel Zhengyu Huang. *Derivative-Informed Operator Learning without Derivative Data*. [arXiv:2612.46102](https://arxiv.org/abs/2612.46102), 2026.
 <!-- Add the arXiv link once the identifier is available. -->
